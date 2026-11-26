@@ -1,0 +1,6 @@
+{
+  "name": "Web File Manager",
+  "exec": "python run.py",
+  "author": "System Utility",
+  "order": 4
+}

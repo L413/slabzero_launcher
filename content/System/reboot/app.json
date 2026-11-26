@@ -1,0 +1,6 @@
+{
+  "name": "Restart",
+  "exec": "restart",
+  "author": "System",
+  "order": 99
+}

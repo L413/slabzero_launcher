@@ -1,0 +1,6 @@
+{
+  "name": "Wi-Fi Setup",
+  "exec": "python app.py",
+  "author": "Network Manager",
+  "order": 2
+}

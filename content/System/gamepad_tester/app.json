@@ -1,0 +1,6 @@
+{
+  "name": "Calibrate",
+  "exec": "python app.py",
+  "author": "System Diagnostics",
+  "order": 5
+}
