@@ -4,6 +4,7 @@ import json
 import pygame
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
 from controller_support import refresh_joysticks
+from aero_theme import AeroBackground, draw_header
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -28,8 +29,12 @@ clock = pygame.time.Clock()
 
 font_lg = pygame.font.Font(None, 34)
 font_md = pygame.font.Font(None, 24)
+font_small = pygame.font.Font(None, 18)
+aero = AeroBackground()
 
 joysticks = refresh_joysticks([])
+known_instance_ids = {joy.get_instance_id() for joy in joysticks}
+selected_instance_id = joysticks[0].get_instance_id() if joysticks else None
 
 # Load/Save Config Logic
 config = {"deadzone": 0.55}
@@ -48,7 +53,7 @@ def save_config():
 running = True
 while running:
     clock.tick(60)
-    screen.fill((10, 16, 26))
+    controller_change = 0
 
     events = pygame.event.get()
     for event in events:
@@ -63,9 +68,17 @@ while running:
             elif event.key == pygame.K_DOWN:
                 config["deadzone"] = max(0.05, config["deadzone"] - 0.05)
                 save_config()
+            elif event.key == pygame.K_LEFT:
+                controller_change = -1
+            elif event.key == pygame.K_RIGHT:
+                controller_change = 1
         elif event.type == pygame.JOYBUTTONDOWN:
             if event.button == 1: # B Button to Exit
                 running = False
+            elif event.button == 4:
+                controller_change = -1
+            elif event.button == 5:
+                controller_change = 1
         elif event.type == pygame.JOYHATMOTION:
             hx, hy = event.value
             if hy == 1: 
@@ -76,27 +89,42 @@ while running:
                 save_config()
 
     joysticks = refresh_joysticks(joysticks, events)
-    # Header
-    pygame.draw.rect(screen, (18, 28, 44), (0, 0, SCREEN_WIDTH, 60))
-    title = font_lg.render("Analog Calibration & Diagnostics", True, (240, 245, 255))
-    screen.blit(title, (24, 15))
-    hint = font_md.render("[UP/DOWN] Adjust Deadzone   [B] Save & Exit", True, (140, 160, 180))
-    screen.blit(hint, (SCREEN_WIDTH - hint.get_width() - 24, 22))
+    instance_ids = [joy.get_instance_id() for joy in joysticks]
+    new_ids = set(instance_ids) - known_instance_ids
+    if new_ids:
+        selected_instance_id = next(instance_id for instance_id in reversed(instance_ids)
+                                    if instance_id in new_ids)
+    elif selected_instance_id not in instance_ids:
+        selected_instance_id = instance_ids[0] if instance_ids else None
+    if controller_change and instance_ids:
+        index = instance_ids.index(selected_instance_id)
+        selected_instance_id = instance_ids[(index + controller_change) % len(instance_ids)]
+    known_instance_ids = set(instance_ids)
+
+    aero.draw(screen)
+    draw_header(screen, "Controller Calibration", font_lg,
+                "[UP/DOWN] Deadzone   [B] Save & Exit", font_small)
 
     # Diagnostics Text
-    dz_text = font_lg.render(f"System Deadzone: {config['deadzone']:.2f}", True, (80, 190, 255))
+    dz_text = font_lg.render(f"System Deadzone: {config['deadzone']:.2f}", True, (222, 251, 255))
     screen.blit(dz_text, (50, 100))
 
     if joysticks:
-        joy = joysticks[0]
+        selected_index = instance_ids.index(selected_instance_id)
+        joy = joysticks[selected_index]
+        device_label = f"Controller {selected_index + 1}/{len(joysticks)}: {joy.get_name()}"
+        while font_md.size(device_label)[0] > 700:
+            device_label = device_label[:-1]
+        screen.blit(font_md.render(device_label, True, (203, 241, 247)), (50, 150))
         # Draw Left Analog Stick visualizer
         center_x, center_y = 200, 300
         radius = 80
         
         # Deadzone circle
         dz_radius = int(radius * config["deadzone"])
-        pygame.draw.circle(screen, (40, 50, 70), (center_x, center_y), radius)
-        pygame.draw.circle(screen, (80, 90, 110), (center_x, center_y), dz_radius, 2)
+        pygame.draw.circle(screen, (21, 91, 124), (center_x, center_y), radius)
+        pygame.draw.circle(screen, (159, 228, 240), (center_x, center_y), radius, 2)
+        pygame.draw.circle(screen, (125, 195, 214), (center_x, center_y), dz_radius, 2)
 
         # Plot current stick position
         ax = joy.get_axis(0) if joy.get_numaxes() > 0 else 0
@@ -118,14 +146,19 @@ while running:
             btn_x = 450 + (i % 4) * 70
             btn_y = 220 + (i // 4) * 70
             pressed = joy.get_button(i)
-            c = (75, 220, 120) if pressed else (30, 40, 60)
+            c = (75, 220, 160) if pressed else (28, 103, 133)
             pygame.draw.circle(screen, c, (btn_x, btn_y), 25)
+            pygame.draw.circle(screen, (168, 231, 242), (btn_x, btn_y), 25, 1)
             lbl = font_md.render(str(i), True, (255, 255, 255))
             screen.blit(lbl, (btn_x - lbl.get_width()//2, btn_y - lbl.get_height()//2))
 
     else:
-        err = font_lg.render("No Gamepad Detected", True, (240, 80, 80))
+        err = font_lg.render("No Gamepad Detected", True, (255, 225, 210))
         screen.blit(err, (50, 160))
+        screen.blit(font_md.render("Connect a controller to begin.", True, (203, 241, 247)), (50, 195))
+
+    screen.blit(font_small.render("[LEFT/RIGHT] or [LB/RB] Switch controller", True,
+                                  (195, 234, 243)), (50, 445))
 
     pygame.display.flip()
 

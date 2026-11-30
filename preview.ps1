@@ -12,7 +12,7 @@ Write-Host "Building the Linux preview..." -ForegroundColor Cyan
 if ($LASTEXITCODE -ne 0) { throw "Docker preview build failed." }
 
 $mounts = @()
-foreach ($item in @("launcher.py", "controller_support.py", "config", "content", "sfx")) {
+foreach ($item in @("launcher.py", "controller_support.py", "aero_theme.py", "battery_monitor.py", "library_state.py", "storage_stats.py", "config", "content", "sfx")) {
     $mounts += @("--mount", "type=bind,source=$(Join-Path $root $item),target=/source/$item,readonly")
 }
 Write-Host "Starting the preview..." -ForegroundColor Cyan

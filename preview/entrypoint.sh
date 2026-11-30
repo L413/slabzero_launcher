@@ -4,6 +4,10 @@ set -eu
 mkdir -p /home/preview/app
 cp /source/launcher.py /home/preview/app/
 cp /source/controller_support.py /home/preview/app/
+cp /source/aero_theme.py /home/preview/app/
+cp /source/battery_monitor.py /home/preview/app/
+cp /source/library_state.py /home/preview/app/
+cp /source/storage_stats.py /home/preview/app/
 cp -R /source/config /source/content /source/sfx /home/preview/app/
 cd /home/preview/app
 

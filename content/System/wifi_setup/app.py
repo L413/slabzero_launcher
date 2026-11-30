@@ -5,6 +5,7 @@ import platform
 import pygame
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
 from controller_support import refresh_joysticks
+from aero_theme import AeroBackground, draw_glass_row, draw_header
 
 IS_LINUX = platform.system() == "Linux"
 
@@ -21,6 +22,7 @@ clock = pygame.time.Clock()
 font_large = pygame.font.Font(None, 34)
 font_med = pygame.font.Font(None, 24)
 font_small = pygame.font.Font(None, 18)
+aero = AeroBackground()
 
 joysticks = refresh_joysticks([])
 
@@ -136,7 +138,7 @@ while running:
             analog_debounced = False
 
     if state == "SCANNING":
-        screen.fill((10, 15, 24))
+        aero.draw(screen)
         txt = font_large.render("Scanning Wi-Fi Networks...", True, (200, 220, 240))
         screen.blit(txt, (SCREEN_WIDTH // 2 - txt.get_width() // 2, 220))
         pygame.display.flip()
@@ -177,7 +179,7 @@ while running:
                 entered_password += key_char
 
     if state == "CONNECTING":
-        screen.fill((10, 15, 24))
+        aero.draw(screen)
         target_ssid = networks[selected_idx]["ssid"]
         txt = font_large.render(f"Connecting to {target_ssid}...", True, (200, 220, 240))
         screen.blit(txt, (SCREEN_WIDTH // 2 - txt.get_width() // 2, 220))
@@ -193,13 +195,9 @@ while running:
             state = "SCANNING"
 
     # --- RENDERING ---
-    screen.fill((10, 16, 26))
-
-    pygame.draw.rect(screen, (18, 28, 44), (0, 0, SCREEN_WIDTH, 60))
-    title = font_large.render("Network Settings", True, (240, 245, 255))
-    screen.blit(title, (24, 15))
-    hint = font_small.render("[D-PAD/STICK] Move   [A] Select   [B] Back/Exit", True, (140, 160, 180))
-    screen.blit(hint, (SCREEN_WIDTH - hint.get_width() - 24, 22))
+    aero.draw(screen)
+    draw_header(screen, "Network Settings", font_large,
+                "[D-PAD/STICK] Move   [A] Select   [B] Back/Exit", font_small)
 
     if state == "LIST":
         max_visible = 6
@@ -213,17 +211,13 @@ while running:
             y = 75 + (i - list_scroll) * 60
             is_sel = (i == selected_idx)
 
-            if is_sel:
-                pygame.draw.rect(screen, (32, 64, 100), (20, y, SCREEN_WIDTH - 40, 52), border_radius=8)
-                pygame.draw.rect(screen, (75, 140, 220), (20, y, SCREEN_WIDTH - 40, 52), width=2, border_radius=8)
-            else:
-                pygame.draw.rect(screen, (16, 24, 36), (20, y, SCREEN_WIDTH - 40, 52), border_radius=8)
+            draw_glass_row(screen, (20, y, SCREEN_WIDTH - 40, 52), is_sel)
 
-            txt_color = (255, 255, 255) if is_sel else (180, 190, 205)
+            txt_color = (255, 255, 255) if is_sel else (205, 235, 245)
             s_name = font_med.render(item["ssid"], True, txt_color)
             screen.blit(s_name, (40, y + 16))
 
-            sec_txt = font_small.render(item["sec"], True, (130, 150, 170))
+            sec_txt = font_small.render(item["sec"], True, (204, 235, 243))
             screen.blit(sec_txt, (SCREEN_WIDTH - 220, y + 18))
 
             sig_pct = item["signal"]
@@ -232,11 +226,11 @@ while running:
                 bx = SCREEN_WIDTH - 90 + (b * 10)
                 bh = 6 + (b * 4)
                 by = y + 36 - bh
-                b_color = (75, 200, 120) if b < bars else (40, 55, 70)
+                b_color = (135, 250, 186) if b < bars else (38, 104, 127)
                 pygame.draw.rect(screen, b_color, (bx, by, 6, bh), border_radius=2)
 
             if item["active"]:
-                connected_tag = font_small.render("CONNECTED", True, (75, 220, 120))
+                connected_tag = font_small.render("CONNECTED", True, (166, 255, 200))
                 screen.blit(connected_tag, (SCREEN_WIDTH - 330, y + 18))
 
     elif state == "PASSWORD":
@@ -244,8 +238,7 @@ while running:
         pwd_label = font_med.render(f"Password for: {target_ssid}", True, (210, 225, 245))
         screen.blit(pwd_label, (50, 80))
 
-        pygame.draw.rect(screen, (16, 24, 38), (50, 110, SCREEN_WIDTH - 100, 42), border_radius=6)
-        pygame.draw.rect(screen, (60, 110, 170), (50, 110, SCREEN_WIDTH - 100, 42), width=2, border_radius=6)
+        draw_glass_row(screen, (50, 110, SCREEN_WIDTH - 100, 42))
         masked = "*" * len(entered_password)
         pwd_surf = font_large.render(masked + ("_" if (current_time // 400) % 2 == 0 else ""), True, (255, 255, 255))
         screen.blit(pwd_surf, (64, 118))
@@ -262,12 +255,8 @@ while running:
                 ky = start_y + r_i * (key_h + 8)
                 is_cur_key = (r_i == kb_row and c_i == kb_col)
 
-                bg_c = (50, 110, 180) if is_cur_key else (22, 34, 52)
-                border_c = (140, 200, 255) if is_cur_key else (40, 55, 78)
-
                 kw = key_w * 2 if ch in ("SPACE", "ENTER", "BACK") else key_w
-                pygame.draw.rect(screen, bg_c, (kx, ky, kw, key_h), border_radius=6)
-                pygame.draw.rect(screen, border_c, (kx, ky, kw, key_h), width=1, border_radius=6)
+                draw_glass_row(screen, (kx, ky, kw, key_h), is_cur_key)
 
                 lbl = font_med.render(ch, True, (255, 255, 255))
                 screen.blit(lbl, (kx + kw // 2 - lbl.get_width() // 2, ky + key_h // 2 - lbl.get_height() // 2))

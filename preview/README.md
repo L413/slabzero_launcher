@@ -15,6 +15,26 @@ A standard browser-recognized controller can be connected at any time. Click the
 preview and press a controller button to let the browser recognize it. The D-pad
 and left stick map to arrow keys, A to Enter, B to Escape, and X to X. These are
 keyboard events, so the gamepad tester cannot show the physical controller.
+On the handheld or a desktop running the launcher directly, the controller
+calibrator detects controllers connected while it is open and selects the newly
+connected device. Use Left/Right or LB/RB to switch between connected controllers.
+
+Select or click an app icon to open its menu. Choose Start, App Info, or Cancel;
+App Info shows playtime, runs, and average session length. Use the arrow keys or
+controller to move between menu buttons, and Escape or B to go back.
+Use Add to Favorites or Remove Favorite in an app's menu to manage the
+Favorites row. The Recent row appears after launching apps, with the most
+recent first. These rows only show apps that are currently available.
+
+Storage Manager lists app folders outside System by size, including saves,
+without deleting anything. It also scans supported removable content locations;
+symbolic links are excluded. Refresh the list with Y or R.
+
+The launcher shows a persistent warning at 15% or below when the battery is not
+plugged in or charging. The remaining-time estimate appears only when the device
+reports a usable time or discharge rate; otherwise it is unavailable. Warnings
+are shown in the launcher, not over a running game. The browser preview does not
+simulate a battery.
 
 The preview runs Linux on the PC, not the handheld's ARM64 hardware. Audio is
 disabled, and the launcher runs on a temporary copy of the project, so changes

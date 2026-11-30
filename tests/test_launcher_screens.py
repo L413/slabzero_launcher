@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -26,7 +27,7 @@ state = {"seen": set(), "fps": False, "key": None, "index": 0,
 steps = [pygame.K_DOWN, None]
 for _ in range(int(sys.argv[2])):
     steps.extend((pygame.K_RIGHT, None))
-steps.append(pygame.K_RETURN)
+steps.extend((pygame.K_RETURN, None, pygame.K_RETURN))
 
 font_class = pygame.font.Font
 class RecordingFont:
@@ -83,10 +84,240 @@ print("RESULT:" + json.dumps({"seen": sorted(state["seen"]),
                               "hotplug": sorted(state["hotplug"])}))
 """
 
+MODAL_DRIVER = r"""
+import json
+import os
+import runpy
+import subprocess
+import sys
+import pygame
+
+os.environ["SLABZERO_PREVIEW"] = "1"
+os.environ["SDL_VIDEODRIVER"] = "dummy"
+os.environ["SDL_AUDIODRIVER"] = "dummy"
+sys.path.insert(0, sys.argv[1])
+state = {"seen": set(), "step": 0, "launches": 0, "launch_time": None}
+font_class = pygame.font.Font
+class RecordingFont:
+    def __init__(self, *args, **kwargs):
+        self.font = font_class(*args, **kwargs)
+    def render(self, text, *args, **kwargs):
+        state["seen"].add(text)
+        return self.font.render(text, *args, **kwargs)
+    def __getattr__(self, name):
+        return getattr(self.font, name)
+pygame.font.Font = RecordingFont
+
+def fake_run(*args, **kwargs):
+    state["launches"] += 1
+    state["launch_time"] = pygame.time.get_ticks()
+subprocess.run = fake_run
+original_events = pygame.event.get
+def events(*args, **kwargs):
+    result = original_events(*args, **kwargs)
+    step = state["step"]
+    if step == 0 and any(text.endswith(" FPS") for text in state["seen"]):
+        pos = (266, 240)  # app icon
+    elif step == 1 and "Select an action" in state["seen"]:
+        pos = (400, 242)  # app info
+    elif step == 2 and "AVG. SESSION" in state["seen"]:
+        pos = (400, 336)  # back
+    elif step == 3:
+        pos = (400, 322)  # cancel
+    elif step == 4:
+        pos = (266, 240)  # reopen
+    elif step == 5:
+        pos = (400, 202)  # start
+    else:
+        pos = None
+    if pos is not None:
+        result.append(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=pos))
+        state["step"] += 1
+    if state["launch_time"] is not None and pygame.time.get_ticks() - state["launch_time"] > 800:
+        result.append(pygame.event.Event(pygame.QUIT))
+    return result
+pygame.event.get = events
+try:
+    runpy.run_path(os.path.join(sys.argv[1], "launcher.py"), run_name="__main__")
+except SystemExit as exc:
+    if exc.code not in (0, None):
+        raise
+print("RESULT:" + json.dumps({"seen": sorted(state["seen"]), "launches": state["launches"]}))
+"""
+
+FAVORITES_DRIVER = r"""
+import json
+import os
+import runpy
+import subprocess
+import sys
+import pygame
+
+os.environ["SLABZERO_PREVIEW"] = "1"
+os.environ["SDL_VIDEODRIVER"] = "dummy"
+os.environ["SDL_AUDIODRIVER"] = "dummy"
+sys.path.insert(0, sys.argv[1])
+state = {"seen": set(), "step": 0, "launch_time": None, "launches": 0}
+font_class = pygame.font.Font
+class RecordingFont:
+    def __init__(self, *args, **kwargs):
+        self.font = font_class(*args, **kwargs)
+    def render(self, text, *args, **kwargs):
+        state["seen"].add(text)
+        return self.font.render(text, *args, **kwargs)
+    def __getattr__(self, name):
+        return getattr(self.font, name)
+pygame.font.Font = RecordingFont
+def fake_run(*args, **kwargs):
+    state["launches"] += 1
+    state["launch_time"] = pygame.time.get_ticks()
+subprocess.run = fake_run
+original_events = pygame.event.get
+def events(*args, **kwargs):
+    result = original_events(*args, **kwargs)
+    step = state["step"]
+    mode = sys.argv[2]
+    label = "Add to Favorites" if mode == "add" else "Remove Favorite"
+    if step == 0 and any(text.endswith(" FPS") for text in state["seen"]):
+        pos = (266, 240)
+    elif step == 1 and label in state["seen"]:
+        pos = (400, 282)
+    elif step == 2 and mode == "add" and "Added to Favorites" in state["seen"]:
+        pos = (266, 240)
+    elif step == 3 and mode == "add":
+        pos = (400, 202)
+    else:
+        pos = None
+    if pos is not None:
+        result.append(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=pos))
+        state["step"] += 1
+    if mode == "remove" and "Removed from Favorites" in state["seen"]:
+        result.append(pygame.event.Event(pygame.QUIT))
+    if state["launch_time"] is not None and pygame.time.get_ticks() - state["launch_time"] > 800:
+        result.append(pygame.event.Event(pygame.QUIT))
+    return result
+pygame.event.get = events
+try:
+    runpy.run_path(os.path.join(sys.argv[1], "launcher.py"), run_name="__main__")
+except SystemExit as exc:
+    if exc.code not in (0, None):
+        raise
+print("RESULT:" + json.dumps({"seen": sorted(state["seen"]), "launches": state["launches"]}))
+"""
+
+RECENT_DRIVER = r"""
+import json
+import os
+import runpy
+import subprocess
+import sys
+import pygame
+
+os.environ["SLABZERO_PREVIEW"] = "1"
+os.environ["SDL_VIDEODRIVER"] = "dummy"
+os.environ["SDL_AUDIODRIVER"] = "dummy"
+sys.path.insert(0, sys.argv[1])
+state = {"fps": False, "step": 0, "key": None, "cwd": None, "launch_time": None}
+font_class = pygame.font.Font
+class RecordingFont:
+    def __init__(self, *args, **kwargs):
+        self.font = font_class(*args, **kwargs)
+    def render(self, text, *args, **kwargs):
+        if text.endswith(" FPS"):
+            state["fps"] = True
+        return self.font.render(text, *args, **kwargs)
+    def __getattr__(self, name):
+        return getattr(self.font, name)
+pygame.font.Font = RecordingFont
+def fake_run(*args, **kwargs):
+    state["cwd"] = kwargs["cwd"]
+    state["launch_time"] = pygame.time.get_ticks()
+subprocess.run = fake_run
+original_events = pygame.event.get
+steps = [pygame.K_UP, None, pygame.K_RETURN, None, pygame.K_RETURN]
+def events(*args, **kwargs):
+    result = original_events(*args, **kwargs)
+    state["key"] = None
+    if state["fps"] and state["step"] < len(steps):
+        state["key"] = steps[state["step"]]
+        state["step"] += 1
+        if state["key"] is not None:
+            result.append(pygame.event.Event(pygame.KEYDOWN, key=state["key"]))
+    if state["launch_time"] is not None and pygame.time.get_ticks() - state["launch_time"] > 800:
+        result.append(pygame.event.Event(pygame.QUIT))
+    return result
+pygame.event.get = events
+class PressedKeys:
+    def __getitem__(self, key):
+        return key == state["key"]
+pygame.key.get_pressed = PressedKeys
+try:
+    runpy.run_path(os.path.join(sys.argv[1], "launcher.py"), run_name="__main__")
+except SystemExit as exc:
+    if exc.code not in (0, None):
+        raise
+print("RESULT:" + json.dumps({"cwd": state["cwd"]}))
+"""
+
+BATTERY_DRIVER = r"""
+import glob
+import json
+import os
+import runpy
+import sys
+import pygame
+
+os.environ["SLABZERO_PREVIEW"] = "1"
+os.environ["SDL_VIDEODRIVER"] = "dummy"
+os.environ["SDL_AUDIODRIVER"] = "dummy"
+sys.path.insert(0, sys.argv[1])
+import battery_monitor
+state = {"reads": 0, "seen": [], "plugged": False}
+def battery():
+    state["reads"] += 1
+    return {"percent": 15, "status": "Discharging",
+            "runtime_seconds": 3600 if state["reads"] == 1 else None,
+            "external_power": state["reads"] > 1}
+battery_monitor.read_battery = battery
+original_glob = glob.glob
+def safe_glob(pattern, *args, **kwargs):
+    if pattern.startswith(("/sys/class/backlight/", "/media/", "/mnt/")):
+        return []
+    return original_glob(pattern, *args, **kwargs)
+glob.glob = safe_glob
+sys.platform = "linux"
+font_class = pygame.font.Font
+class RecordingFont:
+    def __init__(self, *args, **kwargs):
+        self.font = font_class(*args, **kwargs)
+    def render(self, text, *args, **kwargs):
+        if text.startswith("LOW BATTERY") or text == "Plugged in":
+            state["seen"].append([state["reads"], text])
+        if text == "Plugged in":
+            state["plugged"] = True
+        return self.font.render(text, *args, **kwargs)
+    def __getattr__(self, name):
+        return getattr(self.font, name)
+pygame.font.Font = RecordingFont
+original_events = pygame.event.get
+def events(*args, **kwargs):
+    result = original_events(*args, **kwargs)
+    if state["plugged"]:
+        result.append(pygame.event.Event(pygame.QUIT))
+    return result
+pygame.event.get = events
+try:
+    runpy.run_path(os.path.join(sys.argv[1], "launcher.py"), run_name="__main__")
+except SystemExit as exc:
+    if exc.code not in (0, None):
+        raise
+print("RESULT:" + json.dumps(state["seen"]))
+"""
+
 
 class LauncherScreenTests(unittest.TestCase):
     def test_startup_fps_and_power_screens(self):
-        for right_presses, expected in ((5, "Shutting down"), (6, "Restart requested")):
+        for right_presses, expected in ((6, "Shutting down"), (7, "Restart requested")):
             with self.subTest(screen=expected):
                 result = subprocess.run(
                     [sys.executable, "-B", "-c", DRIVER, str(ROOT), str(right_presses)],
@@ -102,6 +333,108 @@ class LauncherScreenTests(unittest.TestCase):
                 self.assertIn("Closing the launcher", seen)
                 self.assertTrue(any(text.endswith(" FPS") and text[:-4].isdigit() for text in seen), seen)
                 self.assertEqual(observed["hotplug"], sorted(["Starting up", expected]))
+
+    def test_mouse_app_menu_info_cancel_and_start(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for name in ("launcher.py", "controller_support.py", "aero_theme.py",
+                         "battery_monitor.py", "library_state.py"):
+                (root / name).write_bytes((ROOT / name).read_bytes())
+            app = root / "content" / "Games" / "example"
+            app.mkdir(parents=True)
+            (app / "app.json").write_text(json.dumps({
+                "name": "Example", "author": "Maker", "exec": "example"
+            }))
+            (app / "stats.json").write_text(json.dumps({
+                "total_time_seconds": 7200, "launches": 4
+            }))
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", MODAL_DRIVER, str(root)],
+                cwd=root, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            lines = [line for line in result.stdout.splitlines() if line.startswith("RESULT:")]
+            self.assertEqual(len(lines), 1, result.stdout + result.stderr)
+            observed = json.loads(lines[0][len("RESULT:"):])
+            self.assertEqual(observed["launches"], 1)
+            for label in ("Start", "App Info", "Cancel", "PLAYTIME", "2h 0m",
+                          "RUNS", "4", "AVG. SESSION", "30m", "Category: Games", "Maker"):
+                self.assertIn(label, observed["seen"])
+            self.assertFalse(any(text.startswith("Played:") for text in observed["seen"]))
+            stats = json.loads((app / "stats.json").read_text())
+            self.assertEqual(stats["launches"], 5)
+
+    def test_favorites_and_recent_persist_across_restart(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for name in ("launcher.py", "controller_support.py", "aero_theme.py",
+                         "battery_monitor.py", "library_state.py"):
+                (root / name).write_bytes((ROOT / name).read_bytes())
+            app = root / "content" / "Games" / "example"
+            app.mkdir(parents=True)
+            (app / "app.json").write_text(json.dumps({"name": "Example", "exec": "example"}))
+            for mode in ("add", "remove"):
+                with self.subTest(mode=mode):
+                    result = subprocess.run(
+                        [sys.executable, "-B", "-c", FAVORITES_DRIVER, str(root), mode],
+                        cwd=root, capture_output=True, text=True, timeout=20,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    line = next(line for line in result.stdout.splitlines() if line.startswith("RESULT:"))
+                    observed = json.loads(line[len("RESULT:"):])
+                    state = json.loads((root / "config" / "library_state.json").read_text())
+                    key = os.path.normcase(os.path.abspath(app))
+                    self.assertIn(key, state["recent"])
+                    if mode == "add":
+                        self.assertEqual(observed["launches"], 1)
+                        self.assertIn(key, state["favorites"])
+                        self.assertIn("Favorites", observed["seen"])
+                        self.assertIn("Recent", observed["seen"])
+                    else:
+                        self.assertEqual(observed["launches"], 0)
+                        self.assertNotIn(key, state["favorites"])
+                        self.assertIn("Remove Favorite", observed["seen"])
+
+    def test_recent_row_starts_most_recent_available_app(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for name in ("launcher.py", "controller_support.py", "aero_theme.py",
+                         "battery_monitor.py", "library_state.py"):
+                (root / name).write_bytes((ROOT / name).read_bytes())
+            games = []
+            for name in ("Alpha", "Beta"):
+                app = root / "content" / "Games" / name
+                app.mkdir(parents=True)
+                (app / "app.json").write_text(json.dumps({"name": name, "exec": "example"}))
+                games.append(os.path.normcase(os.path.abspath(app)))
+            (root / "config").mkdir()
+            (root / "config" / "library_state.json").write_text(json.dumps({
+                "favorites": [], "recent": {games[0]: 1, games[1]: 2, "unplugged": 3}
+            }))
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", RECENT_DRIVER, str(root)],
+                cwd=root, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            line = next(line for line in result.stdout.splitlines() if line.startswith("RESULT:"))
+            self.assertEqual(os.path.normcase(json.loads(line[len("RESULT:"):])["cwd"]), games[1])
+
+    def test_low_battery_warning_clears_when_plugged_in(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for name in ("launcher.py", "controller_support.py", "aero_theme.py",
+                         "battery_monitor.py", "library_state.py"):
+                (root / name).write_bytes((ROOT / name).read_bytes())
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", BATTERY_DRIVER, str(root)],
+                cwd=root, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            line = next(line for line in result.stdout.splitlines() if line.startswith("RESULT:"))
+            seen = json.loads(line[len("RESULT:"):])
+            self.assertTrue(any(read == 1 and text.startswith("LOW BATTERY 15%") for read, text in seen))
+            self.assertIn([2, "Plugged in"], seen)
+            self.assertFalse(any(read >= 2 and text.startswith("LOW BATTERY") for read, text in seen))
 
 
 if __name__ == "__main__":

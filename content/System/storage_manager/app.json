@@ -1,0 +1,6 @@
+{
+  "name": "Storage Manager",
+  "exec": "python app.py",
+  "author": "System Utility",
+  "order": 6
+}

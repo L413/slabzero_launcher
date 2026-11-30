@@ -1,0 +1,131 @@
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+DRIVER = r"""
+import json
+import os
+import platform
+import pygame
+import runpy
+import subprocess
+import sys
+
+os.environ["SDL_VIDEODRIVER"] = "dummy"
+os.environ["SDL_AUDIODRIVER"] = "dummy"
+os.environ["SLABZERO_PREVIEW"] = "1"
+platform.system = lambda: "Windows"
+sys.path.insert(0, sys.argv[1])
+state = {"seen": set(), "frame": 0, "step": 0, "pads": []}
+
+class Pad:
+    def __init__(self, instance_id, name, x, y):
+        self.instance_id, self.name, self.axes = instance_id, name, (x, y)
+    def init(self): pass
+    def get_instance_id(self): return self.instance_id
+    def get_name(self): return self.name
+    def get_numaxes(self): return 2
+    def get_axis(self, index): return self.axes[index]
+    def get_numbuttons(self): return 0
+
+pygame.joystick.get_count = lambda: len(state["pads"])
+pygame.joystick.Joystick = lambda index: state["pads"][index]
+font_class = pygame.font.Font
+class RecordingFont:
+    def __init__(self, *args, **kwargs):
+        self.font = font_class(*args, **kwargs)
+    def render(self, text, *args, **kwargs):
+        state["seen"].add(text)
+        return self.font.render(text, *args, **kwargs)
+    def __getattr__(self, name):
+        return getattr(self.font, name)
+pygame.font.Font = RecordingFont
+
+class FakeProcess:
+    def poll(self): return None
+    def terminate(self): pass
+    def wait(self, timeout=None): return 0
+subprocess.Popen = lambda *args, **kwargs: FakeProcess()
+original_events = pygame.event.get
+def events(*args, **kwargs):
+    result = original_events(*args, **kwargs)
+    state["frame"] += 1
+    if sys.argv[3] == "hotplug":
+        step = state["step"]
+        if step == 0 and "No Gamepad Detected" in state["seen"]:
+            state["pads"].append(Pad(1, "Built-in", 0, 0))
+            result.append(pygame.event.Event(pygame.JOYDEVICEADDED, device_index=0))
+        elif step == 1 and "Controller 1/1: Built-in" in state["seen"]:
+            state["pads"].append(Pad(2, "USB Controller", 0.75, -0.25))
+            result.append(pygame.event.Event(pygame.JOYDEVICEADDED, device_index=1))
+        elif step == 2 and "Controller 2/2: USB Controller" in state["seen"]:
+            result.append(pygame.event.Event(pygame.JOYBUTTONDOWN, button=4))
+        elif step == 3 and "Controller 1/2: Built-in" in state["seen"]:
+            state["pads"].pop(0)
+            result.append(pygame.event.Event(pygame.JOYDEVICEREMOVED, instance_id=1))
+        elif step == 4 and "Controller 1/1: USB Controller" in state["seen"]:
+            result.append(pygame.event.Event(pygame.QUIT))
+        else:
+            return result
+        state["step"] += 1
+    elif state["frame"] > 4:
+        result.append(pygame.event.Event(pygame.QUIT))
+    return result
+pygame.event.get = events
+try:
+    runpy.run_path(os.path.join(sys.argv[1], sys.argv[2]), run_name="__main__")
+except SystemExit as exc:
+    if exc.code not in (0, None):
+        raise
+print("RESULT:" + json.dumps({"seen": sorted(state["seen"]), "step": state["step"]}))
+"""
+
+
+class SystemAppScreenTests(unittest.TestCase):
+    def run_app(self, app_path, mode="smoke"):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for name in ("controller_support.py", "aero_theme.py", "storage_stats.py"):
+                shutil.copyfile(ROOT / name, root / name)
+            app = root / app_path
+            app.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / app_path, app)
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", DRIVER, str(root), str(app_path), mode],
+                cwd=root, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            lines = [line for line in result.stdout.splitlines() if line.startswith("RESULT:")]
+            self.assertEqual(len(lines), 1, result.stdout + result.stderr)
+            return json.loads(lines[0][len("RESULT:"):])
+
+    def test_controller_hotplug_selection_and_disconnect(self):
+        result = self.run_app(Path("content") / "System" / "gamepad_tester" / "app.py", "hotplug")
+        self.assertEqual(result["step"], 5)
+        self.assertIn("X: 0.750   Y: -0.250", result["seen"])
+        self.assertIn("Controller 1/2: Built-in", result["seen"])
+        self.assertIn("Controller 1/1: USB Controller", result["seen"])
+
+    def test_system_screens_render(self):
+        apps = (
+            ("display_config", "app.py", "Display & Power"),
+            ("wifi_setup", "app.py", "Network Settings"),
+            ("file_manager", "run.py", "SLAB FILE MANAGER"),
+            ("web_manager", "run.py", "Wireless Content Manager"),
+            ("storage_manager", "app.py", "Storage Manager"),
+        )
+        for folder, filename, title in apps:
+            with self.subTest(app=folder):
+                result = self.run_app(Path("content") / "System" / folder / filename)
+                self.assertIn(title, result["seen"])
+
+
+if __name__ == "__main__":
+    unittest.main()

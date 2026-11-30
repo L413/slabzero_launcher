@@ -4,12 +4,14 @@ import glob
 import math
 import time
 import json
-import random
 import shutil
 import datetime
 import subprocess
 import pygame
 from controller_support import refresh_joysticks
+from aero_theme import AeroBackground
+from battery_monitor import format_runtime, is_low_battery, read_battery
+from library_state import load_library_state, save_library_state
 
 # ==============================================================================
 # CONFIGURATION & STATE
@@ -25,9 +27,19 @@ CONTENT_DIR = os.path.join(BASE_DIR, "content")
 SFX_DIR = os.path.join(BASE_DIR, "sfx")
 CONFIG_DIR = os.path.join(BASE_DIR, "config")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "settings_config.json")
+LIBRARY_FILE = os.path.join(CONFIG_DIR, "library_state.json")
 
 for d in [CONTENT_DIR, SFX_DIR, CONFIG_DIR]:
     os.makedirs(d, exist_ok=True)
+
+library_notice = ""
+library_notice_until = 0
+try:
+    library_state = load_library_state(LIBRARY_FILE)
+except (OSError, UnicodeError, ValueError) as error:
+    library_state = None
+    library_notice = f"Library data unavailable: {error}"
+    print(library_notice, file=sys.stderr)
 
 system_config = {"brightness": 80, "sleep_timeout": 5, "deadzone": 0.55}
 if os.path.exists(CONFIG_FILE):
@@ -48,15 +60,11 @@ ACTIVE_ICON_SIZE = 120
 SPACING_X = 150
 SPACING_Y = 180  
 
-BG_TOP = (8, 15, 25)
-BG_BOTTOM = (25, 55, 80)
-WAVE_COLOR = (180, 210, 255)
 TEXT_WHITE = (245, 245, 245)
-TEXT_SHADOW = (5, 5, 8)
+TEXT_SHADOW = (6, 35, 54)
 
 REPEAT_INITIAL_DELAY = 350
 REPEAT_RATE = 110
-BUBBLE_SPEED = 0.3
 
 # ==============================================================================
 # HARDWARE MONITORING (Backlight, Battery, Wi-Fi, Thermals, Storage)
@@ -76,14 +84,14 @@ def apply_hardware_brightness(pct):
 
 apply_hardware_brightness(SYSTEM_BRIGHTNESS)
 
-hud_last_update = 0
-batt_pct = 100
+hud_last_update = -4000
+battery = None
 wifi_up = False
 cpu_temp_c = 42
 storage_free_str = "-- GB"
 
 def update_hud_stats():
-    global batt_pct, wifi_up, cpu_temp_c, storage_free_str
+    global battery, wifi_up, cpu_temp_c, storage_free_str
     
     # Storage Space (Feature 13)
     try:
@@ -101,14 +109,7 @@ def update_hud_stats():
         except Exception:
             wifi_up = False
         
-        # Battery Fuel Gauge
-        batt_paths = glob.glob("/sys/class/power_supply/BAT*/capacity")
-        if batt_paths:
-            try:
-                with open(batt_paths[0], "r") as f:
-                    batt_pct = int(f.read().strip())
-            except Exception:
-                pass
+        battery = read_battery()
 
         # SoC Thermal Reading (Feature 11)
         try:
@@ -215,13 +216,8 @@ resume_sfx = load_sfx("resume", 0.6)
 
 joysticks = refresh_joysticks([])
 
-bg_surface = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT))
-for y in range(SCREEN_HEIGHT):
-    blend = y / SCREEN_HEIGHT
-    r = int(BG_TOP[0] * (1 - blend) + BG_BOTTOM[0] * blend)
-    g = int(BG_TOP[1] * (1 - blend) + BG_BOTTOM[1] * blend)
-    b = int(BG_TOP[2] * (1 - blend) + BG_BOTTOM[2] * blend)
-    pygame.draw.line(bg_surface, (r, g, b), (0, y), (SCREEN_WIDTH, y))
+aero = AeroBackground(SCREEN_WIDTH, SCREEN_HEIGHT)
+bg_surface = aero.background
 
 # ==============================================================================
 # GRAPHICS HELPERS
@@ -236,7 +232,7 @@ def draw_shadow_text(surface, text, font, x, y, align="center", alpha=255, color
         x -= text_surf.get_width() // 2
     elif align == "right":
         x -= text_surf.get_width()
-    surface.blit(shadow_surf, (x + 2, y + 2))
+    surface.blit(shadow_surf, (x + 1, y + 1))
     surface.blit(text_surf, (x, y))
 
 def show_transition_screen(title, detail, duration_ms=1400):
@@ -272,30 +268,16 @@ if not show_transition_screen("Starting up", "Preparing the launcher"):
 
 def create_sleek_icon(size, text_char, alpha=255):
     surf = pygame.Surface((size, size), pygame.SRCALPHA)
-    pygame.draw.rect(surf, (255, 255, 255, int(alpha * 0.1)), (0, 0, size, size), border_radius=16)
-    pygame.draw.rect(surf, (255, 255, 255, int(alpha * 0.4)), (0, 0, size, size), width=2, border_radius=16)
+    pygame.draw.circle(surf, (135, 225, 255, int(alpha * 0.2)), (size // 2, size // 2), size // 2)
+    pygame.draw.circle(surf, (230, 255, 255, int(alpha * 0.6)), (size // 2, size // 2), size // 2 - 1, 2)
     char_surf = title_font.render(text_char, True, (255, 255, 255, alpha))
     surf.blit(char_surf, (size // 2 - char_surf.get_width() // 2, size // 2 - char_surf.get_height() // 2))
     return surf
 
-def create_glow(size):
-    glow = pygame.Surface((size * 2, size * 2), pygame.SRCALPHA)
-    center = size
-    for r in range(size, 0, -2):
-        alpha = int(40 * (1 - (r / size)))
-        pygame.draw.circle(glow, (255, 255, 255, alpha), (center, center), r)
-    return glow
-
-active_glow = create_glow(ACTIVE_ICON_SIZE)
-
-bubbles = []
-for _ in range(30):
-    bubbles.append({
-        'x': random.uniform(0, SCREEN_WIDTH), 'y': random.uniform(0, SCREEN_HEIGHT),
-        'r': random.randint(5, 20), 
-        'base_speed': random.uniform(-0.6, -1.8),
-        'vx': 0.0, 'vy': 0.0, 'alpha': random.randint(60, 160)
-    })
+active_glow = pygame.Surface((200, 200), pygame.SRCALPHA)
+for radius in range(98, 56, -2):
+    pygame.draw.circle(active_glow, (168, 244, 255, int((99 - radius) * 0.8)),
+                       (100, 100), radius)
 
 # ==============================================================================
 # DYNAMIC SCANNER
@@ -347,6 +329,7 @@ def scan_content_directory():
                             "name": app_title,
                             "exec": exec_cmd,
                             "author": manifest.get("author", "Homebrew"),
+                            "category": cat_name,
                             "dir": app_dir,
                             "order": manifest.get("order", 999),
                             "icon": n_icon,
@@ -370,7 +353,21 @@ def scan_content_directory():
                 "stats": {"total_time_seconds": 0, "launches": 0}
             })
 
+    if library_state is not None:
+        apps = [item for cat in final_cats for item in cat["items"] if item["exec"]]
+        favorites = set(library_state["favorites"])
+        favorite_items = [item for item in apps if app_key(item) in favorites]
+        recent_items = [item for item in apps if app_key(item) in library_state["recent"]]
+        recent_items.sort(key=lambda item: library_state["recent"][app_key(item)], reverse=True)
+        if favorite_items:
+            final_cats.append({"id": "__favorites__", "title": "Favorites", "items": favorite_items})
+        if recent_items:
+            final_cats.append({"id": "__recent__", "title": "Recent", "items": recent_items})
     return final_cats
+
+
+def app_key(item):
+    return os.path.normcase(os.path.abspath(item["dir"]))
 
 categories = scan_content_directory()
 if not categories:
@@ -400,6 +397,139 @@ is_screensaver = False
 hover_start_time = pygame.time.get_ticks()
 preview_tried = False
 input_lockout_until = 0
+modal_view = None
+modal_selection = 0
+icon_hitboxes = []
+info_back_button = pygame.Rect(246, 317, 308, 38)
+system_actions = {"shut down", "shutdown", "exit", "restart", "reboot"}
+
+
+def save_library_change(new_state, message):
+    global library_state, library_notice, library_notice_until
+    if library_state is None:
+        return False
+    try:
+        save_library_state(LIBRARY_FILE, new_state)
+    except (OSError, ValueError, TypeError) as error:
+        library_notice = f"Could not save library: {error}"
+        library_notice_until = 0
+        print(library_notice, file=sys.stderr)
+        return False
+    library_state = new_state
+    library_notice = message
+    library_notice_until = pygame.time.get_ticks() + 4000 if message else 0
+    return True
+
+
+def rescan_categories():
+    global categories, cat_idx, item_indices, row_scroll_x
+    current_id = categories[cat_idx]["id"]
+    current_key = app_key(categories[cat_idx]["items"][item_indices[cat_idx]])
+    previous = {
+        category["id"]: (app_key(category["items"][item_indices[index]]), row_scroll_x[index])
+        for index, category in enumerate(categories)
+    }
+    new_categories = scan_content_directory()
+    if not new_categories:
+        return
+    new_indices = []
+    new_scroll = []
+    for category in new_categories:
+        old_key, old_scroll = previous.get(category["id"], (None, 0.0))
+        index = next((i for i, item in enumerate(category["items"])
+                      if app_key(item) == old_key), 0)
+        new_indices.append(index)
+        new_scroll.append(old_scroll)
+    selected_category = next((i for i, category in enumerate(new_categories)
+                              if category["id"] == current_id
+                              and any(app_key(item) == current_key for item in category["items"])), None)
+    if selected_category is None:
+        selected_category = next((i for i, category in enumerate(new_categories)
+                                  if any(app_key(item) == current_key for item in category["items"])), 0)
+    for index, item in enumerate(new_categories[selected_category]["items"]):
+        if app_key(item) == current_key:
+            new_indices[selected_category] = index
+            break
+    categories = new_categories
+    cat_idx = selected_category
+    item_indices = new_indices
+    row_scroll_x = new_scroll
+
+
+def can_launch(item):
+    return bool(item["exec"]) or item["name"].strip().lower() in system_actions
+
+
+def menu_options(item):
+    if not item["exec"]:
+        return ("Start", "App Info", "Cancel")
+    is_favorite = library_state is not None and app_key(item) in library_state["favorites"]
+    return ("Start", "App Info", "Remove Favorite" if is_favorite else "Add to Favorites", "Cancel")
+
+
+def menu_button_rects(item):
+    if item["exec"]:
+        return [pygame.Rect(246, 185 + index * 40, 308, 34) for index in range(4)]
+    return [pygame.Rect(246, y, 308, 38) for y in (190, 236, 282)]
+
+
+def fit_text(text, font, width):
+    if font.size(text)[0] <= width:
+        return text
+    while text and font.size(text + "...")[0] > width:
+        text = text[:-1]
+    return text + "..."
+
+
+def draw_app_modal(item, category, view, selection):
+    overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
+    overlay.fill((2, 20, 42, 135))
+    screen.blit(overlay, (0, 0))
+    panel = pygame.Surface((350, 290), pygame.SRCALPHA)
+    pygame.draw.rect(panel, (12, 55, 85, 235), panel.get_rect(), border_radius=24)
+    pygame.draw.rect(panel, (157, 230, 249, 30), (2, 2, 346, 74), border_radius=22)
+    pygame.draw.rect(panel, (207, 250, 255, 145), panel.get_rect(), width=1, border_radius=24)
+    screen.blit(panel, (225, 95))
+    screen.blit(pygame.transform.smoothscale(item["icon"], (52, 52)), (246, 112))
+    draw_shadow_text(screen, fit_text(item["name"], title_font, 235),
+                     title_font, 313, 116, align="left")
+    draw_shadow_text(screen, fit_text(item["author"], meta_font, 235),
+                     meta_font, 313, 146, align="left", color=(195, 234, 243))
+    pygame.draw.line(screen, (112, 183, 204), (246, 176), (554, 176))
+
+    if view == "menu":
+        for index, (rect, label) in enumerate(zip(menu_button_rects(item), menu_options(item))):
+            selected = index == selection
+            if selected:
+                pygame.draw.rect(screen, (231, 252, 255), rect, border_radius=19)
+            else:
+                pygame.draw.line(screen, (82, 146, 171), (rect.x + 14, rect.bottom + 3),
+                                 (rect.right - 14, rect.bottom + 3))
+            if selected:
+                text = meta_font.render(label, True, (13, 57, 78))
+                screen.blit(text, (rect.x + 20, rect.centery - text.get_height() // 2))
+            else:
+                draw_shadow_text(screen, label, meta_font, rect.x + 20,
+                                 rect.centery - meta_font.get_height() // 2, align="left")
+        hint = "Select an action" if can_launch(item) else "No launch command configured."
+        draw_shadow_text(screen, hint, stats_font, 246, 350, align="left", color=(191, 226, 238))
+    else:
+        stats = item["stats"]
+        launches = stats["launches"]
+        average = stats["total_time_seconds"] // launches if launches else 0
+        for x, label, value in (
+            (246, "PLAYTIME", format_playtime(stats["total_time_seconds"])),
+            (356, "RUNS", str(launches)),
+            (446, "AVG. SESSION", format_playtime(average)),
+        ):
+            draw_shadow_text(screen, label, stats_font, x, 201, align="left",
+                             color=(190, 228, 239))
+            draw_shadow_text(screen, value, cat_font, x, 225, align="left")
+        draw_shadow_text(screen, fit_text(f"Category: {category}", meta_font, 308),
+                         meta_font, 246, 270, align="left", color=(195, 234, 243))
+        pygame.draw.rect(screen, (231, 252, 255), info_back_button, border_radius=19)
+        text = meta_font.render("Back", True, (13, 57, 78))
+        screen.blit(text, text.get_rect(center=info_back_button.center))
 
 # Screensaver State
 ss_pos_x = float(SCREEN_WIDTH // 2)
@@ -458,6 +588,7 @@ while running:
 
     action = None
     input_detected = False
+    clicked_icon = None
 
     # Check Input Lockout Guard
     if current_time < input_lockout_until:
@@ -471,7 +602,8 @@ while running:
         if event.type == pygame.QUIT:
             running = False
         
-        if event.type in (pygame.KEYDOWN, pygame.JOYBUTTONDOWN, pygame.JOYHATMOTION):
+        if event.type in (pygame.KEYDOWN, pygame.JOYBUTTONDOWN, pygame.JOYHATMOTION,
+                          pygame.MOUSEBUTTONDOWN):
             input_detected = True
         elif event.type == pygame.JOYAXISMOTION:
             if abs(event.value) > STICK_DEADZONE:
@@ -479,9 +611,27 @@ while running:
 
         if event.type == pygame.KEYDOWN:
             if event.key in (pygame.K_RETURN, pygame.K_SPACE): action = "SELECT"
-            elif event.key == pygame.K_ESCAPE: running = False
+            elif event.key == pygame.K_ESCAPE: action = "BACK"
         elif event.type == pygame.JOYBUTTONDOWN:
             if event.button == 0: action = "SELECT"
+            elif event.button == 1: action = "BACK"
+        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            if modal_view == "menu":
+                item = categories[cat_idx]["items"][item_indices[cat_idx]]
+                for index, rect in enumerate(menu_button_rects(item)):
+                    if rect.collidepoint(event.pos):
+                        modal_selection = index
+                        action = "SELECT"
+                        break
+            elif modal_view == "info":
+                if info_back_button.collidepoint(event.pos):
+                    action = "BACK"
+            else:
+                for rect, category_index, item_index in reversed(icon_hitboxes):
+                    if rect.collidepoint(event.pos):
+                        clicked_icon = (category_index, item_index)
+                        action = "SELECT"
+                        break
 
     joysticks = refresh_joysticks(joysticks, events)
 
@@ -524,6 +674,7 @@ while running:
             is_dimmed = False
             is_blanked = False
             action = None
+            clicked_icon = None
             raw_direction = None
             active_held_dir = None
 
@@ -543,6 +694,8 @@ while running:
     else:
         active_held_dir = None
 
+    if clicked_icon is not None and action == "SELECT":
+        cat_idx, item_indices[clicked_icon[0]] = clicked_icon
     current_cat_items = categories[cat_idx]["items"]
 
     # --- 2. IDLE & SCREENSAVER TIMERS (Feature 9) ---
@@ -568,7 +721,48 @@ while running:
         if action in ["UP", "DOWN", "LEFT", "RIGHT"] and move_sfx:
             move_sfx.play()
 
-        if action == "RIGHT" and current_cat_items:
+        if modal_view:
+            if action == "BACK":
+                modal_view = "menu" if modal_view == "info" else None
+            elif modal_view == "info" and action == "SELECT":
+                modal_view = "menu"
+            elif modal_view == "menu":
+                item = current_cat_items[item_indices[cat_idx]]
+                options = menu_options(item)
+                if action in ("LEFT", "UP"):
+                    modal_selection = (modal_selection - 1) % len(options)
+                elif action in ("RIGHT", "DOWN"):
+                    modal_selection = (modal_selection + 1) % len(options)
+                elif action == "SELECT":
+                    if select_sfx: select_sfx.play()
+                    if modal_selection == 0:
+                        if can_launch(current_cat_items[item_indices[cat_idx]]):
+                            modal_view = None
+                            action = "LAUNCH"
+                    elif modal_selection == 1:
+                        modal_view = "info"
+                    elif item["exec"] and modal_selection == 2:
+                        if library_state is not None:
+                            favorites = list(library_state["favorites"])
+                            key = app_key(item)
+                            if key in favorites:
+                                favorites.remove(key)
+                                message = "Removed from Favorites"
+                            else:
+                                favorites.append(key)
+                                message = "Added to Favorites"
+                            new_state = dict(library_state, favorites=favorites)
+                            if save_library_change(new_state, message):
+                                rescan_categories()
+                                modal_view = None
+                    else:
+                        modal_view = None
+            if action != "LAUNCH":
+                action = None
+
+        if action == "BACK":
+            running = False
+        elif action == "RIGHT" and current_cat_items:
             item_indices[cat_idx] = (item_indices[cat_idx] + 1) % len(current_cat_items)
         elif action == "LEFT" and current_cat_items:
             item_indices[cat_idx] = (item_indices[cat_idx] - 1) % len(current_cat_items)
@@ -577,12 +771,15 @@ while running:
         elif action == "UP":
             cat_idx = (cat_idx - 1) % len(categories)
         elif action == "SELECT" and current_cat_items:
-            app_to_run = current_cat_items[item_indices[cat_idx]]
+            modal_view = "menu"
+            modal_selection = 0
             if select_sfx: select_sfx.play()
+        elif action == "LAUNCH" and current_cat_items:
+            app_to_run = current_cat_items[item_indices[cat_idx]]
 
             # Intercept internal launcher actions before spawning subprocesses.
             target_name = app_to_run.get("name", "").strip().lower()
-            if target_name in {"shut down", "shutdown", "exit", "restart", "reboot"}:
+            if target_name in system_actions:
                 print(f"[SYSTEM] Exiting launcher via {app_to_run['name']}...")
                 pygame.mixer.music.stop()
                 if target_name in {"restart", "reboot"}:
@@ -595,6 +792,10 @@ while running:
                 sys.exit(0)
 
             if app_to_run["exec"]:
+                if library_state is not None:
+                    recent = dict(library_state["recent"])
+                    recent[app_key(app_to_run)] = time.time()
+                    save_library_change(dict(library_state, recent=recent), "")
                 center_x = SCREEN_WIDTH // 3
                 center_y = SCREEN_HEIGHT // 2
                 
@@ -643,13 +844,7 @@ while running:
                     if resume_sfx:
                         resume_sfx.play()
 
-                    new_cats = scan_content_directory()
-                    if new_cats:
-                        categories = new_cats
-                        cat_idx = min(cat_idx, len(categories) - 1)
-                        item_indices = [min(item_indices[i] if i < len(item_indices) else 0, len(c["items"]) - 1) for i, c in enumerate(categories)]
-                        while len(row_scroll_x) < len(categories):
-                            row_scroll_x.append(0.0)
+                    rescan_categories()
 
                     joysticks = refresh_joysticks(joysticks, pygame.event.get())
                     active_held_dir = None
@@ -658,7 +853,7 @@ while running:
                     input_lockout_until = pygame.time.get_ticks() + 500
 
     # Audio Preview Trigger
-    if not is_blanked and not is_dimmed and not is_screensaver and not preview_tried:
+    if not modal_view and not is_blanked and not is_dimmed and not is_screensaver and not preview_tried:
         if current_time - hover_start_time > 1500 and not preview_channel.get_busy():
             preview_tried = True
             cur_item = categories[cat_idx]["items"][item_indices[cat_idx]]
@@ -705,13 +900,11 @@ while running:
         continue
 
     # Standard Launcher Rendering
-    screen.blit(bg_surface, (0, 0))
     center_x = SCREEN_WIDTH // 3
     center_y = SCREEN_HEIGHT // 2
 
-    prev_scroll_y = scroll_y
     prev_scroll_x = row_scroll_x[cat_idx]
-
+    prev_scroll_y = scroll_y
     for i in range(len(categories)):
         target_scroll_x = item_indices[i] * SPACING_X
         row_scroll_x[i] += (target_scroll_x - row_scroll_x[i]) * LERP_SPEED
@@ -719,33 +912,16 @@ while running:
     target_scroll_y = cat_idx * SPACING_Y
     scroll_y += (target_scroll_y - scroll_y) * LERP_SPEED
 
-    delta_x = row_scroll_x[cat_idx] - prev_scroll_x
-    delta_y = scroll_y - prev_scroll_y
+    aero.draw(screen, row_scroll_x[cat_idx] - prev_scroll_x, scroll_y - prev_scroll_y)
 
-    for b in bubbles:
-        force_multiplier = b['r'] * 0.012 * BUBBLE_SPEED
-        b['vx'] -= delta_x * force_multiplier
-        b['vy'] -= delta_y * force_multiplier
-        b['x'] += b['vx']
-        b['y'] += (b['base_speed'] * BUBBLE_SPEED) + b['vy']
-        b['vx'] *= 0.85
-        b['vy'] *= 0.85
-        
-        if b['y'] + b['r'] < 0: b['y'] = SCREEN_HEIGHT + b['r']; b['x'] = random.uniform(0, SCREEN_WIDTH)
-        if b['y'] - b['r'] > SCREEN_HEIGHT: b['y'] = -b['r']
-        if b['x'] + b['r'] < 0: b['x'] = SCREEN_WIDTH + b['r']
-        if b['x'] - b['r'] > SCREEN_WIDTH: b['x'] - b['r']
-
-        dia = b['r'] * 2
-        bub_surf = pygame.Surface((dia, dia), pygame.SRCALPHA)
-        pygame.draw.circle(bub_surf, (255, 255, 255, max(10, b['alpha'] // 4)), (b['r'], b['r']), b['r'])
-        pygame.draw.circle(bub_surf, (255, 255, 255, b['alpha']), (b['r'], b['r']), b['r'], width=1)
-        hl_r = max(1, int(b['r'] * 0.25))
-        pygame.draw.circle(bub_surf, (255, 255, 255, min(255, b['alpha'] * 2)), (int(b['r'] * 0.5), int(b['r'] * 0.5)), hl_r)
-        screen.blit(bub_surf, (int(b['x'] - b['r']), int(b['y'] - b['r'])))
-
-    draw_shadow_text(screen, "S L A B   Z E R O", meta_font, 20, 20, align="left")
-    draw_shadow_text(screen, f"{clock.get_fps():.0f} FPS", stats_font, 20, 42, align="left", color=(160, 185, 210))
+    header = pygame.Surface((SCREEN_WIDTH, 62), pygame.SRCALPHA)
+    header.fill((9, 41, 75, 85))
+    screen.blit(header, (0, 0))
+    pygame.draw.line(screen, (106, 183, 205), (20, 62), (780, 62))
+    draw_shadow_text(screen, "SLAB ZERO", meta_font, 24, 16, align="left", color=(222, 251, 255))
+    draw_shadow_text(screen, f"{clock.get_fps():.0f} FPS", stats_font, 24, 37, align="left", color=(186, 226, 238))
+    draw_shadow_text(screen, "YOUR LIBRARY", stats_font, 24, 82, align="left", color=(193, 235, 243))
+    icon_hitboxes = []
 
     # Categories & Non-Active Icons
     for c_i, category in enumerate(categories):
@@ -764,7 +940,10 @@ while running:
             
             icon_alpha = 255 if is_current_cat else 120
             item["icon"].set_alpha(icon_alpha)
+            tile = pygame.Rect(x_pos - ICON_SIZE // 2 - 8, y_pos - ICON_SIZE // 2 - 8,
+                               ICON_SIZE + 16, ICON_SIZE + 16)
             screen.blit(item["icon"], (x_pos - ICON_SIZE // 2, y_pos - ICON_SIZE // 2))
+            icon_hitboxes.append((tile, c_i, i_i))
 
     # Active Highlight & Statistics Display (Feature 15)
     active_cat = categories[cat_idx]
@@ -773,22 +952,15 @@ while running:
         x_pos = int(center_x + (item_indices[cat_idx] * SPACING_X) - row_scroll_x[cat_idx])
         y_pos = center_y
 
-        pulse = math.sin(current_time * 0.005) * 0.15 + 0.85
-        glow_w = int(active_glow.get_width() * pulse)
-        glow_h = int(active_glow.get_height() * pulse)
-        scaled_glow = pygame.transform.smoothscale(active_glow, (glow_w, glow_h))
-        screen.blit(scaled_glow, (x_pos - glow_w // 2, y_pos - glow_h // 2))
-
+        tile = pygame.Rect(x_pos - ACTIVE_ICON_SIZE // 2 - 8, y_pos - ACTIVE_ICON_SIZE // 2 - 8,
+                           ACTIVE_ICON_SIZE + 16, ACTIVE_ICON_SIZE + 16)
+        screen.blit(active_glow, (x_pos - 100, y_pos - 100))
         screen.blit(active_item["active_icon"], (x_pos - ACTIVE_ICON_SIZE // 2, y_pos - ACTIVE_ICON_SIZE // 2))
+        icon_hitboxes.append((tile, cat_idx, item_indices[cat_idx]))
         
         draw_shadow_text(screen, active_item["name"], title_font, x_pos, y_pos + 75, align="center")
         draw_shadow_text(screen, active_item["author"], meta_font, x_pos, y_pos + 97, align="center", color=(180, 200, 230))
         
-        # Display Stats: Played Time & Launch Counter
-        time_str = format_playtime(active_item["stats"]["total_time_seconds"])
-        stats_str = f"Played: {time_str}  •  Runs: {active_item['stats']['launches']}"
-        draw_shadow_text(screen, stats_str, stats_font, x_pos, y_pos + 118, align="center", color=(130, 160, 190))
-
     # --- HUD STATUS BAR (Features 11 & 13) ---
     hud_x = SCREEN_WIDTH - 20
 
@@ -800,10 +972,15 @@ while running:
     # 2. Battery
     pygame.draw.rect(screen, (200, 200, 200), (hud_x - 26, 22, 26, 12), width=1, border_radius=2)
     pygame.draw.rect(screen, (200, 200, 200), (hud_x, 25, 2, 6))
-    fill_w = int(22 * (batt_pct / 100.0))
-    b_col = (75, 220, 120) if batt_pct > 20 else (240, 80, 80)
-    pygame.draw.rect(screen, b_col, (hud_x - 24, 24, fill_w, 8), border_radius=1)
+    if battery is not None:
+        fill_w = int(22 * (battery["percent"] / 100.0))
+        b_col = (255, 135, 105) if is_low_battery(battery) else (75, 220, 120)
+        if fill_w:
+            pygame.draw.rect(screen, b_col, (hud_x - 24, 24, fill_w, 8), border_radius=1)
     hud_x -= 38
+    percent_text = f"{battery['percent']}%" if battery is not None else "--%"
+    draw_shadow_text(screen, percent_text, meta_font, hud_x, 20, align="right")
+    hud_x -= meta_font.size(percent_text)[0] + 12
 
     # 3. Wi-Fi
     if wifi_up:
@@ -822,6 +999,40 @@ while running:
 
     # 5. Storage Free Indicator (Feature 13)
     draw_shadow_text(screen, storage_free_str, meta_font, hud_x, 20, align="right", color=(160, 185, 210))
+
+    pygame.draw.line(screen, (106, 183, 205), (20, 440), (780, 440))
+    draw_shadow_text(screen, "ARROWS  Navigate     ENTER / A  Open     ESC / B  Back",
+                     stats_font, 24, 455, align="left", color=(193, 230, 240))
+
+    if modal_view:
+        modal_item = categories[cat_idx]["items"][item_indices[cat_idx]]
+        draw_app_modal(modal_item, modal_item.get("category", categories[cat_idx]["title"]),
+                       modal_view, modal_selection)
+
+    if battery is not None:
+        runtime = battery["runtime_seconds"]
+        if is_low_battery(battery):
+            status = f"LOW BATTERY {battery['percent']}%"
+            if runtime is not None:
+                status += f"  ·  ~{format_runtime(runtime)} left"
+            else:
+                status += "  ·  runtime unavailable"
+            draw_shadow_text(screen, status, meta_font, SCREEN_WIDTH - 20, 43,
+                             align="right", color=(255, 210, 170))
+        elif runtime is not None:
+            draw_shadow_text(screen, f"~{format_runtime(runtime)} remaining", stats_font,
+                             SCREEN_WIDTH - 20, 44, align="right", color=(205, 241, 245))
+        else:
+            status = battery["status"]
+            detail = ("Plugged in" if battery["external_power"] else
+                      status if status.lower() in ("charging", "full", "not charging")
+                      else "Runtime unavailable")
+            draw_shadow_text(screen, detail, stats_font, SCREEN_WIDTH - 20, 44,
+                             align="right", color=(205, 241, 245))
+
+    if library_notice and (library_notice_until == 0 or current_time < library_notice_until):
+        draw_shadow_text(screen, fit_text(library_notice, stats_font, SCREEN_WIDTH - 48),
+                         stats_font, 24, 420, align="left", color=(255, 225, 190))
 
     if is_dimmed:
         dim_overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)

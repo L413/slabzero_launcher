@@ -4,6 +4,8 @@ import socket
 import subprocess
 import secrets
 import pygame
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
+from aero_theme import AeroBackground, draw_glass_row, draw_header
 
 def get_local_ip():
     if os.environ.get("SLABZERO_PREVIEW") == "1":
@@ -24,6 +26,8 @@ screen = pygame.display.set_mode((800, 480))
 pygame.display.set_caption("Web File Manager")
 font_large = pygame.font.Font(None, 36)
 font_small = pygame.font.Font(None, 24)
+font_hint = pygame.font.Font(None, 18)
+aero = AeroBackground()
 
 # Start Flask server as a background subprocess
 server_script = os.path.join(os.path.dirname(__file__), "server.py")
@@ -46,16 +50,19 @@ while running:
             # Press any key or gamepad button to shut down the server and exit
             running = False
 
-    screen.fill((14, 23, 38))
+    aero.draw(screen)
+    draw_header(screen, "Wireless Content Manager", font_large,
+                "Press any button to exit", font_hint)
+    draw_glass_row(screen, (80, 105, 640, 275))
     
-    t1 = font_large.render("Wireless Content Manager", True, (56, 189, 248))
+    t1 = font_large.render("Connect to your handheld", True, (222, 251, 255))
     instructions = "Open this URL on your PC or phone browser to upload games:"
     if local_ip == "127.0.0.1" and os.environ.get("SLABZERO_PREVIEW") != "1":
         instructions = "No network detected. Connect to Wi-Fi to upload from another device."
     t2 = font_small.render(instructions, True, (200, 210, 225))
     t3 = font_large.render(url_str, True, (255, 255, 255))
     t4 = font_small.render(f"Access code: {access_code}", True, (255, 255, 255))
-    t5 = font_small.render("Press any button on the console to stop and return.", True, (148, 163, 184))
+    t5 = font_small.render("Press any button on the console to stop and return.", True, (195, 234, 243))
     if proc.poll() is not None:
         t5 = font_small.render("Web installer stopped unexpectedly. Check the console log.", True, (255, 120, 120))
 

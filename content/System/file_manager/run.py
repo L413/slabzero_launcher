@@ -4,6 +4,7 @@ import shutil
 import pygame
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
 from controller_support import refresh_joysticks
+from aero_theme import AeroBackground, draw_glass_row
 
 # ==============================================================================
 # INITIALIZATION & CONSTANTS
@@ -23,16 +24,16 @@ joysticks = refresh_joysticks([])
 font_title = pygame.font.Font(None, 28)
 font_body = pygame.font.Font(None, 22)
 font_hints = pygame.font.Font(None, 18)
+aero = AeroBackground()
 
-COLOR_BG = (10, 16, 26)
-COLOR_PANEL = (16, 26, 42)
-COLOR_BORDER = (30, 48, 74)
-COLOR_ACCENT = (56, 189, 248)
+COLOR_PANEL = (12, 61, 91)
+COLOR_BORDER = (106, 183, 205)
+COLOR_ACCENT = (207, 250, 255)
 COLOR_TEXT = (230, 235, 245)
 COLOR_DIR = (250, 204, 21)
 COLOR_DANGER = (239, 68, 68)
-COLOR_MUTED = (120, 140, 160)
-COLOR_LOCKED = (90, 105, 125)
+COLOR_MUTED = (190, 226, 236)
+COLOR_LOCKED = (160, 194, 205)
 
 # Absolute sandbox boundary: Cannot navigate or delete outside content/
 SANDBOX_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -319,7 +320,7 @@ while running:
     # ==========================================================================
     # RENDERING
     # ==========================================================================
-    screen.fill(COLOR_BG)
+    aero.draw(screen)
 
     # Top Header Panel
     pygame.draw.rect(screen, COLOR_PANEL, (0, 0, SCREEN_WIDTH, 48))
@@ -347,8 +348,7 @@ while running:
         y_pos = list_y + (idx * item_height)
 
         if is_selected:
-            pygame.draw.rect(screen, (28, 45, 72), (16, y_pos, SCREEN_WIDTH - 32, item_height - 2), border_radius=4)
-            pygame.draw.rect(screen, COLOR_ACCENT, (16, y_pos, SCREEN_WIDTH - 32, item_height - 2), width=1, border_radius=4)
+            draw_glass_row(screen, (16, y_pos, SCREEN_WIDTH - 32, item_height - 2), True)
 
         # File type / Directory icon
         if item["is_dir"]:
@@ -404,7 +404,7 @@ while running:
         overlay.fill((0, 0, 0, 200))
         screen.blit(overlay, (0, 0))
 
-        pygame.draw.rect(screen, (24, 15, 22), (modal_x, modal_y, modal_w, modal_h), border_radius=10)
+        pygame.draw.rect(screen, (30, 66, 83), (modal_x, modal_y, modal_w, modal_h), border_radius=18)
         pygame.draw.rect(screen, COLOR_DANGER, (modal_x, modal_y, modal_w, modal_h), width=2, border_radius=10)
 
         warn_t1 = font_title.render("Confirm Permanent Deletion", True, COLOR_DANGER)

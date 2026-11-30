@@ -17,28 +17,50 @@ ACCESS_CODE = os.environ.get("SLABZERO_INSTALL_CODE")
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 CONTENT_DIR = os.path.abspath(os.path.join(CURRENT_DIR, "..", ".."))
 
+AERO_CSS = """
+    * { box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        background: linear-gradient(160deg, #155a8e, #08767c); color: #effcff;
+        margin: 0; min-height: 100vh; padding: 25px; display: flex; justify-content: center; }
+    body::before { content: ""; position: fixed; inset: 0; pointer-events: none;
+        background: radial-gradient(circle at 15% 16%, transparent 14px, #c9f8ff80 15px, transparent 17px),
+            radial-gradient(circle at 80% 24%, transparent 23px, #c9f8ff70 24px, transparent 26px),
+            radial-gradient(circle at 70% 75%, transparent 16px, #c9f8ff80 17px, transparent 19px),
+            radial-gradient(ellipse at 30% 0%, #c4f6ff38, transparent 55%);
+        animation: drift 9s ease-in-out infinite alternate; }
+    @keyframes drift { to { transform: translateY(-18px); } }
+    @media (prefers-reduced-motion: reduce) { body::before { animation: none; } }
+    .card { position: relative; align-self: flex-start; background: linear-gradient(155deg, #3c96adcf, #0c4668ed);
+        border-radius: 24px; padding: 28px; max-width: 520px; width: 100%;
+        box-shadow: 0 18px 45px #052d4680, inset 0 1px #e9ffff99; border: 1px solid #b6f1ff88; }
+    h2 { margin-top: 0; color: #f0ffff; font-size: 22px; }
+    label { display: block; margin: 14px 0 6px; font-weight: 600; font-size: 13px;
+        color: #d3f4fa; text-transform: uppercase; letter-spacing: 0.5px; }
+    input[type="text"], input[name="code"], select, input[type="file"], input[type="submit"], button {
+        width: 100%; padding: 10px 12px; border-radius: 12px; border: 1px solid #a7e7f58c;
+        background: #0b4568c9; color: white; font: inherit; }
+    input:focus, select:focus, button:focus-visible { outline: 2px solid #d5ffff; outline-offset: 2px; }
+    input::placeholder { color: #b7dbe6; opacity: 1; }
+    select option { background: #164b69; color: white; }
+    .row { display: flex; gap: 10px; margin-top: 4px; }
+    .row > * { flex: 1; min-width: 0; }
+    input[type="submit"], button { background: linear-gradient(#e9ffff, #9ae5ed); color: #124e68;
+        font-weight: bold; cursor: pointer; margin-top: 20px; padding: 12px; }
+    input[type="submit"]:hover, button:hover { background: #fff; }
+    .hint { font-size: 12px; color: #c4eaf3; margin-top: 4px; }
+    .message { padding: 12px; margin: 12px 0; border-radius: 12px; background: #174e6d;
+        white-space: pre-wrap; overflow-wrap: anywhere; }
+    .error { background: #843e4b; }
+    summary { cursor: pointer; }
+"""
+
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html>
 <head>
     <title>Slab Zero - Content Manager</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0b1320; color: #e2e8f0; margin: 0; padding: 25px; display: flex; justify-content: center; }
-        .card { background: #162238; border-radius: 12px; padding: 28px; max-width: 520px; width: 100%; box-shadow: 0 8px 24px rgba(0,0,0,0.6); border: 1px solid #1e3a5f; }
-        h2 { margin-top: 0; color: #38bdf8; font-size: 22px; }
-        label { display: block; margin: 14px 0 6px; font-weight: 600; font-size: 13px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.5px; }
-        input[type="text"], select, input[type="file"], input[type="submit"] { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 6px; border: 1px solid #2d4263; background: #0a0f1d; color: white; font-size: 14px; outline: none; }
-        input[type="text"]:focus, select:focus { border-color: #38bdf8; }
-        .row { display: flex; gap: 10px; margin-top: 4px; }
-        .row > * { flex: 1; }
-        input[type="submit"] { background: #0284c7; border: none; font-weight: bold; cursor: pointer; margin-top: 20px; padding: 12px; transition: background 0.2s; }
-        input[type="submit"]:hover { background: #0369a1; }
-        .hint { font-size: 11px; color: #64748b; margin-top: 4px; }
-        .message { padding: 12px; margin: 12px 0; border-radius: 6px; background: #19304a; white-space: pre-wrap; overflow-wrap: anywhere; }
-        .error { background: #612d32; }
-        button { cursor: pointer; }
-    </style>
+    <style>""" + AERO_CSS + """</style>
     <script>
         function toggleCategoryInput() {
             var select = document.getElementById("category_select");
@@ -129,14 +151,15 @@ HTML_TEMPLATE = """
 
 LOGIN_TEMPLATE = """
 <!doctype html>
-<html><head><title>Slab Zero Installer</title><meta name="viewport" content="width=device-width, initial-scale=1"></head>
-<body style="font-family:sans-serif;background:#0b1320;color:white;padding:2em">
+<html><head><title>Slab Zero Installer</title><meta name="viewport" content="width=device-width, initial-scale=1">
+<style>""" + AERO_CSS + """</style></head>
+<body><main class="card">
 <h2>Slab Zero Installer</h2>
 <p>Enter the access code shown on the handheld.</p>
 {% for category, message in get_flashed_messages(with_categories=true) %}<p role="alert">{{ message }}</p>{% endfor %}
 <form method="post"><label>Access code <input name="code" autocomplete="off" required></label>
 <button type="submit">Continue</button></form>
-</body></html>
+</main></body></html>
 """
 
 

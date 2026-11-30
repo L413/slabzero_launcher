@@ -6,6 +6,7 @@ import platform
 import pygame
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
 from controller_support import refresh_joysticks
+from aero_theme import AeroBackground, draw_glass_row, draw_header
 
 IS_LINUX = platform.system() == "Linux"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -33,6 +34,7 @@ clock = pygame.time.Clock()
 font_large = pygame.font.Font(None, 34)
 font_med = pygame.font.Font(None, 24)
 font_small = pygame.font.Font(None, 18)
+aero = AeroBackground()
 
 joysticks = refresh_joysticks([])
 
@@ -181,25 +183,17 @@ while running:
         save_settings(config)
 
     # --- RENDERING ---
-    screen.fill((10, 16, 26))
-
-    pygame.draw.rect(screen, (18, 28, 44), (0, 0, SCREEN_WIDTH, 60))
-    title = font_large.render("Display & Power", True, (240, 245, 255))
-    screen.blit(title, (24, 15))
-    hint = font_small.render("[D-PAD/STICK] Adjust   [A/B] Save & Exit", True, (140, 160, 180))
-    screen.blit(hint, (SCREEN_WIDTH - hint.get_width() - 24, 22))
+    aero.draw(screen)
+    draw_header(screen, "Display & Power", font_large,
+                "[D-PAD/STICK] Adjust   [A/B] Save & Exit", font_small)
 
     for idx, item in enumerate(menu_items):
         y = 110 + (idx * 90)
         is_sel = (idx == selected_idx)
 
-        if is_sel:
-            pygame.draw.rect(screen, (32, 64, 100), (30, y, SCREEN_WIDTH - 60, 72), border_radius=10)
-            pygame.draw.rect(screen, (75, 140, 220), (30, y, SCREEN_WIDTH - 60, 72), width=2, border_radius=10)
-        else:
-            pygame.draw.rect(screen, (16, 24, 36), (30, y, SCREEN_WIDTH - 60, 72), border_radius=10)
+        draw_glass_row(screen, (30, y, SCREEN_WIDTH - 60, 72), is_sel)
 
-        t_color = (255, 255, 255) if is_sel else (180, 190, 205)
+        t_color = (255, 255, 255) if is_sel else (205, 235, 245)
         txt = font_med.render(item["title"], True, t_color)
         screen.blit(txt, (50, y + 26))
 
@@ -209,9 +203,9 @@ while running:
             bar_h = 16
             bar_x = SCREEN_WIDTH - 380
             bar_y = y + 28
-            pygame.draw.rect(screen, (25, 35, 50), (bar_x, bar_y, bar_w, bar_h), border_radius=8)
+            pygame.draw.rect(screen, (12, 72, 101), (bar_x, bar_y, bar_w, bar_h), border_radius=8)
             fill_w = int(bar_w * (val / 100.0))
-            pygame.draw.rect(screen, (60, 150, 255), (bar_x, bar_y, fill_w, bar_h), border_radius=8)
+            pygame.draw.rect(screen, (153, 241, 238), (bar_x, bar_y, fill_w, bar_h), border_radius=8)
 
             lbl = font_med.render(f"{val}%", True, (255, 255, 255))
             screen.blit(lbl, (bar_x + bar_w + 15, y + 26))
@@ -219,7 +213,7 @@ while running:
         elif item["type"] == "options":
             opt_idx = item["options"].index(val)
             opt_lbl = item["labels"][opt_idx]
-            val_txt = font_med.render(f"<  {opt_lbl}  >", True, (80, 190, 255) if is_sel else (190, 200, 215))
+            val_txt = font_med.render(f"<  {opt_lbl}  >", True, (231, 255, 255))
             screen.blit(val_txt, (SCREEN_WIDTH - 360, y + 26))
 
     preview_alpha = int(255 * (1.0 - (config["brightness"] / 100.0)))
