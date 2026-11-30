@@ -94,7 +94,12 @@ deadline = time.monotonic() + 10
 clock = pygame.time.Clock()
 message = f"Update {sys.argv[1]} available (current: {sys.argv[2]})."
 while time.monotonic() < deadline:
-    for event in pygame.event.get():
+    events = pygame.event.get()
+    if any(event.type in (pygame.JOYDEVICEADDED, pygame.JOYDEVICEREMOVED) for event in events):
+        joysticks = [pygame.joystick.Joystick(i) for i in range(pygame.joystick.get_count())]
+        for joystick in joysticks:
+            joystick.init()
+    for event in events:
         if event.type == pygame.QUIT:
             sys.exit(1)
         if event.type == pygame.KEYDOWN:

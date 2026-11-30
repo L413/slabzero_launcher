@@ -3,6 +3,8 @@ import sys
 import subprocess
 import platform
 import pygame
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
+from controller_support import refresh_joysticks
 
 IS_LINUX = platform.system() == "Linux"
 
@@ -20,9 +22,7 @@ font_large = pygame.font.Font(None, 34)
 font_med = pygame.font.Font(None, 24)
 font_small = pygame.font.Font(None, 18)
 
-joysticks = [pygame.joystick.Joystick(i) for i in range(pygame.joystick.get_count())]
-for j in joysticks:
-    j.init()
+joysticks = refresh_joysticks([])
 
 # --- BACKEND HARDWARE HOOKS ---
 def get_wifi_networks():
@@ -94,7 +94,8 @@ while running:
     current_time = pygame.time.get_ticks()
     action = None
 
-    for event in pygame.event.get():
+    events = pygame.event.get()
+    for event in events:
         if event.type == pygame.QUIT:
             running = False
         elif event.type == pygame.KEYDOWN:
@@ -119,8 +120,9 @@ while running:
                 if state == "PASSWORD": state = "LIST"
                 else: running = False
 
+    joysticks = refresh_joysticks(joysticks, events)
     # Joystick Axis Polling with Debounce
-    if joysticks:
+    if joysticks and joysticks[0].get_numaxes() >= 2:
         ax_x = joysticks[0].get_axis(0)
         ax_y = joysticks[0].get_axis(1)
         if abs(ax_x) > STICK_DEADZONE or abs(ax_y) > STICK_DEADZONE:

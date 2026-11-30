@@ -2,9 +2,12 @@ import os
 import sys
 import socket
 import subprocess
+import secrets
 import pygame
 
 def get_local_ip():
+    if os.environ.get("SLABZERO_PREVIEW") == "1":
+        return "127.0.0.1"
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         # Connecting to a public address routes through the active local network interface
@@ -24,7 +27,10 @@ font_small = pygame.font.Font(None, 24)
 
 # Start Flask server as a background subprocess
 server_script = os.path.join(os.path.dirname(__file__), "server.py")
-proc = subprocess.Popen([sys.executable, server_script])
+access_code = secrets.token_hex(8)
+server_env = os.environ.copy()
+server_env["SLABZERO_INSTALL_CODE"] = access_code
+proc = subprocess.Popen([sys.executable, server_script], env=server_env)
 
 local_ip = get_local_ip()
 url_str = f"http://{local_ip}:8080"
@@ -43,19 +49,31 @@ while running:
     screen.fill((14, 23, 38))
     
     t1 = font_large.render("Wireless Content Manager", True, (56, 189, 248))
-    t2 = font_small.render("Open this URL on your PC or phone browser to upload games:", True, (200, 210, 225))
+    instructions = "Open this URL on your PC or phone browser to upload games:"
+    if local_ip == "127.0.0.1" and os.environ.get("SLABZERO_PREVIEW") != "1":
+        instructions = "No network detected. Connect to Wi-Fi to upload from another device."
+    t2 = font_small.render(instructions, True, (200, 210, 225))
     t3 = font_large.render(url_str, True, (255, 255, 255))
-    t4 = font_small.render("Press any button on the console to stop and return.", True, (148, 163, 184))
+    t4 = font_small.render(f"Access code: {access_code}", True, (255, 255, 255))
+    t5 = font_small.render("Press any button on the console to stop and return.", True, (148, 163, 184))
+    if proc.poll() is not None:
+        t5 = font_small.render("Web installer stopped unexpectedly. Check the console log.", True, (255, 120, 120))
 
     screen.blit(t1, (400 - t1.get_width() // 2, 120))
     screen.blit(t2, (400 - t2.get_width() // 2, 190))
     screen.blit(t3, (400 - t3.get_width() // 2, 235))
-    screen.blit(t4, (400 - t4.get_width() // 2, 340))
+    screen.blit(t4, (400 - t4.get_width() // 2, 290))
+    screen.blit(t5, (400 - t5.get_width() // 2, 340))
 
     pygame.display.flip()
     clock.tick(30)
 
 # Kill background server cleanly before exiting
 proc.terminate()
+try:
+    proc.wait(timeout=5)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    proc.wait()
 pygame.quit()
 sys.exit(0)

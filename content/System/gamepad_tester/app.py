@@ -2,6 +2,8 @@ import os
 import sys
 import json
 import pygame
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
+from controller_support import refresh_joysticks
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -27,8 +29,7 @@ clock = pygame.time.Clock()
 font_lg = pygame.font.Font(None, 34)
 font_md = pygame.font.Font(None, 24)
 
-joysticks = [pygame.joystick.Joystick(i) for i in range(pygame.joystick.get_count())]
-for j in joysticks: j.init()
+joysticks = refresh_joysticks([])
 
 # Load/Save Config Logic
 config = {"deadzone": 0.55}
@@ -49,7 +50,8 @@ while running:
     clock.tick(60)
     screen.fill((10, 16, 26))
 
-    for event in pygame.event.get():
+    events = pygame.event.get()
+    for event in events:
         if event.type == pygame.QUIT:
             running = False
         elif event.type == pygame.KEYDOWN:
@@ -73,6 +75,7 @@ while running:
                 config["deadzone"] = max(0.05, config["deadzone"] - 0.05)
                 save_config()
 
+    joysticks = refresh_joysticks(joysticks, events)
     # Header
     pygame.draw.rect(screen, (18, 28, 44), (0, 0, SCREEN_WIDTH, 60))
     title = font_lg.render("Analog Calibration & Diagnostics", True, (240, 245, 255))
@@ -96,8 +99,8 @@ while running:
         pygame.draw.circle(screen, (80, 90, 110), (center_x, center_y), dz_radius, 2)
 
         # Plot current stick position
-        ax = joy.get_axis(0)
-        ay = joy.get_axis(1)
+        ax = joy.get_axis(0) if joy.get_numaxes() > 0 else 0
+        ay = joy.get_axis(1) if joy.get_numaxes() > 1 else 0
         plot_x = center_x + int(ax * radius)
         plot_y = center_y + int(ay * radius)
         

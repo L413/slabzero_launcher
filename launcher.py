@@ -9,12 +9,13 @@ import shutil
 import datetime
 import subprocess
 import pygame
+from controller_support import refresh_joysticks
 
 # ==============================================================================
 # CONFIGURATION & STATE
 # ==============================================================================
 IS_LINUX = sys.platform.startswith("linux")
-IS_EMBEDDED = IS_LINUX
+IS_EMBEDDED = IS_LINUX and os.environ.get("SLABZERO_PREVIEW") != "1"
 
 SCREEN_WIDTH = 800
 SCREEN_HEIGHT = 480
@@ -212,9 +213,7 @@ move_sfx = load_sfx("move", 0.4)
 select_sfx = load_sfx("select", 0.6)
 resume_sfx = load_sfx("resume", 0.6)
 
-joysticks = [pygame.joystick.Joystick(i) for i in range(pygame.joystick.get_count())]
-for joy in joysticks:
-    joy.init()
+joysticks = refresh_joysticks([])
 
 bg_surface = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT))
 for y in range(SCREEN_HEIGHT):
@@ -239,6 +238,37 @@ def draw_shadow_text(surface, text, font, x, y, align="center", alpha=255, color
         x -= text_surf.get_width()
     surface.blit(shadow_surf, (x + 2, y + 2))
     surface.blit(text_surf, (x, y))
+
+def show_transition_screen(title, detail, duration_ms=1400):
+    global joysticks
+    heading_font = pygame.font.Font(None, 56)
+    start = pygame.time.get_ticks()
+    while True:
+        elapsed = pygame.time.get_ticks() - start
+        progress = min(1.0, elapsed / duration_ms)
+        events = pygame.event.get()
+        joysticks = refresh_joysticks(joysticks, events)
+        if any(event.type == pygame.QUIT for event in events):
+            return False
+
+        screen.blit(bg_surface, (0, 0))
+        center_x = SCREEN_WIDTH // 2
+        pygame.draw.circle(screen, (35, 83, 125), (center_x, 155), 46, width=2)
+        pygame.draw.circle(screen, (85, 180, 225), (center_x, 155), 32, width=3)
+        draw_shadow_text(screen, "S", heading_font, center_x, 134, color=(220, 240, 255))
+        draw_shadow_text(screen, "S L A B   Z E R O", title_font, center_x, 225)
+        draw_shadow_text(screen, title, cat_font, center_x, 280, color=(200, 225, 245))
+        draw_shadow_text(screen, detail, meta_font, center_x, 315, color=(145, 170, 195))
+        pygame.draw.rect(screen, (35, 60, 85), (center_x - 90, 365, 180, 4), border_radius=2)
+        pygame.draw.rect(screen, (85, 180, 225), (center_x - 90, 365, int(180 * progress), 4), border_radius=2)
+        pygame.display.flip()
+        if progress >= 1.0:
+            return True
+        clock.tick(60)
+
+if not show_transition_screen("Starting up", "Preparing the launcher"):
+    pygame.quit()
+    sys.exit(0)
 
 def create_sleek_icon(size, text_char, alpha=255):
     surf = pygame.Surface((size, size), pygame.SRCALPHA)
@@ -431,12 +461,13 @@ while running:
 
     # Check Input Lockout Guard
     if current_time < input_lockout_until:
-        pygame.event.clear()
+        joysticks = refresh_joysticks(joysticks, pygame.event.get())
         last_input_time = current_time
         continue
 
     # --- 1. EVENT POLLING & WAKE LOGIC ---
-    for event in pygame.event.get():
+    events = pygame.event.get()
+    for event in events:
         if event.type == pygame.QUIT:
             running = False
         
@@ -451,6 +482,8 @@ while running:
             elif event.key == pygame.K_ESCAPE: running = False
         elif event.type == pygame.JOYBUTTONDOWN:
             if event.button == 0: action = "SELECT"
+
+    joysticks = refresh_joysticks(joysticks, events)
 
     # Directional Hold State
     raw_direction = None
@@ -552,6 +585,12 @@ while running:
             if target_name in {"shut down", "shutdown", "exit", "restart", "reboot"}:
                 print(f"[SYSTEM] Exiting launcher via {app_to_run['name']}...")
                 pygame.mixer.music.stop()
+                if target_name in {"restart", "reboot"}:
+                    show_transition_screen("Restart requested", "Closing the launcher")
+                elif target_name in {"shut down", "shutdown"}:
+                    show_transition_screen("Shutting down", "Closing the launcher")
+                else:
+                    show_transition_screen("Goodbye", "Closing the launcher")
                 pygame.quit()
                 sys.exit(0)
 
@@ -598,9 +637,7 @@ while running:
 
                     pygame.joystick.quit()
                     pygame.joystick.init()
-                    joysticks = [pygame.joystick.Joystick(i) for i in range(pygame.joystick.get_count())]
-                    for joy in joysticks:
-                        joy.init()
+                    joysticks = refresh_joysticks([])
 
                     start_bgm()
                     if resume_sfx:
@@ -614,7 +651,7 @@ while running:
                         while len(row_scroll_x) < len(categories):
                             row_scroll_x.append(0.0)
 
-                    pygame.event.clear()
+                    joysticks = refresh_joysticks(joysticks, pygame.event.get())
                     active_held_dir = None
                     raw_direction = None
                     action = None
@@ -708,6 +745,7 @@ while running:
         screen.blit(bub_surf, (int(b['x'] - b['r']), int(b['y'] - b['r'])))
 
     draw_shadow_text(screen, "S L A B   Z E R O", meta_font, 20, 20, align="left")
+    draw_shadow_text(screen, f"{clock.get_fps():.0f} FPS", stats_font, 20, 42, align="left", color=(160, 185, 210))
 
     # Categories & Non-Active Icons
     for c_i, category in enumerate(categories):

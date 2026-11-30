@@ -2,6 +2,8 @@ import os
 import sys
 import shutil
 import pygame
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
+from controller_support import refresh_joysticks
 
 # ==============================================================================
 # INITIALIZATION & CONSTANTS
@@ -16,9 +18,7 @@ screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
 pygame.display.set_caption("Slab Zero - Protected File Manager")
 clock = pygame.time.Clock()
 
-joysticks = [pygame.joystick.Joystick(i) for i in range(pygame.joystick.get_count())]
-for j in joysticks:
-    j.init()
+joysticks = refresh_joysticks([])
 
 font_title = pygame.font.Font(None, 28)
 font_body = pygame.font.Font(None, 22)
@@ -179,7 +179,8 @@ while running:
     current_time = pygame.time.get_ticks()
     action = None
 
-    for event in pygame.event.get():
+    events = pygame.event.get()
+    for event in events:
         if event.type == pygame.QUIT:
             running = False
 
@@ -193,6 +194,7 @@ while running:
             elif event.button == 1: action = "B"          # Back / Return
             elif event.button in [6, 7]: running = False  # Start / Select to Exit
 
+    joysticks = refresh_joysticks(joysticks, events)
     # Joystick and Keyboard Directional Input
     raw_dir = None
     keys = pygame.key.get_pressed()
