@@ -87,6 +87,80 @@ except SystemExit as exc:
 print("RESULT:" + json.dumps({"seen": sorted(state["seen"]), "step": state["step"]}))
 """
 
+MANAGER_DRIVER = r"""
+import json
+import os
+import pygame
+import runpy
+import sys
+
+os.environ["SDL_VIDEODRIVER"] = "dummy"
+os.environ["SDL_AUDIODRIVER"] = "dummy"
+sys.path.insert(0, sys.argv[1])
+import storage_stats
+state = {"seen": set(), "step": 0, "key": None, "scans": 0}
+original_scan = storage_stats.scan_storage
+def scan(sources):
+    state["scans"] += 1
+    return original_scan(sources)
+storage_stats.scan_storage = scan
+font_class = pygame.font.Font
+class RecordingFont:
+    def __init__(self, *args, **kwargs):
+        self.font = font_class(*args, **kwargs)
+    def render(self, text, *args, **kwargs):
+        state["seen"].add(text)
+        return self.font.render(text, *args, **kwargs)
+    def __getattr__(self, name):
+        return getattr(self.font, name)
+pygame.font.Font = RecordingFont
+original_events = pygame.event.get
+def events(*args, **kwargs):
+    result = original_events(*args, **kwargs)
+    state["key"] = None
+    step = state["step"]
+    if step == 0 and "SLAB FILE MANAGER" in state["seen"]:
+        result.append(pygame.event.Event(pygame.JOYBUTTONDOWN, button=3))
+    elif step == 1 and "Example  ·  Games" in state["seen"]:
+        state["key"] = pygame.K_x
+    elif step == 2:
+        result.append(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+    elif step == 3 and state["scans"] >= 2:
+        state["key"] = pygame.K_x
+        result.append(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE))
+    elif step == 4:
+        state["key"] = pygame.K_x
+    elif step == 5:
+        pass
+    elif step == 6:
+        result.append(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+    elif step == 7:
+        state["key"] = pygame.K_DOWN
+    elif step == 8:
+        state["key"] = pygame.K_x
+    elif step == 9:
+        result.append(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE))
+    elif step == 10:
+        result.append(pygame.event.Event(pygame.QUIT))
+    else:
+        return result
+    state["step"] += 1
+    return result
+pygame.event.get = events
+class PressedKeys:
+    def __getitem__(self, key):
+        return key == state["key"]
+pygame.key.get_pressed = PressedKeys
+try:
+    runpy.run_path(os.path.join(sys.argv[1], "content", "System", "file_manager", "run.py"),
+                   run_name="__main__")
+except SystemExit as exc:
+    if exc.code not in (0, None):
+        raise
+print("RESULT:" + json.dumps({"seen": sorted(state["seen"]), "scans": state["scans"],
+                              "step": state["step"]}))
+"""
+
 
 class SystemAppScreenTests(unittest.TestCase):
     def run_app(self, app_path, mode="smoke"):
@@ -119,12 +193,39 @@ class SystemAppScreenTests(unittest.TestCase):
             ("wifi_setup", "app.py", "Network Settings"),
             ("file_manager", "run.py", "SLAB FILE MANAGER"),
             ("web_manager", "run.py", "Wireless Content Manager"),
-            ("storage_manager", "app.py", "Storage Manager"),
         )
         for folder, filename, title in apps:
             with self.subTest(app=folder):
                 result = self.run_app(Path("content") / "System" / folder / filename)
                 self.assertIn(title, result["seen"])
+
+    def test_file_manager_storage_view_refresh_and_return(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for name in ("controller_support.py", "aero_theme.py", "storage_stats.py"):
+                shutil.copyfile(ROOT / name, root / name)
+            manager = root / "content" / "System" / "file_manager"
+            manager.mkdir(parents=True)
+            shutil.copyfile(ROOT / "content" / "System" / "file_manager" / "run.py", manager / "run.py")
+            game = root / "content" / "Games" / "example"
+            game.mkdir(parents=True)
+            (game / "app.json").write_text(json.dumps({"name": "Example"}))
+            payload = game / "save.sav"
+            payload.write_bytes(b"test save")
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", MANAGER_DRIVER, str(root)],
+                cwd=root, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            line = next(line for line in result.stdout.splitlines() if line.startswith("RESULT:"))
+            observed = json.loads(line[len("RESULT:"):])
+            self.assertEqual(observed["step"], 11)
+            self.assertGreaterEqual(observed["scans"], 2)
+            self.assertIn("Storage Overview", observed["seen"])
+            self.assertIn("Example  ·  Games", observed["seen"])
+            self.assertIn("Confirm Permanent Deletion", observed["seen"])
+            self.assertFalse(any(text.startswith("PROTECTED:") for text in observed["seen"]))
+            self.assertTrue(payload.exists())
 
 
 if __name__ == "__main__":

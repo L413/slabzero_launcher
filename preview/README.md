@@ -13,7 +13,7 @@ Use the newly displayed link after restarting, rather than an old browser tab.
 
 A standard browser-recognized controller can be connected at any time. Click the
 preview and press a controller button to let the browser recognize it. The D-pad
-and left stick map to arrow keys, A to Enter, B to Escape, and X to X. These are
+and left stick map to arrow keys, A to Enter, B to Escape, X to X, and Y to Y. These are
 keyboard events, so the gamepad tester cannot show the physical controller.
 On the handheld or a desktop running the launcher directly, the controller
 calibrator detects controllers connected while it is open and selects the newly
@@ -22,13 +22,16 @@ connected device. Use Left/Right or LB/RB to switch between connected controller
 Select or click an app icon to open its menu. Choose Start, App Info, or Cancel;
 App Info shows playtime, runs, and average session length. Use the arrow keys or
 controller to move between menu buttons, and Escape or B to go back.
+System utilities show Open instead of Start; power actions show their own names.
 Use Add to Favorites or Remove Favorite in an app's menu to manage the
 Favorites row. The Recent row appears after launching apps, with the most
 recent first. These rows only show apps that are currently available.
 
-Storage Manager lists app folders outside System by size, including saves,
-without deleting anything. It also scans supported removable content locations;
-symbolic links are excluded. Refresh the list with Y or R.
+In File Manager, press Y to open the storage overview, which lists app folders
+outside System by size, including saves. It also scans supported removable content
+locations; symbolic links are excluded. Press A or R to refresh, and B or Y to
+return to file browsing. The overview is read-only; file browsing retains its
+protected, hold-to-delete controls.
 
 The launcher shows a persistent warning at 15% or below when the battery is not
 plugged in or charging. The remaining-time estimate appears only when the device

@@ -1,10 +1,13 @@
 import os
+import queue
 import sys
 import shutil
+import threading
 import pygame
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
 from controller_support import refresh_joysticks
-from aero_theme import AeroBackground, draw_glass_row
+from aero_theme import AeroBackground, draw_glass_row, draw_header
+from storage_stats import content_sources, format_size as format_storage_size, scan_storage
 
 # ==============================================================================
 # INITIALIZATION & CONSTANTS
@@ -55,11 +58,20 @@ selected_index = 0
 scroll_offset = 0
 ITEMS_PER_PAGE = 11
 entries = []
+view = "files"
+storage_results = queue.Queue()
+storage_games = []
+storage_errors = []
+storage_selected = 0
+storage_offset = 0
+storage_scanning = False
+storage_free = "Scanning..."
 
 # Hold-to-delete state
 confirm_delete_target = None
 delete_hold_start = 0
 DELETE_HOLD_DURATION_MS = 2000  # 2 full seconds required
+delete_requires_release = False
 
 # Protection alert banner state
 blocked_reason = None
@@ -171,6 +183,29 @@ def refresh_directory():
 
 refresh_directory()
 
+
+def scan_storage_background():
+    try:
+        sources = content_sources(SANDBOX_ROOT, sys.platform.startswith("linux"))
+        games, errors = scan_storage(sources)
+        try:
+            free = format_storage_size(shutil.disk_usage(SANDBOX_ROOT).free)
+        except OSError as error:
+            errors.append(f"Free space unavailable: {error}")
+            free = "Unavailable"
+        storage_results.put((games, errors, free))
+    except Exception as error:
+        print(f"Storage scan failed: {error}", file=sys.stderr)
+        storage_results.put(([], [f"Storage scan failed: {error}"], "Unavailable"))
+
+
+def start_storage_scan():
+    global storage_scanning
+    if not storage_scanning:
+        storage_scanning = True
+        threading.Thread(target=scan_storage_background, daemon=True).start()
+
+
 # ==============================================================================
 # MAIN EVENT LOOP
 # ==============================================================================
@@ -188,12 +223,18 @@ while running:
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_RETURN: action = "A"
             elif event.key in (pygame.K_ESCAPE, pygame.K_BACKSPACE): action = "B"
+            elif event.key == pygame.K_y: action = "STORAGE"
+            elif event.key == pygame.K_r: action = "REFRESH"
             elif event.key == pygame.K_q: running = False
 
         elif event.type == pygame.JOYBUTTONDOWN:
             if event.button == 0: action = "A"            # Confirm / Enter
             elif event.button == 1: action = "B"          # Back / Return
+            elif event.button == 3: action = "STORAGE"
             elif event.button in [6, 7]: running = False  # Start / Select to Exit
+        elif event.type == pygame.MOUSEWHEEL and view == "storage":
+            if event.y > 0: action = "UP"
+            elif event.y < 0: action = "DOWN"
 
     joysticks = refresh_joysticks(joysticks, events)
     # Joystick and Keyboard Directional Input
@@ -238,11 +279,36 @@ while running:
             if joy.get_numbuttons() > 2 and joy.get_button(2):
                 is_delete_held = True
                 break
+    if not is_delete_held and view == "files":
+        delete_requires_release = False
 
     # ==========================================================================
     # ACTION HANDLING & STATE
     # ==========================================================================
-    if confirm_delete_target:
+    if not storage_results.empty():
+        storage_games, storage_errors, storage_free = storage_results.get_nowait()
+        for error in storage_errors:
+            print(f"Storage: {error}", file=sys.stderr)
+        storage_selected = min(storage_selected, max(0, len(storage_games) - 1))
+        storage_offset = 0
+        storage_scanning = False
+
+    if view == "storage":
+        if action in ("B", "STORAGE"):
+            view = "files"
+            delete_requires_release = True
+        elif action in ("A", "REFRESH"):
+            start_storage_scan()
+        elif action == "DOWN" and storage_games:
+            storage_selected = (storage_selected + 1) % len(storage_games)
+        elif action == "UP" and storage_games:
+            storage_selected = (storage_selected - 1) % len(storage_games)
+        if storage_selected < storage_offset:
+            storage_offset = storage_selected
+        elif storage_selected >= storage_offset + 6:
+            storage_offset = storage_selected - 5
+
+    elif confirm_delete_target:
         # Cancel deletion on B or Backspace
         if action == "B":
             confirm_delete_target = None
@@ -269,7 +335,10 @@ while running:
 
     else:
         # Trigger Delete Prompt if X is pressed
-        if is_delete_held and entries:
+        if action == "STORAGE":
+            view = "storage"
+            start_storage_scan()
+        elif is_delete_held and not delete_requires_release and entries:
             target = entries[selected_index]
             if target["name"] != "..":
                 can_del, reason = is_item_deletable(target["full_path"])
@@ -321,6 +390,33 @@ while running:
     # RENDERING
     # ==========================================================================
     aero.draw(screen)
+
+    if view == "storage":
+        draw_header(screen, "Storage Overview", font_title,
+                    "[UP/DOWN] Browse   [A/R] Refresh   [B/Y] Files", font_hints)
+        screen.blit(font_body.render(f"Free on device: {storage_free}", True, COLOR_TEXT), (30, 75))
+        if storage_scanning:
+            screen.blit(font_body.render("Scanning game folders...", True, COLOR_TEXT), (30, 115))
+        elif not storage_games:
+            screen.blit(font_body.render("No games found.", True, COLOR_TEXT), (30, 115))
+        for index in range(storage_offset, min(storage_offset + 6, len(storage_games))):
+            game = storage_games[index]
+            y = 110 + (index - storage_offset) * 48
+            draw_glass_row(screen, (24, y, 752, 42), index == storage_selected)
+            label = f"{game['name']}  ·  {game['category']}"
+            while font_body.size(label)[0] > 550:
+                label = label[:-1]
+            screen.blit(font_body.render(label, True, COLOR_TEXT), (44, y + 11))
+            size = format_storage_size(game["bytes"]) + (" *" if game["incomplete"] else "")
+            text = font_body.render(size, True, COLOR_TEXT)
+            screen.blit(text, (755 - text.get_width(), y + 11))
+        if storage_errors and not storage_scanning:
+            message = f"Incomplete scan ({len(storage_errors)} error(s)); see console."
+            screen.blit(font_hints.render(message, True, (255, 222, 200)), (30, 420))
+        screen.blit(font_hints.render("Read-only: includes game files and saves. * = incomplete size.",
+                                      True, COLOR_MUTED), (30, 450))
+        pygame.display.flip()
+        continue
 
     # Top Header Panel
     pygame.draw.rect(screen, COLOR_PANEL, (0, 0, SCREEN_WIDTH, 48))
@@ -390,7 +486,7 @@ while running:
     else:
         pygame.draw.rect(screen, COLOR_PANEL, (0, SCREEN_HEIGHT - 36, SCREEN_WIDTH, 36))
         pygame.draw.line(screen, COLOR_BORDER, (0, SCREEN_HEIGHT - 36), (SCREEN_WIDTH, SCREEN_HEIGHT - 36), 1)
-        controls_text = "[A] Open/Enter   [B] Back   [Hold X] Delete ROM/Save   [START/SELECT] Exit"
+        controls_text = "[A] Open   [B] Back   [Y] Storage   [Hold X] Delete   [START/SELECT] Exit"
         c_surf = font_hints.render(controls_text, True, COLOR_TEXT)
         screen.blit(c_surf, (SCREEN_WIDTH // 2 - c_surf.get_width() // 2, SCREEN_HEIGHT - 24))
 

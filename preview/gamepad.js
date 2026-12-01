@@ -8,6 +8,7 @@ const keys = {
     confirm: [0xff0d, "Enter"],
     back: [0xff1b, "Escape"],
     extra: [0x78, "KeyX"],
+    storage: [0x79, "KeyY"],
 };
 let pressed = new Set();
 let activeRfb;
@@ -42,6 +43,7 @@ function poll() {
             if (button(0)) next.add("confirm");
             if (button(1)) next.add("back");
             if (button(2)) next.add("extra");
+            if (button(3)) next.add("storage");
         }
         for (const key of pressed) {
             if (!next.has(key)) activeRfb.sendKey(...keys[key], false);

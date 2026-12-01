@@ -23,7 +23,7 @@ os.environ["SDL_AUDIODRIVER"] = "dummy"
 sys.path.insert(0, sys.argv[1])
 
 state = {"seen": set(), "fps": False, "key": None, "index": 0,
-         "transition": None, "injected": set(), "hotplug": set()}
+         "transition": None, "injected": set(), "hotplug": set(), "menu_labels": set()}
 steps = [pygame.K_DOWN, None]
 for _ in range(int(sys.argv[2])):
     steps.extend((pygame.K_RIGHT, None))
@@ -34,6 +34,8 @@ class RecordingFont:
     def __init__(self, *args, **kwargs):
         self.font = font_class(*args, **kwargs)
     def render(self, text, *args, **kwargs):
+        if len(args) > 1 and args[1] == (13, 57, 78):
+            state["menu_labels"].add(text)
         if text.endswith(" FPS"):
             state["fps"] = True
             state["seen"].add(text)
@@ -81,7 +83,51 @@ except SystemExit as exc:
     if exc.code not in (0, None):
         raise
 print("RESULT:" + json.dumps({"seen": sorted(state["seen"]),
-                              "hotplug": sorted(state["hotplug"])}))
+                              "hotplug": sorted(state["hotplug"]),
+                              "menu_labels": sorted(state["menu_labels"])}))
+"""
+
+SYSTEM_MENU_DRIVER = r"""
+import json
+import os
+import pygame
+import runpy
+import sys
+
+os.environ["SLABZERO_PREVIEW"] = "1"
+os.environ["SDL_VIDEODRIVER"] = "dummy"
+os.environ["SDL_AUDIODRIVER"] = "dummy"
+sys.path.insert(0, sys.argv[1])
+state = {"ready": False, "opened": False, "label": None}
+font_class = pygame.font.Font
+class RecordingFont:
+    def __init__(self, *args, **kwargs):
+        self.font = font_class(*args, **kwargs)
+    def render(self, text, *args, **kwargs):
+        if text.endswith(" FPS"):
+            state["ready"] = True
+        if len(args) > 1 and args[1] == (13, 57, 78):
+            state["label"] = text
+        return self.font.render(text, *args, **kwargs)
+    def __getattr__(self, name):
+        return getattr(self.font, name)
+pygame.font.Font = RecordingFont
+original_events = pygame.event.get
+def events(*args, **kwargs):
+    result = original_events(*args, **kwargs)
+    if state["ready"] and not state["opened"]:
+        result.append(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+        state["opened"] = True
+    elif state["label"] is not None:
+        result.append(pygame.event.Event(pygame.QUIT))
+    return result
+pygame.event.get = events
+try:
+    runpy.run_path(os.path.join(sys.argv[1], "launcher.py"), run_name="__main__")
+except SystemExit as exc:
+    if exc.code not in (0, None):
+        raise
+print("RESULT:" + json.dumps(state["label"]))
 """
 
 MODAL_DRIVER = r"""
@@ -314,10 +360,80 @@ except SystemExit as exc:
 print("RESULT:" + json.dumps(state["seen"]))
 """
 
+LEGACY_STORAGE_DRIVER = r"""
+import inspect
+import json
+import os
+import pygame
+import runpy
+import sys
+
+os.environ["SLABZERO_PREVIEW"] = "1"
+os.environ["SDL_VIDEODRIVER"] = "dummy"
+os.environ["SDL_AUDIODRIVER"] = "dummy"
+sys.path.insert(0, sys.argv[1])
+state = {"ready": False, "items": []}
+font_class = pygame.font.Font
+class RecordingFont:
+    def __init__(self, *args, **kwargs):
+        self.font = font_class(*args, **kwargs)
+    def render(self, text, *args, **kwargs):
+        if text.endswith(" FPS"):
+            state["ready"] = True
+        return self.font.render(text, *args, **kwargs)
+    def __getattr__(self, name):
+        return getattr(self.font, name)
+pygame.font.Font = RecordingFont
+original_events = pygame.event.get
+def events(*args, **kwargs):
+    result = original_events(*args, **kwargs)
+    if state["ready"]:
+        result.append(pygame.event.Event(pygame.QUIT))
+    return result
+pygame.event.get = events
+original_quit = pygame.quit
+def quit_and_record():
+    caller = inspect.currentframe().f_back
+    state["items"] = [item["name"] for category in caller.f_globals["categories"]
+                      for item in category["items"]]
+    original_quit()
+pygame.quit = quit_and_record
+try:
+    runpy.run_path(os.path.join(sys.argv[1], "launcher.py"), run_name="__main__")
+except SystemExit as exc:
+    if exc.code not in (0, None):
+        raise
+print("RESULT:" + json.dumps(state["items"]))
+"""
+
 
 class LauncherScreenTests(unittest.TestCase):
+    def test_system_menu_action_labels(self):
+        for name, command, expected in (
+            ("File Manager", "python run.py", "Open"),
+            ("shutdown", "", "Shut Down"),
+            ("reboot", "", "Restart"),
+            ("exit", "", "Exit"),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                for filename in ("launcher.py", "controller_support.py", "aero_theme.py",
+                                 "battery_monitor.py", "library_state.py"):
+                    (root / filename).write_bytes((ROOT / filename).read_bytes())
+                app = root / "content" / "System" / "example"
+                app.mkdir(parents=True)
+                (app / "app.json").write_text(json.dumps({"name": name, "exec": command}))
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", SYSTEM_MENU_DRIVER, str(root)],
+                    cwd=root, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                line = next(line for line in result.stdout.splitlines() if line.startswith("RESULT:"))
+                self.assertEqual(json.loads(line[len("RESULT:"):]), expected)
+
     def test_startup_fps_and_power_screens(self):
-        for right_presses, expected in ((6, "Shutting down"), (7, "Restart requested")):
+        for right_presses, expected, label in ((5, "Shutting down", "Shut Down"),
+                                              (6, "Restart requested", "Restart")):
             with self.subTest(screen=expected):
                 result = subprocess.run(
                     [sys.executable, "-B", "-c", DRIVER, str(ROOT), str(right_presses)],
@@ -330,6 +446,8 @@ class LauncherScreenTests(unittest.TestCase):
                 seen = observed["seen"]
                 self.assertIn("Starting up", seen)
                 self.assertIn(expected, seen)
+                self.assertIn(label, observed["menu_labels"])
+                self.assertNotIn("Start", observed["menu_labels"])
                 self.assertIn("Closing the launcher", seen)
                 self.assertTrue(any(text.endswith(" FPS") and text[:-4].isdigit() for text in seen), seen)
                 self.assertEqual(observed["hotplug"], sorted(["Starting up", expected]))
@@ -418,6 +536,32 @@ class LauncherScreenTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             line = next(line for line in result.stdout.splitlines() if line.startswith("RESULT:"))
             self.assertEqual(os.path.normcase(json.loads(line[len("RESULT:"):])["cwd"]), games[1])
+
+    def test_existing_install_does_not_show_legacy_storage_manager(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for name in ("launcher.py", "controller_support.py", "aero_theme.py",
+                         "battery_monitor.py", "library_state.py"):
+                (root / name).write_bytes((ROOT / name).read_bytes())
+            for category, folder, name in (
+                ("System", "storage_manager", "Storage Manager"),
+                ("System", "file_manager", "File Manager"),
+                ("Games", "storage_manager", "Unrelated Game"),
+            ):
+                app = root / "content" / category / folder
+                app.mkdir(parents=True)
+                (app / "app.json").write_text(json.dumps({"name": name, "exec": "example"}))
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", LEGACY_STORAGE_DRIVER, str(root)],
+                cwd=root, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            line = next(line for line in result.stdout.splitlines() if line.startswith("RESULT:"))
+            items = json.loads(line[len("RESULT:"):])
+            self.assertIn("File Manager", items)
+            self.assertIn("Unrelated Game", items)
+            self.assertNotIn("Storage Manager", items)
+            self.assertTrue((root / "content" / "System" / "storage_manager" / "app.json").exists())
 
     def test_low_battery_warning_clears_when_plugged_in(self):
         with tempfile.TemporaryDirectory() as temp_dir:

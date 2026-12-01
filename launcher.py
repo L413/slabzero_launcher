@@ -302,6 +302,11 @@ def scan_content_directory():
             cat_path = os.path.join(source_dir, cat_name)
             for app_folder in sorted(os.listdir(cat_path)):
                 app_dir = os.path.join(cat_path, app_folder)
+                # Older installations retain the former standalone manager on update.
+                if os.path.normcase(os.path.abspath(app_dir)) == os.path.normcase(
+                    os.path.join(CONTENT_DIR, "System", "storage_manager")
+                ):
+                    continue
                 manifest_path = os.path.join(app_dir, "app.json")
                 icon_path = os.path.join(app_dir, "icon.png")
 
@@ -401,7 +406,13 @@ modal_view = None
 modal_selection = 0
 icon_hitboxes = []
 info_back_button = pygame.Rect(246, 317, 308, 38)
-system_actions = {"shut down", "shutdown", "exit", "restart", "reboot"}
+system_actions = {
+    "shut down": "Shut Down",
+    "shutdown": "Shut Down",
+    "restart": "Restart",
+    "reboot": "Restart",
+    "exit": "Exit",
+}
 
 
 def save_library_change(new_state, message):
@@ -461,10 +472,13 @@ def can_launch(item):
 
 
 def menu_options(item):
+    action_label = system_actions.get(item["name"].strip().lower())
+    if action_label is None:
+        action_label = "Open" if item.get("category", "").lower() == "system" and item["exec"] else "Start"
     if not item["exec"]:
-        return ("Start", "App Info", "Cancel")
+        return (action_label, "App Info", "Cancel")
     is_favorite = library_state is not None and app_key(item) in library_state["favorites"]
-    return ("Start", "App Info", "Remove Favorite" if is_favorite else "Add to Favorites", "Cancel")
+    return (action_label, "App Info", "Remove Favorite" if is_favorite else "Add to Favorites", "Cancel")
 
 
 def menu_button_rects(item):
