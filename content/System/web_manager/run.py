@@ -5,11 +5,9 @@ import subprocess
 import secrets
 import pygame
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
-from aero_theme import AeroBackground, draw_glass_row, draw_header
+from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header
 
 def get_local_ip():
-    if os.environ.get("SLABZERO_PREVIEW") == "1":
-        return "127.0.0.1"
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         # Connecting to a public address routes through the active local network interface
@@ -57,7 +55,7 @@ while running:
     
     t1 = font_large.render("Connect to your handheld", True, (222, 251, 255))
     instructions = "Open this URL on your PC or phone browser to upload games:"
-    if local_ip == "127.0.0.1" and os.environ.get("SLABZERO_PREVIEW") != "1":
+    if local_ip == "127.0.0.1":
         instructions = "No network detected. Connect to Wi-Fi to upload from another device."
     t2 = font_small.render(instructions, True, (200, 210, 225))
     t3 = font_large.render(url_str, True, (255, 255, 255))

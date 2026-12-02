@@ -2,11 +2,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 import pygame
-from controller_support import refresh_joysticks
+from helpers.controller_support import refresh_joysticks
 
 
 class ControllerHotplugTests(unittest.TestCase):
-    @patch("controller_support.pygame.joystick")
+    @patch("helpers.controller_support.pygame.joystick")
     def test_connect_and_disconnect(self, joystick):
         pad = Mock()
         joystick.Joystick.return_value = pad
@@ -20,7 +20,7 @@ class ControllerHotplugTests(unittest.TestCase):
         joystick.get_count.return_value = 0
         self.assertEqual(refresh_joysticks(connected), [])
 
-    @patch("controller_support.pygame.joystick")
+    @patch("helpers.controller_support.pygame.joystick")
     def test_replacement_at_same_device_count(self, joystick):
         old = Mock()
         replacement = Mock()

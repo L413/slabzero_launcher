@@ -28,5 +28,4 @@ casual access, but traffic is not encrypted; use a trusted network and never
 expose this server to the internet.
 
 Windows executables, x86 Linux executables and console ROMs cannot be converted
-to native ARM64 games. The PC Docker preview can test uploads but cannot build
-ARM64 games, and its temporary changes do not persist.
+to native ARM64 games.

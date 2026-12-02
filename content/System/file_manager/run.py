@@ -5,9 +5,9 @@ import shutil
 import threading
 import pygame
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
-from controller_support import refresh_joysticks
-from aero_theme import AeroBackground, draw_glass_row, draw_header
-from storage_stats import content_sources, format_size as format_storage_size, scan_storage
+from helpers.controller_support import refresh_joysticks
+from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header
+from helpers.storage_stats import content_sources, format_size as format_storage_size, scan_storage
 
 # ==============================================================================
 # INITIALIZATION & CONSTANTS

@@ -8,16 +8,20 @@ import shutil
 import datetime
 import subprocess
 import pygame
-from controller_support import refresh_joysticks
-from aero_theme import AeroBackground
-from battery_monitor import format_runtime, is_low_battery, read_battery
-from library_state import load_library_state, save_library_state
+from helpers.controller_support import refresh_joysticks
+from helpers.aero_theme import AeroBackground
+from helpers.battery_monitor import format_runtime, is_low_battery, read_battery
+from helpers.library_state import load_library_state, save_library_state
 
 # ==============================================================================
 # CONFIGURATION & STATE
 # ==============================================================================
 IS_LINUX = sys.platform.startswith("linux")
-IS_EMBEDDED = IS_LINUX and os.environ.get("SLABZERO_PREVIEW") != "1"
+IS_WSL = IS_LINUX and (
+    bool(os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"))
+    or "microsoft" in os.uname().release.lower()
+)
+IS_EMBEDDED = IS_LINUX and not IS_WSL and os.environ.get("SLABZERO_DESKTOP") != "1"
 
 SCREEN_WIDTH = 800
 SCREEN_HEIGHT = 480
@@ -168,8 +172,16 @@ pygame.init()
 pygame.joystick.init()
 pygame.font.init()
 
-pygame.mixer.set_num_channels(8)
-preview_channel = pygame.mixer.Channel(1)
+if not pygame.mixer.get_init():
+    try:
+        pygame.mixer.init()
+    except pygame.error as error:
+        print(f"Audio unavailable; continuing without sound: {error}", file=sys.stderr)
+
+preview_channel = None
+if pygame.mixer.get_init():
+    pygame.mixer.set_num_channels(8)
+    preview_channel = pygame.mixer.Channel(1)
 
 if IS_EMBEDDED:
     screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.FULLSCREEN)
@@ -188,7 +200,7 @@ cat_font = pygame.font.Font(None, 28)
 BGM_PATH = os.path.join(SFX_DIR, "bgm.mp3")
 
 def start_bgm():
-    if os.path.exists(BGM_PATH):
+    if pygame.mixer.get_init() and os.path.exists(BGM_PATH):
         try:
             pygame.mixer.music.load(BGM_PATH)
             pygame.mixer.music.set_volume(0.35)
@@ -199,6 +211,8 @@ def start_bgm():
 start_bgm()
 
 def load_sfx(filename, volume=0.5):
+    if not pygame.mixer.get_init():
+        return None
     for ext in [".wav", ".mp3", ".ogg"]:
         path = os.path.join(SFX_DIR, filename + ext)
         if os.path.exists(path):
@@ -558,7 +572,8 @@ ss_item_idx = 0
 def play_launch_transition(app_item, center_x, center_y):
     transition_ms = 350
     start_t = pygame.time.get_ticks()
-    pygame.mixer.music.fadeout(transition_ms)
+    if pygame.mixer.get_init():
+        pygame.mixer.music.fadeout(transition_ms)
 
     orig_icon = app_item["active_icon"]
     fade_overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT))
@@ -726,9 +741,10 @@ while running:
 
     # --- 3. ACTION EXECUTION ---
     if action and not is_screensaver:
-        if preview_channel.get_busy():
+        if preview_channel and preview_channel.get_busy():
             preview_channel.stop()
-        pygame.mixer.music.set_volume(0.35)
+        if pygame.mixer.get_init():
+            pygame.mixer.music.set_volume(0.35)
         hover_start_time = current_time
         preview_tried = False
 
@@ -795,7 +811,8 @@ while running:
             target_name = app_to_run.get("name", "").strip().lower()
             if target_name in system_actions:
                 print(f"[SYSTEM] Exiting launcher via {app_to_run['name']}...")
-                pygame.mixer.music.stop()
+                if pygame.mixer.get_init():
+                    pygame.mixer.music.stop()
                 if target_name in {"restart", "reboot"}:
                     show_transition_screen("Restart requested", "Closing the launcher")
                 elif target_name in {"shut down", "shutdown"}:
@@ -867,7 +884,7 @@ while running:
                     input_lockout_until = pygame.time.get_ticks() + 500
 
     # Audio Preview Trigger
-    if not modal_view and not is_blanked and not is_dimmed and not is_screensaver and not preview_tried:
+    if preview_channel and not modal_view and not is_blanked and not is_dimmed and not is_screensaver and not preview_tried:
         if current_time - hover_start_time > 1500 and not preview_channel.get_busy():
             preview_tried = True
             cur_item = categories[cat_idx]["items"][item_indices[cat_idx]]

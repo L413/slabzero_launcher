@@ -5,8 +5,8 @@ import json
 import platform
 import pygame
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
-from controller_support import refresh_joysticks
-from aero_theme import AeroBackground, draw_glass_row, draw_header
+from helpers.controller_support import refresh_joysticks
+from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header
 
 IS_LINUX = platform.system() == "Linux"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))

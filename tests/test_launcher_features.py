@@ -5,9 +5,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from battery_monitor import format_runtime, is_low_battery, read_battery
-from library_state import load_library_state, save_library_state
-from storage_stats import scan_storage
+from helpers.battery_monitor import format_runtime, is_low_battery, read_battery
+from helpers.library_state import load_library_state, save_library_state
+from helpers.storage_stats import scan_storage
 
 
 class BatteryTests(unittest.TestCase):
@@ -77,7 +77,7 @@ class LibraryStateTests(unittest.TestCase):
             path = os.path.join(temp_dir, "library.json")
             original = {"favorites": ["game"], "recent": {}}
             save_library_state(path, original)
-            with patch("library_state.os.replace", side_effect=PermissionError("read-only")):
+            with patch("helpers.library_state.os.replace", side_effect=PermissionError("read-only")):
                 with self.assertRaises(PermissionError):
                     save_library_state(path, {"favorites": [], "recent": {}})
             self.assertEqual(load_library_state(path), original)
@@ -114,7 +114,7 @@ class StorageTests(unittest.TestCase):
                     raise PermissionError("test inaccessible file")
                 return original_stat(path, *args, **kwargs)
 
-            with patch("storage_stats.os.stat", side_effect=failing_stat):
+            with patch("helpers.storage_stats.os.stat", side_effect=failing_stat):
                 games, errors = scan_storage([temp_dir])
             self.assertTrue(games[0]["incomplete"])
             self.assertTrue(any("test inaccessible file" in error for error in errors))

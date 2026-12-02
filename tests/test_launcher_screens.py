@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,9 +16,9 @@ import os
 import runpy
 import sys
 import pygame
-import controller_support
+from helpers import controller_support
 
-os.environ["SLABZERO_PREVIEW"] = "1"
+os.environ["SLABZERO_DESKTOP"] = "1"
 os.environ["SDL_VIDEODRIVER"] = "dummy"
 os.environ["SDL_AUDIODRIVER"] = "dummy"
 sys.path.insert(0, sys.argv[1])
@@ -94,7 +95,7 @@ import pygame
 import runpy
 import sys
 
-os.environ["SLABZERO_PREVIEW"] = "1"
+os.environ["SLABZERO_DESKTOP"] = "1"
 os.environ["SDL_VIDEODRIVER"] = "dummy"
 os.environ["SDL_AUDIODRIVER"] = "dummy"
 sys.path.insert(0, sys.argv[1])
@@ -138,7 +139,7 @@ import subprocess
 import sys
 import pygame
 
-os.environ["SLABZERO_PREVIEW"] = "1"
+os.environ["SLABZERO_DESKTOP"] = "1"
 os.environ["SDL_VIDEODRIVER"] = "dummy"
 os.environ["SDL_AUDIODRIVER"] = "dummy"
 sys.path.insert(0, sys.argv[1])
@@ -199,7 +200,7 @@ import subprocess
 import sys
 import pygame
 
-os.environ["SLABZERO_PREVIEW"] = "1"
+os.environ["SLABZERO_DESKTOP"] = "1"
 os.environ["SDL_VIDEODRIVER"] = "dummy"
 os.environ["SDL_AUDIODRIVER"] = "dummy"
 sys.path.insert(0, sys.argv[1])
@@ -259,7 +260,7 @@ import subprocess
 import sys
 import pygame
 
-os.environ["SLABZERO_PREVIEW"] = "1"
+os.environ["SLABZERO_DESKTOP"] = "1"
 os.environ["SDL_VIDEODRIVER"] = "dummy"
 os.environ["SDL_AUDIODRIVER"] = "dummy"
 sys.path.insert(0, sys.argv[1])
@@ -313,11 +314,11 @@ import runpy
 import sys
 import pygame
 
-os.environ["SLABZERO_PREVIEW"] = "1"
+os.environ["SLABZERO_DESKTOP"] = "1"
 os.environ["SDL_VIDEODRIVER"] = "dummy"
 os.environ["SDL_AUDIODRIVER"] = "dummy"
 sys.path.insert(0, sys.argv[1])
-import battery_monitor
+from helpers import battery_monitor
 state = {"reads": 0, "seen": [], "plugged": False}
 def battery():
     state["reads"] += 1
@@ -368,7 +369,7 @@ import pygame
 import runpy
 import sys
 
-os.environ["SLABZERO_PREVIEW"] = "1"
+os.environ["SLABZERO_DESKTOP"] = "1"
 os.environ["SDL_VIDEODRIVER"] = "dummy"
 os.environ["SDL_AUDIODRIVER"] = "dummy"
 sys.path.insert(0, sys.argv[1])
@@ -408,6 +409,52 @@ print("RESULT:" + json.dumps(state["items"]))
 
 
 class LauncherScreenTests(unittest.TestCase):
+    def test_wsl_launch_with_and_without_audio(self):
+        for audio_driver in ("dummy", "slabzero-invalid-driver"):
+            with self.subTest(audio_driver=audio_driver), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                shutil.copyfile(ROOT / "launcher.py", root / "launcher.py")
+                shutil.copytree(ROOT / "helpers", root / "helpers", ignore=shutil.ignore_patterns("__pycache__"))
+                app = root / "content" / "Games" / "example"
+                app.mkdir(parents=True)
+                (app / "app.json").write_text(json.dumps({"name": "Example", "exec": "example"}))
+                driver = MODAL_DRIVER.replace(
+                    'os.environ["SLABZERO_DESKTOP"] = "1"',
+                    'os.environ.pop("SLABZERO_DESKTOP", None)\nos.environ["WSL_DISTRO_NAME"] = "Test"',
+                ).replace(
+                    'os.environ["SDL_AUDIODRIVER"] = "dummy"',
+                    f'os.environ["SDL_AUDIODRIVER"] = "{audio_driver}"',
+                ).replace('pygame.time.get_ticks() - state["launch_time"] > 800',
+                          'pygame.time.get_ticks() - state["launch_time"] > 2000')
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", driver, str(root)],
+                    cwd=root, capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                line = next(line for line in result.stdout.splitlines() if line.startswith("RESULT:"))
+                self.assertEqual(json.loads(line[len("RESULT:"):])["launches"], 1)
+                if audio_driver == "dummy":
+                    self.assertNotIn("Audio unavailable", result.stderr)
+                else:
+                    self.assertIn("Audio unavailable; continuing without sound:", result.stderr)
+
+    def test_wsl_power_action_without_audio(self):
+        driver = DRIVER.replace(
+            'os.environ["SLABZERO_DESKTOP"] = "1"',
+            'os.environ.pop("SLABZERO_DESKTOP", None)\nos.environ["WSL_DISTRO_NAME"] = "Test"',
+        ).replace(
+            'os.environ["SDL_AUDIODRIVER"] = "dummy"',
+            'os.environ["SDL_AUDIODRIVER"] = "slabzero-invalid-driver"',
+        )
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", driver, str(ROOT), "5"],
+            cwd=ROOT, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        line = next(line for line in result.stdout.splitlines() if line.startswith("RESULT:"))
+        self.assertIn("Shutting down", json.loads(line[len("RESULT:"):])["seen"])
+        self.assertIn("Audio unavailable; continuing without sound:", result.stderr)
+
     def test_system_menu_action_labels(self):
         for name, command, expected in (
             ("File Manager", "python run.py", "Open"),
@@ -417,9 +464,8 @@ class LauncherScreenTests(unittest.TestCase):
         ):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as temp_dir:
                 root = Path(temp_dir)
-                for filename in ("launcher.py", "controller_support.py", "aero_theme.py",
-                                 "battery_monitor.py", "library_state.py"):
-                    (root / filename).write_bytes((ROOT / filename).read_bytes())
+                shutil.copyfile(ROOT / "launcher.py", root / "launcher.py")
+                shutil.copytree(ROOT / "helpers", root / "helpers", ignore=shutil.ignore_patterns("__pycache__"))
                 app = root / "content" / "System" / "example"
                 app.mkdir(parents=True)
                 (app / "app.json").write_text(json.dumps({"name": name, "exec": command}))
@@ -455,9 +501,8 @@ class LauncherScreenTests(unittest.TestCase):
     def test_mouse_app_menu_info_cancel_and_start(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            for name in ("launcher.py", "controller_support.py", "aero_theme.py",
-                         "battery_monitor.py", "library_state.py"):
-                (root / name).write_bytes((ROOT / name).read_bytes())
+            shutil.copyfile(ROOT / "launcher.py", root / "launcher.py")
+            shutil.copytree(ROOT / "helpers", root / "helpers", ignore=shutil.ignore_patterns("__pycache__"))
             app = root / "content" / "Games" / "example"
             app.mkdir(parents=True)
             (app / "app.json").write_text(json.dumps({
@@ -485,9 +530,8 @@ class LauncherScreenTests(unittest.TestCase):
     def test_favorites_and_recent_persist_across_restart(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            for name in ("launcher.py", "controller_support.py", "aero_theme.py",
-                         "battery_monitor.py", "library_state.py"):
-                (root / name).write_bytes((ROOT / name).read_bytes())
+            shutil.copyfile(ROOT / "launcher.py", root / "launcher.py")
+            shutil.copytree(ROOT / "helpers", root / "helpers", ignore=shutil.ignore_patterns("__pycache__"))
             app = root / "content" / "Games" / "example"
             app.mkdir(parents=True)
             (app / "app.json").write_text(json.dumps({"name": "Example", "exec": "example"}))
@@ -516,9 +560,8 @@ class LauncherScreenTests(unittest.TestCase):
     def test_recent_row_starts_most_recent_available_app(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            for name in ("launcher.py", "controller_support.py", "aero_theme.py",
-                         "battery_monitor.py", "library_state.py"):
-                (root / name).write_bytes((ROOT / name).read_bytes())
+            shutil.copyfile(ROOT / "launcher.py", root / "launcher.py")
+            shutil.copytree(ROOT / "helpers", root / "helpers", ignore=shutil.ignore_patterns("__pycache__"))
             games = []
             for name in ("Alpha", "Beta"):
                 app = root / "content" / "Games" / name
@@ -540,9 +583,8 @@ class LauncherScreenTests(unittest.TestCase):
     def test_existing_install_does_not_show_legacy_storage_manager(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            for name in ("launcher.py", "controller_support.py", "aero_theme.py",
-                         "battery_monitor.py", "library_state.py"):
-                (root / name).write_bytes((ROOT / name).read_bytes())
+            shutil.copyfile(ROOT / "launcher.py", root / "launcher.py")
+            shutil.copytree(ROOT / "helpers", root / "helpers", ignore=shutil.ignore_patterns("__pycache__"))
             for category, folder, name in (
                 ("System", "storage_manager", "Storage Manager"),
                 ("System", "file_manager", "File Manager"),
@@ -566,9 +608,8 @@ class LauncherScreenTests(unittest.TestCase):
     def test_low_battery_warning_clears_when_plugged_in(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            for name in ("launcher.py", "controller_support.py", "aero_theme.py",
-                         "battery_monitor.py", "library_state.py"):
-                (root / name).write_bytes((ROOT / name).read_bytes())
+            shutil.copyfile(ROOT / "launcher.py", root / "launcher.py")
+            shutil.copytree(ROOT / "helpers", root / "helpers", ignore=shutil.ignore_patterns("__pycache__"))
             result = subprocess.run(
                 [sys.executable, "-B", "-c", BATTERY_DRIVER, str(root)],
                 cwd=root, capture_output=True, text=True, timeout=20,

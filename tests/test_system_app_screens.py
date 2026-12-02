@@ -20,7 +20,7 @@ import sys
 
 os.environ["SDL_VIDEODRIVER"] = "dummy"
 os.environ["SDL_AUDIODRIVER"] = "dummy"
-os.environ["SLABZERO_PREVIEW"] = "1"
+os.environ["SLABZERO_DESKTOP"] = "1"
 platform.system = lambda: "Windows"
 sys.path.insert(0, sys.argv[1])
 state = {"seen": set(), "frame": 0, "step": 0, "pads": []}
@@ -97,7 +97,7 @@ import sys
 os.environ["SDL_VIDEODRIVER"] = "dummy"
 os.environ["SDL_AUDIODRIVER"] = "dummy"
 sys.path.insert(0, sys.argv[1])
-import storage_stats
+from helpers import storage_stats
 state = {"seen": set(), "step": 0, "key": None, "scans": 0}
 original_scan = storage_stats.scan_storage
 def scan(sources):
@@ -166,8 +166,7 @@ class SystemAppScreenTests(unittest.TestCase):
     def run_app(self, app_path, mode="smoke"):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            for name in ("controller_support.py", "aero_theme.py", "storage_stats.py"):
-                shutil.copyfile(ROOT / name, root / name)
+            shutil.copytree(ROOT / "helpers", root / "helpers", ignore=shutil.ignore_patterns("__pycache__"))
             app = root / app_path
             app.parent.mkdir(parents=True)
             shutil.copyfile(ROOT / app_path, app)
@@ -202,8 +201,7 @@ class SystemAppScreenTests(unittest.TestCase):
     def test_file_manager_storage_view_refresh_and_return(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            for name in ("controller_support.py", "aero_theme.py", "storage_stats.py"):
-                shutil.copyfile(ROOT / name, root / name)
+            shutil.copytree(ROOT / "helpers", root / "helpers", ignore=shutil.ignore_patterns("__pycache__"))
             manager = root / "content" / "System" / "file_manager"
             manager.mkdir(parents=True)
             shutil.copyfile(ROOT / "content" / "System" / "file_manager" / "run.py", manager / "run.py")
