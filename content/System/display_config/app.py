@@ -5,8 +5,9 @@ import json
 import platform
 import pygame
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
-from helpers.controller_support import refresh_joysticks
+from helpers.controller_support import button_for_event, refresh_joysticks
 from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header
+from helpers.menu_sounds import MenuSounds
 
 IS_LINUX = platform.system() == "Linux"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -24,6 +25,7 @@ os.makedirs(CONFIG_DIR, exist_ok=True)
 pygame.init()
 pygame.joystick.init()
 pygame.font.init()
+sounds = MenuSounds()
 
 SCREEN_WIDTH = 800
 SCREEN_HEIGHT = 480
@@ -107,6 +109,7 @@ while running:
     action = None
 
     events = pygame.event.get()
+    joysticks = refresh_joysticks(joysticks, events)
     for event in events:
         if event.type == pygame.QUIT:
             running = False
@@ -114,10 +117,9 @@ while running:
             if event.key in (pygame.K_ESCAPE, pygame.K_RETURN):
                 running = False
         elif event.type == pygame.JOYBUTTONDOWN:
-            if event.button in (0, 1): # A or B closes and commits
+            if button_for_event(event, joysticks) in (0, 1): # A or B closes and commits
                 running = False
 
-    joysticks = refresh_joysticks(joysticks, events)
     raw_direction = None
 
     keys = pygame.key.get_pressed()
@@ -162,9 +164,12 @@ while running:
 
     if action == "UP":
         selected_idx = (selected_idx - 1) % len(menu_items)
+        sounds.play("move")
     elif action == "DOWN":
         selected_idx = (selected_idx + 1) % len(menu_items)
+        sounds.play("move")
     elif action in ("LEFT", "RIGHT"):
+        sounds.play("move")
         item = menu_items[selected_idx]
         delta = -1 if action == "LEFT" else 1
 
@@ -224,5 +229,6 @@ while running:
 
     pygame.display.flip()
 
+sounds.exit()
 pygame.quit()
 sys.exit()

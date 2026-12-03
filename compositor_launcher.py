@@ -1,0 +1,132 @@
+import os
+from pathlib import Path
+import select
+import shlex
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+from helpers.compositor import sway_tree
+
+
+ROOT = Path(__file__).resolve().parent
+LAUNCHER_TITLE = "Slab Zero - OS Environment"
+
+
+def start_wsl_centering():
+    process = None
+    try:
+        script = (ROOT / "helpers" / "center_wsl_window.ps1").read_text(encoding="utf-8")
+        process = subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        ready, _, _ = select.select([process.stdout], [], [], 10)
+        if not ready or process.stdout.readline().strip() != "READY":
+            raise RuntimeError("Windows centering helper did not start")
+        return process
+    except (OSError, ValueError, RuntimeError) as error:
+        if process is not None:
+            process.terminate()
+            _, stderr = process.communicate()
+            if stderr.strip():
+                print(stderr.strip(), file=sys.stderr)
+        print(f"Cannot center WSLg window: {error}", file=sys.stderr)
+        return None
+
+
+def finish_wsl_centering(process):
+    if process is None:
+        return
+    try:
+        _, stderr = process.communicate(timeout=15)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        _, stderr = process.communicate()
+        print("Cannot center WSLg window: helper timed out", file=sys.stderr)
+        return
+    if process.returncode:
+        print(f"Cannot center WSLg window: {stderr.strip() or 'helper failed'}", file=sys.stderr)
+
+
+def launcher_pid(tree):
+    if tree.get("name") == LAUNCHER_TITLE and tree.get("pid"):
+        return tree["pid"]
+    for child in tree.get("nodes", []) + tree.get("floating_nodes", []):
+        pid = launcher_pid(child)
+        if pid is not None:
+            return pid
+    return None
+
+
+def run_launcher():
+    result = subprocess.run([sys.executable, str(ROOT / "launcher.py")], cwd=ROOT, check=False)
+    command = b"exit"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(5)
+        connection.connect(os.environ["SWAYSOCK"])
+        connection.sendall(b"i3-ipc" + struct.pack("=II", len(command), 0) + command)
+        try:
+            connection.recv(14)
+        except ConnectionResetError:
+            pass
+    return result.returncode
+
+
+def main():
+    if sys.argv[1:] == ["--run-launcher"]:
+        return run_launcher()
+    if sys.argv[1:] == ["--toggle-overlay"]:
+        try:
+            pid = launcher_pid(sway_tree())
+            if pid is None:
+                raise RuntimeError("Launcher window not found")
+            os.kill(pid, signal.SIGUSR1)
+            return 0
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            print(f"Cannot toggle the overlay: {error}", file=sys.stderr)
+            return 1
+    if sys.argv[1:]:
+        print("Usage: python3 compositor_launcher.py", file=sys.stderr)
+        return 2
+    command = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} --run-launcher"
+    toggle_command = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} --toggle-overlay"
+    is_wsl = bool(os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP")) or "microsoft" in os.uname().release.lower()
+    config = f"""\
+{"xwayland disable" if is_wsl else "xwayland enable"}
+output * resolution 800x480
+default_border none
+default_floating_border none
+focus_follows_mouse no
+for_window [title="^Slab Zero - OS Environment$"] floating enable, move position 0 0
+for_window [title="^Slab Zero - Gallery$"] fullscreen enable, focus
+bindsym --no-repeat F12 exec {toggle_command}
+exec {command}
+"""
+    env = os.environ.copy()
+    env["SLABZERO_COMPOSITOR"] = "1"
+    env["SDL_VIDEODRIVER"] = "wayland"
+    env["SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS"] = "1"
+    if is_wsl:
+        env.pop("DISPLAY", None)
+        env.setdefault("WLR_RENDERER", "pixman")
+    with tempfile.TemporaryDirectory(prefix="slabzero-compositor-") as directory:
+        config_path = Path(directory) / "sway.conf"
+        config_path.write_text(config, encoding="utf-8")
+        centering = start_wsl_centering() if is_wsl else None
+        try:
+            process = subprocess.Popen(["sway", "-c", str(config_path)], cwd=ROOT, env=env)
+        except OSError as error:
+            if centering is not None:
+                centering.terminate()
+                centering.communicate()
+            print(f"Cannot start the compositor: {error}", file=sys.stderr)
+            return 1
+        finish_wsl_centering(centering)
+        return process.wait()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,6 @@
+{
+  "name": "Gallery",
+  "exec": "python app.py",
+  "author": "System Utility",
+  "order": 4
+}

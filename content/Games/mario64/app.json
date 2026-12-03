@@ -1,6 +1,6 @@
 {
   "name": "Super Mario 64",
-  "exec": "sm64.exe",
+  "exec": "./sm64.us.f3dex2e --savepath ./saves",
   "author": "Nintendo",
-  "category": "Apps"
+  "category": "Games"
 }

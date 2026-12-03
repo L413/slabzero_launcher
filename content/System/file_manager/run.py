@@ -5,9 +5,10 @@ import shutil
 import threading
 import pygame
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
-from helpers.controller_support import refresh_joysticks
+from helpers.controller_support import button_for_event, button_is_pressed, refresh_joysticks
 from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header
 from helpers.storage_stats import content_sources, format_size as format_storage_size, scan_storage
+from helpers.menu_sounds import MenuSounds
 
 # ==============================================================================
 # INITIALIZATION & CONSTANTS
@@ -15,6 +16,7 @@ from helpers.storage_stats import content_sources, format_size as format_storage
 pygame.init()
 pygame.joystick.init()
 pygame.font.init()
+sounds = MenuSounds()
 
 SCREEN_WIDTH = 800
 SCREEN_HEIGHT = 480
@@ -216,6 +218,7 @@ while running:
     action = None
 
     events = pygame.event.get()
+    joysticks = refresh_joysticks(joysticks, events)
     for event in events:
         if event.type == pygame.QUIT:
             running = False
@@ -228,15 +231,15 @@ while running:
             elif event.key == pygame.K_q: running = False
 
         elif event.type == pygame.JOYBUTTONDOWN:
-            if event.button == 0: action = "A"            # Confirm / Enter
-            elif event.button == 1: action = "B"          # Back / Return
-            elif event.button == 3: action = "STORAGE"
-            elif event.button in [6, 7]: running = False  # Start / Select to Exit
+            button = button_for_event(event, joysticks)
+            if button == 0: action = "A"            # Confirm / Enter
+            elif button == 1: action = "B"          # Back / Return
+            elif button == 3: action = "STORAGE"
+            elif button in [6, 7]: running = False  # Start / Select to Exit
         elif event.type == pygame.MOUSEWHEEL and view == "storage":
             if event.y > 0: action = "UP"
             elif event.y < 0: action = "DOWN"
 
-    joysticks = refresh_joysticks(joysticks, events)
     # Joystick and Keyboard Directional Input
     raw_dir = None
     keys = pygame.key.get_pressed()
@@ -276,7 +279,7 @@ while running:
         is_delete_held = True
     if not is_delete_held and joysticks:
         for joy in joysticks:
-            if joy.get_numbuttons() > 2 and joy.get_button(2):
+            if button_is_pressed(joy, 2):
                 is_delete_held = True
                 break
     if not is_delete_held and view == "files":
@@ -345,6 +348,7 @@ while running:
                 if can_del:
                     confirm_delete_target = target["full_path"]
                     delete_hold_start = current_time
+                    sounds.play("select")
                 else:
                     blocked_reason = reason
                     blocked_until = current_time + 2500
@@ -385,6 +389,13 @@ while running:
                 selected_index = 0
                 scroll_offset = 0
                 refresh_directory()
+
+    if action in ("UP", "DOWN"):
+        sounds.play("move")
+    elif action in ("A", "STORAGE", "REFRESH"):
+        sounds.play("select")
+    elif action == "B" and running:
+        sounds.play("back")
 
     # ==========================================================================
     # RENDERING
@@ -532,5 +543,6 @@ while running:
 
     pygame.display.flip()
 
+sounds.exit()
 pygame.quit()
 sys.exit(0)

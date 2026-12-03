@@ -3,8 +3,9 @@ import sys
 import json
 import pygame
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
-from helpers.controller_support import refresh_joysticks
+from helpers.controller_support import button_for_event, refresh_joysticks
 from helpers.aero_theme import AeroBackground, draw_header
+from helpers.menu_sounds import MenuSounds
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -21,6 +22,7 @@ os.makedirs(CONFIG_DIR, exist_ok=True)
 pygame.init()
 pygame.joystick.init()
 pygame.font.init()
+sounds = MenuSounds()
 
 SCREEN_WIDTH = 800
 SCREEN_HEIGHT = 480
@@ -56,6 +58,7 @@ while running:
     controller_change = 0
 
     events = pygame.event.get()
+    joysticks = refresh_joysticks(joysticks, events)
     for event in events:
         if event.type == pygame.QUIT:
             running = False
@@ -65,30 +68,34 @@ while running:
             elif event.key == pygame.K_UP:
                 config["deadzone"] = min(0.95, config["deadzone"] + 0.05)
                 save_config()
+                sounds.play("move")
             elif event.key == pygame.K_DOWN:
                 config["deadzone"] = max(0.05, config["deadzone"] - 0.05)
                 save_config()
+                sounds.play("move")
             elif event.key == pygame.K_LEFT:
                 controller_change = -1
             elif event.key == pygame.K_RIGHT:
                 controller_change = 1
         elif event.type == pygame.JOYBUTTONDOWN:
-            if event.button == 1: # B Button to Exit
+            button = button_for_event(event, joysticks)
+            if button == 1: # B Button to Exit
                 running = False
-            elif event.button == 4:
+            elif button == 4:
                 controller_change = -1
-            elif event.button == 5:
+            elif button == 5:
                 controller_change = 1
         elif event.type == pygame.JOYHATMOTION:
             hx, hy = event.value
             if hy == 1: 
                 config["deadzone"] = min(0.95, config["deadzone"] + 0.05)
                 save_config()
+                sounds.play("move")
             elif hy == -1: 
                 config["deadzone"] = max(0.05, config["deadzone"] - 0.05)
                 save_config()
+                sounds.play("move")
 
-    joysticks = refresh_joysticks(joysticks, events)
     instance_ids = [joy.get_instance_id() for joy in joysticks]
     new_ids = set(instance_ids) - known_instance_ids
     if new_ids:
@@ -99,6 +106,7 @@ while running:
     if controller_change and instance_ids:
         index = instance_ids.index(selected_instance_id)
         selected_instance_id = instance_ids[(index + controller_change) % len(instance_ids)]
+        sounds.play("move")
     known_instance_ids = set(instance_ids)
 
     aero.draw(screen)
@@ -162,5 +170,6 @@ while running:
 
     pygame.display.flip()
 
+sounds.exit()
 pygame.quit()
 sys.exit()

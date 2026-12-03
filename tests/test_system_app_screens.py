@@ -1,10 +1,13 @@
 import json
+import io
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,7 +26,16 @@ os.environ["SDL_AUDIODRIVER"] = "dummy"
 os.environ["SLABZERO_DESKTOP"] = "1"
 platform.system = lambda: "Windows"
 sys.path.insert(0, sys.argv[1])
-state = {"seen": set(), "frame": 0, "step": 0, "pads": []}
+state = {"seen": set(), "frame": 0, "step": 0, "pads": [], "sounds": [], "key": None}
+from helpers import menu_sounds
+class Sounds:
+    def play(self, name): state["sounds"].append(name)
+    def exit(self): state["sounds"].append("exit")
+menu_sounds.MenuSounds = Sounds
+if sys.argv[3] == "sounds":
+    class Keys:
+        def __getitem__(self, key): return key == state["key"]
+    pygame.key.get_pressed = Keys
 
 class Pad:
     def __init__(self, instance_id, name, x, y):
@@ -57,7 +69,18 @@ original_events = pygame.event.get
 def events(*args, **kwargs):
     result = original_events(*args, **kwargs)
     state["frame"] += 1
-    if sys.argv[3] == "hotplug":
+    state["key"] = None
+    if sys.argv[3] == "sounds":
+        if state["frame"] < 3:
+            return result
+        keys = (pygame.K_DOWN, pygame.K_RETURN, pygame.K_ESCAPE)
+        if state["step"] < len(keys):
+            state["key"] = keys[state["step"]]
+            result.append(pygame.event.Event(pygame.KEYDOWN, key=state["key"]))
+        else:
+            result.append(pygame.event.Event(pygame.QUIT))
+        state["step"] += 1
+    elif sys.argv[3] == "hotplug":
         step = state["step"]
         if step == 0 and "No Gamepad Detected" in state["seen"]:
             state["pads"].append(Pad(1, "Built-in", 0, 0))
@@ -84,7 +107,8 @@ try:
 except SystemExit as exc:
     if exc.code not in (0, None):
         raise
-print("RESULT:" + json.dumps({"seen": sorted(state["seen"]), "step": state["step"]}))
+print("RESULT:" + json.dumps({"seen": sorted(state["seen"]), "step": state["step"],
+                              "sounds": state["sounds"]}))
 """
 
 MANAGER_DRIVER = r"""
@@ -163,6 +187,35 @@ print("RESULT:" + json.dumps({"seen": sorted(state["seen"]), "scans": state["sca
 
 
 class SystemAppScreenTests(unittest.TestCase):
+    def test_existing_sound_assets_play_with_dummy_audio(self):
+        script = """
+import pygame
+from helpers.menu_sounds import MenuSounds
+pygame.mixer.init()
+sounds = MenuSounds()
+assert sounds.move and sounds.select and sounds.back
+sounds.play("move")
+assert pygame.mixer.get_busy()
+sounds.play("select")
+sounds.exit()
+pygame.mixer.quit()
+"""
+        env = dict(os.environ, SDL_AUDIODRIVER="dummy", PYGAME_HIDE_SUPPORT_PROMPT="1")
+        result = subprocess.run([sys.executable, "-B", "-c", script], cwd=ROOT, env=env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_system_sounds_report_unavailable_audio_and_continue(self):
+        import pygame
+        from helpers.menu_sounds import MenuSounds
+        with patch("pygame.mixer.get_init", return_value=None), \
+             patch("pygame.mixer.init", side_effect=pygame.error("no audio")), \
+             patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            sounds = MenuSounds()
+            sounds.play("move")
+            sounds.exit()
+        self.assertIn("Audio unavailable", stderr.getvalue())
+
     def run_app(self, app_path, mode="smoke"):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -197,6 +250,20 @@ class SystemAppScreenTests(unittest.TestCase):
             with self.subTest(app=folder):
                 result = self.run_app(Path("content") / "System" / folder / filename)
                 self.assertIn(title, result["seen"])
+
+    def test_system_screens_play_menu_sounds(self):
+        apps = (
+            ("display_config", "app.py", ("move", "exit")),
+            ("wifi_setup", "app.py", ("move", "select", "back", "exit")),
+            ("file_manager", "run.py", ("move", "select", "back", "exit")),
+            ("gamepad_tester", "app.py", ("move", "exit")),
+            ("web_manager", "run.py", ("exit",)),
+        )
+        for folder, filename, expected in apps:
+            with self.subTest(app=folder):
+                result = self.run_app(Path("content") / "System" / folder / filename, "sounds")
+                for sound in expected:
+                    self.assertIn(sound, result["sounds"])
 
     def test_file_manager_storage_view_refresh_and_return(self):
         with tempfile.TemporaryDirectory() as temp_dir:

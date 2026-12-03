@@ -6,6 +6,7 @@ import secrets
 import pygame
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
 from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header
+from helpers.menu_sounds import MenuSounds
 
 def get_local_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -20,6 +21,7 @@ def get_local_ip():
     return ip
 
 pygame.init()
+sounds = MenuSounds()
 screen = pygame.display.set_mode((800, 480))
 pygame.display.set_caption("Web File Manager")
 font_large = pygame.font.Font(None, 36)
@@ -80,5 +82,6 @@ try:
 except subprocess.TimeoutExpired:
     proc.kill()
     proc.wait()
+sounds.exit()
 pygame.quit()
 sys.exit(0)

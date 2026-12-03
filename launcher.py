@@ -7,21 +7,33 @@ import json
 import shutil
 import datetime
 import subprocess
-import pygame
-from helpers.controller_support import refresh_joysticks
-from helpers.aero_theme import AeroBackground
-from helpers.battery_monitor import format_runtime, is_low_battery, read_battery
-from helpers.library_state import load_library_state, save_library_state
+import signal
+import uuid
+from helpers.compositor import (
+    GameSession, get_volume, set_volume, should_start_compositor, sway_command, sway_tree,
+    sync_game_audio, window_for_pid, window_for_process_group, window_is_visible, workspace_for_window,
+)
 
-# ==============================================================================
-# CONFIGURATION & STATE
-# ==============================================================================
 IS_LINUX = sys.platform.startswith("linux")
 IS_WSL = IS_LINUX and (
     bool(os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"))
     or "microsoft" in os.uname().release.lower()
 )
-IS_EMBEDDED = IS_LINUX and not IS_WSL and os.environ.get("SLABZERO_DESKTOP") != "1"
+if should_start_compositor(IS_WSL, os.environ):
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "compositor_launcher.py")])
+
+import pygame
+from helpers.controller_support import button_for_event, refresh_joysticks
+from helpers.aero_theme import AeroBackground
+from helpers.battery_monitor import format_runtime, is_low_battery, read_battery
+from helpers.library_state import load_library_state, save_library_state
+from helpers.menu_sounds import load_sfx
+
+# ==============================================================================
+# CONFIGURATION & STATE
+# ==============================================================================
+IS_COMPOSITOR = os.environ.get("SLABZERO_COMPOSITOR") == "1"
+IS_EMBEDDED = IS_LINUX and not IS_WSL and not IS_COMPOSITOR and os.environ.get("SLABZERO_DESKTOP") != "1"
 
 SCREEN_WIDTH = 800
 SCREEN_HEIGHT = 480
@@ -166,6 +178,8 @@ def format_playtime(seconds):
 if IS_EMBEDDED:
     os.environ["SDL_VIDEODRIVER"] = "kmsdrm"
     os.environ["SDL_AUDIODRIVER"] = "alsa"
+elif not IS_COMPOSITOR:
+    os.environ.setdefault("SDL_VIDEO_CENTERED", "1")
 
 pygame.mixer.pre_init(44100, -16, 2, 512)
 pygame.init()
@@ -187,7 +201,7 @@ if IS_EMBEDDED:
     screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.FULLSCREEN)
     pygame.mouse.set_visible(False)
 else:
-    screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+    screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.RESIZABLE if IS_COMPOSITOR else 0)
     pygame.display.set_caption("Slab Zero - OS Environment")
 
 clock = pygame.time.Clock()
@@ -205,30 +219,26 @@ def start_bgm():
             pygame.mixer.music.load(BGM_PATH)
             pygame.mixer.music.set_volume(0.35)
             pygame.mixer.music.play(-1, fade_ms=1000)
-        except Exception:
-            pass
+        except (OSError, pygame.error) as error:
+            print(f"Background music unavailable: {error}", file=sys.stderr)
 
 start_bgm()
-
-def load_sfx(filename, volume=0.5):
-    if not pygame.mixer.get_init():
-        return None
-    for ext in [".wav", ".mp3", ".ogg"]:
-        path = os.path.join(SFX_DIR, filename + ext)
-        if os.path.exists(path):
-            try:
-                snd = pygame.mixer.Sound(path)
-                snd.set_volume(volume)
-                return snd
-            except Exception:
-                pass
-    return None
 
 move_sfx = load_sfx("move", 0.4)
 select_sfx = load_sfx("select", 0.6)
 resume_sfx = load_sfx("resume", 0.6)
+overlay_open_sfx = load_sfx("overlay_open", 0.6) or select_sfx
+submenu_open_sfx = load_sfx("submenu_open", 0.6) or select_sfx
+back_sfx = load_sfx("back", 0.4) or move_sfx
+capture_sfx = load_sfx("capture", 0.6) or select_sfx
+volume_sfx = load_sfx("volume", 0.4) or move_sfx
+close_confirm_sfx = load_sfx("close_confirm", 0.6) or select_sfx
+game_close_sfx = load_sfx("game_close", 0.6) or select_sfx
+return_home_sfx = load_sfx("return_home", 0.6) or select_sfx
 
 joysticks = refresh_joysticks([])
+if IS_WSL and not joysticks:
+    print("No controller detected in WSL. Attach it with usbipd and check /dev/input.", file=sys.stderr)
 
 aero = AeroBackground(SCREEN_WIDTH, SCREEN_HEIGHT)
 bg_surface = aero.background
@@ -418,6 +428,7 @@ preview_tried = False
 input_lockout_until = 0
 modal_view = None
 modal_selection = 0
+modal_confirm_close = False
 icon_hitboxes = []
 info_back_button = pygame.Rect(246, 317, 308, 38)
 system_actions = {
@@ -427,6 +438,32 @@ system_actions = {
     "reboot": "Restart",
     "exit": "Exit",
 }
+
+compositor_games = {}
+OVERLAY_BUTTON = 6
+compositor_active = None
+compositor_view = "home"
+compositor_selection = 0
+compositor_submenu = None
+compositor_option = 0
+compositor_confirm_close = False
+compositor_notice = ""
+compositor_axes_held = set()
+compositor_menu_buttons_held = set()
+compositor_toggle_requested = False
+compositor_volume = None
+compositor_slider_dragging = False
+compositor_audio_last_check = 0
+compositor_audio_error = ""
+
+
+def compositor_request_toggle(signum, frame):
+    global compositor_toggle_requested
+    compositor_toggle_requested = True
+
+
+if IS_COMPOSITOR:
+    signal.signal(signal.SIGUSR1, compositor_request_toggle)
 
 
 def save_library_change(new_state, message):
@@ -487,15 +524,22 @@ def can_launch(item):
 
 def menu_options(item):
     action_label = system_actions.get(item["name"].strip().lower())
+    running_game = IS_COMPOSITOR and app_key(item) in compositor_games
     if action_label is None:
-        action_label = "Open" if item.get("category", "").lower() == "system" and item["exec"] else "Start"
+        if running_game:
+            action_label = "Resume"
+        else:
+            action_label = "Open" if item.get("category", "").lower() == "system" and item["exec"] else "Start"
     if not item["exec"]:
         return (action_label, "App Info", "Cancel")
     is_favorite = library_state is not None and app_key(item) in library_state["favorites"]
-    return (action_label, "App Info", "Remove Favorite" if is_favorite else "Add to Favorites", "Cancel")
+    options = (action_label, "App Info", "Remove Favorite" if is_favorite else "Add to Favorites", "Cancel")
+    return (options[0], "Close Game", *options[1:]) if running_game else options
 
 
 def menu_button_rects(item):
+    if len(menu_options(item)) == 5:
+        return [pygame.Rect(246, 184 + index * 31, 308, 28) for index in range(5)]
     if item["exec"]:
         return [pygame.Rect(246, 185 + index * 40, 308, 34) for index in range(4)]
     return [pygame.Rect(246, y, 308, 38) for y in (190, 236, 282)]
@@ -507,6 +551,511 @@ def fit_text(text, font, width):
     while text and font.size(text + "...")[0] > width:
         text = text[:-1]
     return text + "..."
+
+
+def compositor_window(pid):
+    window = window_for_pid(sway_tree(), pid)
+    if window is None:
+        raise RuntimeError("The application has no compositor-managed window yet")
+    return window
+
+
+def compositor_launcher_command(command):
+    window = compositor_window(os.getpid())
+    sway_command(f"[con_id={window}] {command}")
+
+
+def compositor_move_launcher_to_workspace(workspace):
+    name = json.dumps(workspace)
+    compositor_launcher_command(f"move container to workspace {name}; workspace {name}")
+
+
+def compositor_failure(error):
+    global compositor_notice, library_notice, library_notice_until
+    detail = getattr(error, "stderr", None) or str(error)
+    compositor_notice = f"Overlay: {detail.strip()}"
+    library_notice = compositor_notice
+    library_notice_until = pygame.time.get_ticks() + 6000
+    print(compositor_notice, file=sys.stderr)
+
+
+def compositor_update_audio(force=False):
+    global compositor_audio_last_check, compositor_audio_error
+    now = time.monotonic()
+    if not force and now - compositor_audio_last_check < (10 if compositor_audio_error else 0.5):
+        return
+    compositor_audio_last_check = now
+    audible = compositor_active if compositor_view in ("game", "overlay") else None
+    try:
+        sync_game_audio(compositor_games, audible)
+        compositor_audio_error = ""
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        detail = getattr(error, "stderr", None) or str(error)
+        if detail != compositor_audio_error:
+            compositor_failure(error)
+        compositor_audio_error = detail
+
+
+def compositor_show_home():
+    global compositor_view, compositor_confirm_close, last_input_time
+    if compositor_view == "game":
+        compositor_launcher_command("scratchpad show")
+    compositor_launcher_command(
+        "move container to workspace current, floating enable, "
+        "opacity 1, resize set width 800 height 480, move position 0 0, focus"
+    )
+    compositor_view = "home"
+    compositor_confirm_close = False
+    compositor_update_audio(force=True)
+    start_bgm()
+    last_input_time = pygame.time.get_ticks()
+
+
+def compositor_show_overlay():
+    global compositor_view, compositor_selection, compositor_submenu, compositor_confirm_close
+    compositor_launcher_command(
+        "floating enable, opacity 0.78, resize set width 800 height 76, move position 0 404, focus"
+    )
+    compositor_view = "overlay"
+    compositor_selection = 0
+    compositor_submenu = None
+    compositor_confirm_close = False
+    compositor_axes_held.clear()
+
+
+def compositor_resume(key):
+    global compositor_active, compositor_view
+    session = compositor_games[key]
+    if session.process.poll() is not None:
+        raise RuntimeError("The game has already exited")
+    tree = sway_tree()
+    window = window_for_process_group(tree, session.process.pid)
+    if window is None:
+        raise RuntimeError("The game has no compositor-managed window yet")
+    workspace = workspace_for_window(tree, window)
+    launcher_window = window_for_pid(tree, os.getpid())
+    previous_workspace = workspace_for_window(tree, launcher_window)
+    if workspace is None or previous_workspace is None:
+        raise RuntimeError("Could not locate the game or launcher workspace")
+    if workspace != previous_workspace:
+        compositor_move_launcher_to_workspace(workspace)
+    compositor_launcher_command("move scratchpad")
+    try:
+        sway_command(f"[con_id={window}] fullscreen enable, focus")
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        compositor_launcher_command("scratchpad show")
+        if workspace != previous_workspace:
+            compositor_move_launcher_to_workspace(previous_workspace)
+        raise
+    compositor_active = key
+    compositor_view = "game"
+    compositor_update_audio(force=True)
+    pygame.event.clear(pygame.WINDOWFOCUSGAINED)
+    if resume_sfx:
+        resume_sfx.play()
+
+
+def compositor_launch(item):
+    global compositor_active, compositor_view, compositor_notice
+    key = app_key(item)
+    if key in compositor_games:
+        compositor_resume(key)
+        return
+    tree = sway_tree()
+    launcher_window = window_for_pid(tree, os.getpid())
+    previous_workspace = workspace_for_window(tree, launcher_window)
+    if previous_workspace is None:
+        raise RuntimeError("Could not locate the launcher workspace")
+    workspace = f"slabzero-game-{uuid.uuid4().hex}"
+    compositor_move_launcher_to_workspace(workspace)
+    try:
+        session = GameSession(item)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        compositor_move_launcher_to_workspace(previous_workspace)
+        raise
+    compositor_games[key] = session
+    compositor_active = key
+    compositor_notice = ""
+    compositor_launcher_command("move scratchpad")
+    compositor_view = "game"
+    compositor_update_audio(force=True)
+    pygame.event.clear(pygame.WINDOWFOCUSGAINED)
+
+
+def compositor_screenshot():
+    global compositor_notice
+    directory = os.path.join(BASE_DIR, "screenshots")
+    os.makedirs(directory, exist_ok=True)
+    name = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f.png")
+    path = os.path.join(directory, name)
+    compositor_launcher_command("move scratchpad")
+    try:
+        pygame.time.wait(200)
+        with open(path, "xb") as image:
+            try:
+                subprocess.run(["grim", "-"], stdout=image, stderr=subprocess.PIPE, check=True, timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                image.close()
+                os.unlink(path)
+                raise
+        compositor_notice = f"Saved {name}"
+    finally:
+        compositor_launcher_command("scratchpad show")
+
+
+def compositor_adjust_volume(delta):
+    global compositor_volume
+    if compositor_volume is None:
+        compositor_volume = get_volume()
+    previous = compositor_volume
+    compositor_volume = set_volume(previous + delta)
+    if compositor_volume != previous and volume_sfx:
+        volume_sfx.play()
+
+
+def compositor_set_volume_from_mouse(x):
+    global compositor_volume
+    slider = compositor_slider_rect()
+    previous = compositor_volume
+    compositor_volume = set_volume(100 * (x - slider.left) / (slider.width - 1))
+    if compositor_volume != previous and volume_sfx:
+        volume_sfx.play()
+
+
+COMPOSITOR_MENUS = (
+    ("Game", ("Resume game", "Return to launcher", "Close game")),
+    ("Capture", ("Take screenshot",)),
+    ("Sound", ("Volume",)),
+)
+
+
+def compositor_overlay_height(index):
+    if index is None:
+        return 76
+    popup_height = 100 if index == 2 else 59 + len(COMPOSITOR_MENUS[index][1]) * 27
+    return 76 + popup_height + 12
+
+
+def compositor_button_rects():
+    bar_y = compositor_overlay_height(compositor_submenu) - 76
+    start_x = (SCREEN_WIDTH - (len(COMPOSITOR_MENUS) - 1) * 68 - 48) // 2
+    return [pygame.Rect(start_x + index * 68, bar_y + 7, 48, 43)
+            for index in range(len(COMPOSITOR_MENUS))]
+
+
+def compositor_popup_rect():
+    if compositor_submenu is None:
+        return None
+    x = max(10, min(570, compositor_button_rects()[compositor_submenu].centerx - 115))
+    count = len(COMPOSITOR_MENUS[compositor_submenu][1])
+    height = 100 if compositor_submenu == 2 else 59 + count * 27
+    return pygame.Rect(x, compositor_overlay_height(compositor_submenu) - 83 - height, 230, height)
+
+
+def compositor_option_rects():
+    popup = compositor_popup_rect()
+    if popup is None:
+        return []
+    start_y = popup.y + 32
+    return [pygame.Rect(popup.x + 8, start_y + index * 27, 214, 25)
+            for index in range(len(COMPOSITOR_MENUS[compositor_submenu][1]))]
+
+
+def compositor_slider_rect():
+    popup = compositor_popup_rect()
+    return pygame.Rect(popup.x + 17, popup.y + 52, popup.width - 34, 20)
+
+
+def compositor_set_submenu(index):
+    global compositor_submenu, compositor_option, compositor_confirm_close, compositor_volume, compositor_slider_dragging
+    height = compositor_overlay_height(index)
+    compositor_launcher_command(f"resize set width 800 height {height}, move position 0 {480 - height}")
+    compositor_submenu = index
+    compositor_option = 0
+    compositor_confirm_close = False
+    compositor_slider_dragging = False
+    if index == 2:
+        try:
+            compositor_volume = get_volume()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            compositor_volume = None
+            compositor_failure(error)
+
+
+def draw_compositor_icon(index, rect, selected):
+    color = (11, 57, 78) if selected else (220, 244, 250)
+    cx, cy = rect.center
+    if index == 0:
+        pygame.draw.lines(screen, color, False, [(cx - 11, cy), (cx, cy - 10), (cx + 11, cy)], 3)
+        pygame.draw.lines(screen, color, False, [(cx - 8, cy), (cx - 8, cy + 10),
+                                                 (cx + 8, cy + 10), (cx + 8, cy)], 3)
+        pygame.draw.line(screen, color, (cx, cy + 4), (cx, cy + 10), 3)
+    elif index == 1:
+        pygame.draw.rect(screen, color, (cx - 12, cy - 7, 24, 16), 2, border_radius=3)
+        pygame.draw.rect(screen, color, (cx - 7, cy - 10, 7, 4), border_radius=1)
+        pygame.draw.circle(screen, color, (cx + 1, cy + 1), 5, 2)
+    elif index == 2:
+        pygame.draw.polygon(screen, color, [(cx - 12, cy - 4), (cx - 7, cy - 4),
+                                            (cx, cy - 10), (cx, cy + 10),
+                                            (cx - 7, cy + 4), (cx - 12, cy + 4)])
+        pygame.draw.arc(screen, color, (cx - 1, cy - 9, 15, 18), -0.9, 0.9, 2)
+
+
+def draw_compositor_overlay():
+    session = compositor_games[compositor_active]
+    screen.fill((9, 41, 65))
+    bar_y = compositor_overlay_height(compositor_submenu) - 76
+    if compositor_submenu is not None:
+        popup = compositor_popup_rect()
+        pygame.draw.rect(screen, (23, 80, 110), popup, border_radius=14)
+        pygame.draw.rect(screen, (39, 105, 133), (popup.x + 2, popup.y + 2, popup.width - 4, 27),
+                         border_radius=12)
+        pygame.draw.rect(screen, (157, 224, 240), popup, width=1, border_radius=14)
+        draw_shadow_text(screen, COMPOSITOR_MENUS[compositor_submenu][0], meta_font,
+                         popup.x + 12, popup.y + 9, align="left")
+        if compositor_submenu == 2:
+            value = "--" if compositor_volume is None else f"{compositor_volume}%"
+            draw_shadow_text(screen, "System volume", stats_font, popup.x + 14, popup.y + 35, align="left")
+            draw_shadow_text(screen, value, stats_font, popup.right - 14, popup.y + 35, align="right")
+            slider = compositor_slider_rect()
+            track = pygame.Rect(slider.x, slider.centery - 3, slider.width, 6)
+            pygame.draw.rect(screen, (11, 48, 69), track, border_radius=3)
+            if compositor_volume is not None:
+                position = slider.x + round((slider.width - 1) * compositor_volume / 100)
+                pygame.draw.rect(screen, (111, 226, 242),
+                                 (track.x, track.y, position - track.x, track.height), border_radius=3)
+                pygame.draw.circle(screen, (231, 252, 255), (position, slider.centery), 7)
+            draw_shadow_text(screen, "Left / right to adjust", stats_font,
+                             popup.centerx, popup.bottom - 20)
+        else:
+            for index, (label, rect) in enumerate(zip(COMPOSITOR_MENUS[compositor_submenu][1],
+                                                      compositor_option_rects())):
+                confirming = compositor_submenu == 0 and index == 2 and compositor_confirm_close
+                if confirming:
+                    label = "Confirm force close" if session.closing else "Confirm close game"
+                if index == compositor_option:
+                    pygame.draw.rect(screen, (255, 215, 165) if confirming else (231, 252, 255),
+                                     rect, border_radius=9)
+                    text = meta_font.render(label, True, (13, 57, 78))
+                    screen.blit(text, (rect.x + 10, rect.centery - text.get_height() // 2))
+                else:
+                    draw_shadow_text(screen, label, meta_font, rect.x + 10, rect.y + 4, align="left")
+            hint = "Unsaved progress may be lost" if compositor_confirm_close else "Select an action"
+            draw_shadow_text(screen, hint, stats_font, popup.x + 12, popup.bottom - 18, align="left",
+                             color=(255, 219, 170) if compositor_confirm_close else (191, 226, 238))
+    pygame.draw.line(screen, (157, 224, 240), (0, bar_y), (800, bar_y), 2)
+    draw_shadow_text(screen, fit_text(session.item["name"], stats_font, 260),
+                     stats_font, 20, bar_y + 8, align="left")
+    elapsed = format_playtime(int(session.elapsed()))
+    draw_shadow_text(screen, f"Playtime {elapsed}   Wi-Fi {'on' if wifi_up else 'off'}",
+                     stats_font, 20, bar_y + 28, align="left")
+    draw_shadow_text(screen, "F12 / Create: resume", stats_font, 20, bar_y + 49, align="left")
+    for index, rect in enumerate(compositor_button_rects()):
+        selected = index == compositor_selection
+        if selected:
+            pygame.draw.rect(screen, (231, 252, 255), rect, border_radius=12)
+        draw_compositor_icon(index, rect, selected)
+        draw_shadow_text(screen, COMPOSITOR_MENUS[index][0], stats_font,
+                         rect.centerx, bar_y + 54)
+    battery_text = f"{battery['percent']}%" if battery is not None else "--"
+    draw_shadow_text(screen, f"{datetime.datetime.now():%H:%M}   Battery {battery_text}",
+                     stats_font, 780, bar_y + 8, align="right")
+    draw_shadow_text(screen, f"Free storage {storage_free_str}", stats_font, 780, bar_y + 28, align="right")
+    notice = ("Select again to force" if session.closing else "Select again to close") if compositor_confirm_close else compositor_notice
+    if notice:
+        draw_shadow_text(screen, fit_text(notice, stats_font, 250), stats_font, 780, bar_y + 49, align="right")
+
+
+def compositor_poll_games():
+    global compositor_active
+    ended = []
+    for key, session in compositor_games.items():
+        status = session.process.poll()
+        if status is not None:
+            record_app_launch(session.item["dir"], session.elapsed())
+            if status:
+                print(f"Game {session.item['name']} exited with status {status}.", file=sys.stderr)
+            ended.append(key)
+    for key in ended:
+        del compositor_games[key]
+    if compositor_active in ended:
+        compositor_active = None
+        if compositor_view != "home":
+            compositor_show_home()
+    if ended:
+        rescan_categories()
+
+
+def compositor_overlay_allowed():
+    session = compositor_games.get(compositor_active)
+    return session is not None and session.item.get("category", "").lower() != "system"
+
+
+def compositor_accept_menu_event(event):
+    if event.type == pygame.JOYDEVICEREMOVED:
+        instance_id = event.instance_id
+        compositor_menu_buttons_held.difference_update(
+            key for key in tuple(compositor_menu_buttons_held) if key[0] == instance_id
+        )
+    elif event.type in (pygame.JOYBUTTONDOWN, pygame.JOYBUTTONUP):
+        key = (getattr(event, "instance_id", getattr(event, "joy", None)), event.button)
+        if event.type == pygame.JOYBUTTONUP:
+            compositor_menu_buttons_held.discard(key)
+        elif button_for_event(event, joysticks) == OVERLAY_BUTTON:
+            if key in compositor_menu_buttons_held:
+                return False
+            compositor_menu_buttons_held.add(key)
+    return True
+
+
+def compositor_handle_events(events):
+    global compositor_view, compositor_selection, compositor_option, compositor_confirm_close
+    global compositor_notice, compositor_slider_dragging
+    for event in events:
+        if not compositor_accept_menu_event(event):
+            continue
+        if compositor_view == "game" and not compositor_overlay_allowed():
+            continue
+        if compositor_view == "game":
+            if event.type == pygame.WINDOWFOCUSGAINED and compositor_active in compositor_games:
+                tree = sway_tree()
+                window = window_for_pid(tree, os.getpid())
+                if window is None:
+                    raise RuntimeError("The launcher window was not found")
+                if window_is_visible(tree, window):
+                    compositor_show_overlay()
+            elif event.type == pygame.JOYBUTTONDOWN and button_for_event(event, joysticks) == OVERLAY_BUTTON:
+                compositor_launcher_command("scratchpad show")
+                if overlay_open_sfx:
+                    overlay_open_sfx.play()
+            continue
+        if compositor_view != "overlay":
+            break
+        if event.type == pygame.WINDOWFOCUSLOST:
+            compositor_view = "game"
+            continue
+        action = None
+        if event.type == pygame.KEYDOWN:
+            if event.key == pygame.K_LEFT:
+                action = "left"
+            elif event.key == pygame.K_RIGHT:
+                action = "right"
+            elif event.key == pygame.K_UP:
+                action = "up"
+            elif event.key == pygame.K_DOWN:
+                action = "down"
+            elif event.key in (pygame.K_RETURN, pygame.K_SPACE):
+                action = "select"
+            elif event.key == pygame.K_ESCAPE:
+                action = "back"
+            elif event.key == pygame.K_F12:
+                action = "resume"
+        elif event.type == pygame.JOYBUTTONDOWN:
+            button = button_for_event(event, joysticks)
+            if button == 0:
+                action = "select"
+            elif button == 1:
+                action = "back"
+            elif button == OVERLAY_BUTTON:
+                action = "resume"
+        elif event.type == pygame.JOYHATMOTION:
+            if event.value[0]:
+                action = "right" if event.value[0] > 0 else "left"
+            elif event.value[1]:
+                action = "up" if event.value[1] > 0 else "down"
+        elif event.type == pygame.JOYAXISMOTION and event.axis in (0, 1):
+            if abs(event.value) <= STICK_DEADZONE:
+                compositor_axes_held.discard(event.axis)
+            elif event.axis not in compositor_axes_held:
+                if event.axis == 0:
+                    action = "right" if event.value > 0 else "left"
+                else:
+                    action = "down" if event.value > 0 else "up"
+                compositor_axes_held.add(event.axis)
+        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            if compositor_submenu == 2 and compositor_slider_rect().collidepoint(event.pos):
+                compositor_slider_dragging = True
+                compositor_set_volume_from_mouse(event.pos[0])
+                continue
+            for index, rect in enumerate(compositor_button_rects()):
+                if rect.collidepoint(event.pos):
+                    compositor_selection = index
+                    closing = compositor_submenu == index
+                    compositor_set_submenu(None if closing else index)
+                    sound = back_sfx if closing else submenu_open_sfx
+                    if sound:
+                        sound.play()
+                    break
+            else:
+                for index, rect in enumerate(compositor_option_rects()):
+                    if rect.collidepoint(event.pos):
+                        compositor_option = index
+                        action = "select"
+                        break
+        elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+            compositor_slider_dragging = False
+        elif (event.type == pygame.MOUSEMOTION and compositor_submenu == 2
+              and compositor_slider_dragging and event.buttons[0]):
+            compositor_set_volume_from_mouse(event.pos[0])
+        if action in ("left", "right"):
+            if compositor_submenu == 2:
+                compositor_adjust_volume(-5 if action == "left" else 5)
+            elif compositor_submenu is None:
+                compositor_selection = (compositor_selection + (-1 if action == "left" else 1)) % len(COMPOSITOR_MENUS)
+                compositor_confirm_close = False
+                if move_sfx:
+                    move_sfx.play()
+        elif action in ("up", "down"):
+            if compositor_submenu is None:
+                compositor_selection = (compositor_selection + (-1 if action == "up" else 1)) % len(COMPOSITOR_MENUS)
+                moved = True
+            else:
+                count = len(COMPOSITOR_MENUS[compositor_submenu][1])
+                compositor_option = (compositor_option + (-1 if action == "up" else 1)) % count
+                moved = count > 1
+            compositor_confirm_close = False
+            if moved and move_sfx:
+                move_sfx.play()
+        elif action == "resume":
+            compositor_resume(compositor_active)
+        elif action == "back":
+            if compositor_confirm_close:
+                compositor_confirm_close = False
+                if back_sfx:
+                    back_sfx.play()
+            elif compositor_submenu is not None:
+                compositor_set_submenu(None)
+                if back_sfx:
+                    back_sfx.play()
+            else:
+                compositor_resume(compositor_active)
+        elif action == "select":
+            if compositor_submenu == 0 and compositor_option == 0:
+                compositor_resume(compositor_active)
+                continue
+            if compositor_submenu is None:
+                compositor_set_submenu(compositor_selection)
+                if submenu_open_sfx:
+                    submenu_open_sfx.play()
+            elif compositor_submenu == 0 and compositor_option == 1:
+                compositor_show_home()
+                if return_home_sfx:
+                    return_home_sfx.play()
+            elif compositor_submenu == 1:
+                compositor_screenshot()
+                if capture_sfx:
+                    capture_sfx.play()
+            elif compositor_submenu == 0 and compositor_option == 2 and compositor_confirm_close:
+                session = compositor_games[compositor_active]
+                session.close(force=session.closing)
+                compositor_confirm_close = False
+                compositor_notice = "Closing game... Select again to force"
+                if game_close_sfx:
+                    game_close_sfx.play()
+            elif compositor_submenu == 0 and compositor_option == 2:
+                compositor_confirm_close = True
+                if close_confirm_sfx:
+                    close_confirm_sfx.play()
 
 
 def draw_app_modal(item, category, view, selection):
@@ -527,9 +1076,16 @@ def draw_app_modal(item, category, view, selection):
 
     if view == "menu":
         for index, (rect, label) in enumerate(zip(menu_button_rects(item), menu_options(item))):
+            confirming = label == "Close Game" and modal_confirm_close
+            if confirming:
+                session = compositor_games[app_key(item)]
+                label = "Confirm force close" if session.closing else "Confirm close game"
+            elif label == "Close Game" and compositor_games[app_key(item)].closing:
+                label = "Force Close Game"
             selected = index == selection
             if selected:
-                pygame.draw.rect(screen, (231, 252, 255), rect, border_radius=19)
+                pygame.draw.rect(screen, (255, 215, 165) if confirming else (231, 252, 255),
+                                 rect, border_radius=19)
             else:
                 pygame.draw.line(screen, (82, 146, 171), (rect.x + 14, rect.bottom + 3),
                                  (rect.right - 14, rect.bottom + 3))
@@ -539,7 +1095,8 @@ def draw_app_modal(item, category, view, selection):
             else:
                 draw_shadow_text(screen, label, meta_font, rect.x + 20,
                                  rect.centery - meta_font.get_height() // 2, align="left")
-        hint = "Select an action" if can_launch(item) else "No launch command configured."
+        hint = ("Unsaved progress may be lost" if modal_confirm_close else
+                "Select an action" if can_launch(item) else "No launch command configured.")
         draw_shadow_text(screen, hint, stats_font, 246, 350, align="left", color=(191, 226, 238))
     else:
         stats = item["stats"]
@@ -610,6 +1167,27 @@ running = True
 while running:
     clock.tick(60)
     current_time = pygame.time.get_ticks()
+
+    if IS_COMPOSITOR:
+        try:
+            compositor_poll_games()
+            compositor_update_audio()
+            if compositor_toggle_requested:
+                compositor_toggle_requested = False
+                if compositor_view == "game" and compositor_overlay_allowed():
+                    compositor_launcher_command("scratchpad show")
+                    if overlay_open_sfx:
+                        overlay_open_sfx.play()
+                elif compositor_view == "overlay":
+                    compositor_resume(compositor_active)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            compositor_failure(error)
+    if modal_view == "menu":
+        modal_item = categories[cat_idx]["items"][item_indices[cat_idx]]
+        options = menu_options(modal_item)
+        modal_selection = min(modal_selection, len(options) - 1)
+        if "Close Game" not in options:
+            modal_confirm_close = False
     
     if current_time - hud_last_update > 4000:
         update_hud_stats()
@@ -621,15 +1199,35 @@ while running:
 
     # Check Input Lockout Guard
     if current_time < input_lockout_until:
-        joysticks = refresh_joysticks(joysticks, pygame.event.get())
+        events = pygame.event.get()
+        joysticks = refresh_joysticks(joysticks, events)
+        if IS_COMPOSITOR:
+            for event in events:
+                compositor_accept_menu_event(event)
         last_input_time = current_time
         continue
 
     # --- 1. EVENT POLLING & WAKE LOGIC ---
     events = pygame.event.get()
+    joysticks = refresh_joysticks(joysticks, events)
+    if IS_COMPOSITOR and compositor_view != "home":
+        last_input_time = current_time
+        try:
+            compositor_handle_events(events)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            compositor_failure(error)
+        if compositor_view == "overlay" and compositor_active in compositor_games:
+            draw_compositor_overlay()
+            pygame.display.flip()
+        continue
     for event in events:
+        if IS_COMPOSITOR and not compositor_accept_menu_event(event):
+            continue
         if event.type == pygame.QUIT:
-            running = False
+            if IS_COMPOSITOR and compositor_games:
+                compositor_failure(RuntimeError("Close running games before exiting the launcher"))
+            else:
+                running = False
         
         if event.type in (pygame.KEYDOWN, pygame.JOYBUTTONDOWN, pygame.JOYHATMOTION,
                           pygame.MOUSEBUTTONDOWN):
@@ -641,14 +1239,21 @@ while running:
         if event.type == pygame.KEYDOWN:
             if event.key in (pygame.K_RETURN, pygame.K_SPACE): action = "SELECT"
             elif event.key == pygame.K_ESCAPE: action = "BACK"
+            elif event.key == pygame.K_RIGHT: action = "RIGHT"
+            elif event.key == pygame.K_LEFT: action = "LEFT"
+            elif event.key == pygame.K_DOWN: action = "DOWN"
+            elif event.key == pygame.K_UP: action = "UP"
         elif event.type == pygame.JOYBUTTONDOWN:
-            if event.button == 0: action = "SELECT"
-            elif event.button == 1: action = "BACK"
+            button = button_for_event(event, joysticks)
+            if button == 0: action = "SELECT"
+            elif button == 1: action = "BACK"
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             if modal_view == "menu":
                 item = categories[cat_idx]["items"][item_indices[cat_idx]]
                 for index, rect in enumerate(menu_button_rects(item)):
                     if rect.collidepoint(event.pos):
+                        if index != modal_selection:
+                            modal_confirm_close = False
                         modal_selection = index
                         action = "SELECT"
                         break
@@ -661,8 +1266,6 @@ while running:
                         clicked_icon = (category_index, item_index)
                         action = "SELECT"
                         break
-
-    joysticks = refresh_joysticks(joysticks, events)
 
     # Directional Hold State
     raw_direction = None
@@ -753,6 +1356,7 @@ while running:
 
         if modal_view:
             if action == "BACK":
+                modal_confirm_close = False
                 modal_view = "menu" if modal_view == "info" else None
             elif modal_view == "info" and action == "SELECT":
                 modal_view = "menu"
@@ -760,18 +1364,37 @@ while running:
                 item = current_cat_items[item_indices[cat_idx]]
                 options = menu_options(item)
                 if action in ("LEFT", "UP"):
+                    modal_confirm_close = False
                     modal_selection = (modal_selection - 1) % len(options)
                 elif action in ("RIGHT", "DOWN"):
+                    modal_confirm_close = False
                     modal_selection = (modal_selection + 1) % len(options)
                 elif action == "SELECT":
-                    if select_sfx: select_sfx.play()
+                    selected_option = options[modal_selection]
+                    if selected_option != "Close Game" and select_sfx:
+                        select_sfx.play()
                     if modal_selection == 0:
                         if can_launch(current_cat_items[item_indices[cat_idx]]):
                             modal_view = None
                             action = "LAUNCH"
-                    elif modal_selection == 1:
+                    elif selected_option == "Close Game":
+                        session = compositor_games[app_key(item)]
+                        if modal_confirm_close:
+                            try:
+                                session.close(force=session.closing)
+                            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                                compositor_failure(error)
+                            else:
+                                if game_close_sfx:
+                                    game_close_sfx.play()
+                            modal_confirm_close = False
+                        else:
+                            modal_confirm_close = True
+                            if close_confirm_sfx:
+                                close_confirm_sfx.play()
+                    elif selected_option == "App Info":
                         modal_view = "info"
-                    elif item["exec"] and modal_selection == 2:
+                    elif selected_option in ("Add to Favorites", "Remove Favorite"):
                         if library_state is not None:
                             favorites = list(library_state["favorites"])
                             key = app_key(item)
@@ -791,7 +1414,10 @@ while running:
                 action = None
 
         if action == "BACK":
-            running = False
+            if IS_COMPOSITOR and compositor_games:
+                compositor_failure(RuntimeError("Close running games before exiting the launcher"))
+            else:
+                running = False
         elif action == "RIGHT" and current_cat_items:
             item_indices[cat_idx] = (item_indices[cat_idx] + 1) % len(current_cat_items)
         elif action == "LEFT" and current_cat_items:
@@ -803,6 +1429,7 @@ while running:
         elif action == "SELECT" and current_cat_items:
             modal_view = "menu"
             modal_selection = 0
+            modal_confirm_close = False
             if select_sfx: select_sfx.play()
         elif action == "LAUNCH" and current_cat_items:
             app_to_run = current_cat_items[item_indices[cat_idx]]
@@ -810,6 +1437,9 @@ while running:
             # Intercept internal launcher actions before spawning subprocesses.
             target_name = app_to_run.get("name", "").strip().lower()
             if target_name in system_actions:
+                if IS_COMPOSITOR and compositor_games:
+                    compositor_failure(RuntimeError("Close running games before exiting the launcher"))
+                    continue
                 print(f"[SYSTEM] Exiting launcher via {app_to_run['name']}...")
                 if pygame.mixer.get_init():
                     pygame.mixer.music.stop()
@@ -823,6 +1453,13 @@ while running:
                 sys.exit(0)
 
             if app_to_run["exec"]:
+                is_system = app_to_run.get("category", "").lower() == "system"
+                is_gallery = os.path.normcase(os.path.abspath(app_to_run["dir"])) == os.path.normcase(
+                    os.path.join(CONTENT_DIR, "System", "gallery")
+                )
+                if IS_COMPOSITOR and compositor_games and is_system and not is_gallery:
+                    compositor_failure(RuntimeError("Close running games before opening system apps"))
+                    continue
                 if library_state is not None:
                     recent = dict(library_state["recent"])
                     recent[app_key(app_to_run)] = time.time()
@@ -832,6 +1469,14 @@ while running:
                 
                 # Run Animated Launch Transition (Feature 4)
                 play_launch_transition(app_to_run, center_x, center_y)
+
+                if IS_COMPOSITOR and (not is_system or is_gallery):
+                    try:
+                        compositor_launch(app_to_run)
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                        compositor_failure(error)
+                        start_bgm()
+                    continue
 
                 pygame.display.quit()
                 target_cwd = app_to_run["dir"] if app_to_run.get("dir") else BASE_DIR
@@ -865,11 +1510,13 @@ while running:
                         screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.FULLSCREEN)
                         pygame.mouse.set_visible(False)
                     else:
-                        screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+                        screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.RESIZABLE if IS_COMPOSITOR else 0)
+                    pygame.display.set_caption("Slab Zero - OS Environment")
 
                     pygame.joystick.quit()
                     pygame.joystick.init()
                     joysticks = refresh_joysticks([])
+                    compositor_menu_buttons_held.clear()
 
                     start_bgm()
                     if resume_sfx:
@@ -974,6 +1621,9 @@ while running:
             tile = pygame.Rect(x_pos - ICON_SIZE // 2 - 8, y_pos - ICON_SIZE // 2 - 8,
                                ICON_SIZE + 16, ICON_SIZE + 16)
             screen.blit(item["icon"], (x_pos - ICON_SIZE // 2, y_pos - ICON_SIZE // 2))
+            if IS_COMPOSITOR and app_key(item) in compositor_games:
+                draw_shadow_text(screen, "RUNNING", stats_font, x_pos, y_pos + 50,
+                                 align="center", color=(174, 245, 195))
             icon_hitboxes.append((tile, c_i, i_i))
 
     # Active Highlight & Statistics Display (Feature 15)
@@ -991,6 +1641,9 @@ while running:
         
         draw_shadow_text(screen, active_item["name"], title_font, x_pos, y_pos + 75, align="center")
         draw_shadow_text(screen, active_item["author"], meta_font, x_pos, y_pos + 97, align="center", color=(180, 200, 230))
+        if IS_COMPOSITOR and app_key(active_item) in compositor_games:
+            draw_shadow_text(screen, "RUNNING", stats_font, x_pos, y_pos + 118,
+                             align="center", color=(174, 245, 195))
         
     # --- HUD STATUS BAR (Features 11 & 13) ---
     hud_x = SCREEN_WIDTH - 20

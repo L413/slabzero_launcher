@@ -1,0 +1,194 @@
+import os
+import json
+import io
+import signal
+import socket
+import subprocess
+import unittest
+from unittest.mock import Mock, patch
+
+from compositor_launcher import launcher_pid, main, start_wsl_centering
+from helpers.compositor import (
+    GameSession, game_arguments, get_volume, set_volume, should_start_compositor, sway_command,
+    sync_game_audio, window_for_pid, window_for_process_group, window_is_visible, workspace_for_window,
+)
+
+
+class CompositorTests(unittest.TestCase):
+    def test_wsl_launcher_starts_compositor_only_on_supported_desktop(self):
+        env = {"WAYLAND_DISPLAY": "wayland-0"}
+        self.assertTrue(should_start_compositor(True, env))
+        self.assertFalse(should_start_compositor(False, env))
+        for extra in ({"SLABZERO_COMPOSITOR": "1"}, {"SLABZERO_DESKTOP": "1"},
+                      {"SDL_VIDEODRIVER": "dummy"}):
+            with self.subTest(extra=extra):
+                self.assertFalse(should_start_compositor(True, dict(env, **extra)))
+        self.assertFalse(should_start_compositor(True, {}))
+
+    def test_direct_command_parsing(self):
+        self.assertEqual(game_arguments('python "my game.py" --demo'), ["python", "my game.py", "--demo"])
+        for command in ("", "game | other", "game > output", "game $HOME", "game; other"):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                game_arguments(command)
+
+    def test_find_nested_windows(self):
+        tree = {"nodes": [{"floating_nodes": [
+            {"id": 4, "name": "Slab Zero - OS Environment", "pid": 42}
+        ]}]}
+        self.assertEqual(window_for_pid(tree, 42), 4)
+        self.assertEqual(launcher_pid(tree), 42)
+        self.assertIsNone(window_for_pid(tree, 99))
+        self.assertIsNone(launcher_pid({"nodes": []}))
+
+    def test_find_window_workspace(self):
+        tree = {"nodes": [
+            {"type": "workspace", "name": "first", "nodes": [{"id": 10, "visible": True}]},
+            {"type": "workspace", "name": "second", "floating_nodes": [{"id": 20, "visible": False}]},
+        ]}
+        self.assertEqual(workspace_for_window(tree, 10), "first")
+        self.assertEqual(workspace_for_window(tree, 20), "second")
+        self.assertIsNone(workspace_for_window(tree, 30))
+        self.assertTrue(window_is_visible(tree, 10))
+        self.assertFalse(window_is_visible(tree, 20))
+
+    @patch("helpers.compositor.os.getpgid")
+    def test_find_window_belonging_to_game_process_group(self, getpgid):
+        tree = {"nodes": [
+            {"id": 1, "pid": 8},
+            {"floating_nodes": [{"id": 2, "pid": 10}]},
+        ]}
+        getpgid.side_effect = lambda pid: {8: 8, 10: 42}[pid]
+        self.assertEqual(window_for_process_group(tree, 42), 2)
+        getpgid.side_effect = ProcessLookupError()
+        self.assertIsNone(window_for_process_group(tree, 42))
+        tree["nodes"].append({"id": 3, "pid": 42})
+        self.assertEqual(window_for_process_group(tree, 42), 3)
+
+    @patch("compositor_launcher.os.kill")
+    @patch("compositor_launcher.sway_tree")
+    @patch("compositor_launcher.sys.argv", ["compositor_launcher.py", "--toggle-overlay"])
+    def test_hotkey_signals_launcher(self, tree, kill):
+        tree.return_value = {"nodes": [{"name": "Slab Zero - OS Environment", "pid": 42}]}
+        self.assertEqual(main(), 0)
+        kill.assert_called_once_with(42, signal.SIGUSR1)
+
+    @patch("compositor_launcher.sys.argv", ["compositor_launcher.py"])
+    @patch("compositor_launcher.finish_wsl_centering")
+    @patch("compositor_launcher.start_wsl_centering", return_value=None)
+    @patch("compositor_launcher.subprocess.Popen")
+    def test_overlay_hotkey_does_not_repeat(self, popen, start, finish):
+        configs = []
+        def start_sway(args, **kwargs):
+            with open(args[2], encoding="utf-8") as config:
+                configs.append(config.read())
+            return Mock(wait=lambda: 0)
+        popen.side_effect = start_sway
+        self.assertEqual(main(), 0)
+        self.assertIn("bindsym --no-repeat F12 exec ", configs[0])
+
+    @patch("compositor_launcher.select.select")
+    @patch("compositor_launcher.subprocess.Popen")
+    def test_centering_waits_for_windows_helper_snapshot(self, popen, select):
+        helper = popen.return_value
+        helper.stdout = io.StringIO("READY\n")
+        select.return_value = ([helper.stdout], [], [])
+        self.assertIs(start_wsl_centering(), helper)
+        self.assertEqual(popen.call_args.args[0][:4],
+                         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command"])
+        helper.terminate.assert_not_called()
+
+    @patch("compositor_launcher.sys.argv", ["compositor_launcher.py"])
+    @patch.dict(os.environ, {"WSL_DISTRO_NAME": "Debian"})
+    @patch("compositor_launcher.finish_wsl_centering")
+    @patch("compositor_launcher.start_wsl_centering")
+    @patch("compositor_launcher.subprocess.Popen")
+    def test_wsl_centering_is_started_before_compositor(self, popen, start, finish):
+        events = []
+        start.side_effect = lambda: events.append("helper") or "helper process"
+        popen.side_effect = lambda *args, **kwargs: events.append("sway") or Mock(wait=lambda: 0)
+        self.assertEqual(main(), 0)
+        self.assertEqual(events, ["helper", "sway"])
+        finish.assert_called_once_with("helper process")
+
+    @patch("helpers.compositor.subprocess.run")
+    def test_sway_errors_are_reported(self, run):
+        run.return_value.stdout = '[{"success": false, "error": "bad command"}]'
+        with self.assertRaisesRegex(RuntimeError, "bad command"):
+            sway_command("bad command")
+        run.side_effect = subprocess.CalledProcessError(1, ["swaymsg"])
+        with self.assertRaises(subprocess.CalledProcessError):
+            sway_command("bad command")
+
+    @patch("helpers.compositor.subprocess.run")
+    def test_volume_is_bounded_and_invalid_output_is_reported(self, run):
+        run.return_value.stdout = "front-left: 98% / front-right: 95%"
+        self.assertEqual(get_volume(), 98)
+        self.assertEqual(set_volume(105), 100)
+        self.assertEqual(run.call_args.args[0], ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "100%"])
+        self.assertEqual(set_volume(-5), 0)
+        run.return_value.stdout = "no volume"
+        with self.assertRaisesRegex(ValueError, "Could not read"):
+            get_volume()
+
+    @patch("helpers.compositor.os.getpgid", return_value=123)
+    @patch("helpers.compositor.subprocess.run")
+    def test_background_streams_are_muted_and_restored_without_changing_existing_mutes(self, run, getpgid):
+        session = Mock(process=Mock(pid=123), muted_streams={}, muted_restore_ids=set(),
+                       seen_streams=set(), audio_id="slabzero.test")
+        def stream(index, muted=False, restore_id="sink-input-by-application-id:slabzero.test"):
+            return {"index": index, "mute": muted, "properties": {
+                "application.process.id": "124", "application.process.host": socket.gethostname(),
+                "module-stream-restore.id": restore_id}}
+        def set_streams(*streams):
+            run.return_value.stdout = json.dumps(streams)
+        set_streams(stream(1), stream(2, True))
+        sync_game_audio({"game": session}, None)
+        self.assertEqual(session.muted_streams, {1: 124})
+        self.assertEqual(run.call_args.args[0], ["pactl", "set-sink-input-mute", "1", "1"])
+        set_streams(stream(1, True), stream(2, True), stream(3, True))
+        sync_game_audio({"game": session}, None)
+        self.assertEqual(session.muted_streams, {1: 124, 3: 124})
+        sync_game_audio({"game": session}, "game")
+        calls = [call.args[0] for call in run.call_args_list if call.args[0][1] == "set-sink-input-mute"]
+        self.assertEqual(calls, [
+            ["pactl", "set-sink-input-mute", "1", "1"],
+            ["pactl", "set-sink-input-mute", "1", "0"],
+            ["pactl", "set-sink-input-mute", "3", "0"],
+        ])
+
+    @patch("helpers.compositor.os.getpgid", return_value=123)
+    @patch("helpers.compositor.subprocess.run")
+    def test_unisolated_stream_is_not_muted(self, run, getpgid):
+        session = Mock(process=Mock(pid=123), muted_streams={}, muted_restore_ids=set(),
+                       seen_streams=set(), audio_id="slabzero.test")
+        run.return_value.stdout = json.dumps([{"index": 1, "mute": False, "properties": {
+            "application.process.id": "123", "application.process.host": socket.gethostname(),
+            "module-stream-restore.id": "sink-input-by-media-role:game"}}])
+        with self.assertRaisesRegex(RuntimeError, "Cannot safely mute"):
+            sync_game_audio({"game": session}, None)
+        self.assertEqual(run.call_count, 1)
+
+    @patch("helpers.compositor.os.killpg")
+    @patch("helpers.compositor.subprocess.Popen")
+    def test_close_only_managed_process_group(self, popen, killpg):
+        process = popen.return_value
+        process.pid = 123
+        process.poll.return_value = None
+        with patch.dict(os.environ, {"SDL_VIDEODRIVER": "wayland", "SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS": "1"}):
+            session = GameSession({"exec": "game --start", "dir": "/game"})
+        self.assertEqual(popen.call_args.args[0], ["game", "--start"])
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        self.assertNotIn("SDL_VIDEODRIVER", popen.call_args.kwargs["env"])
+        self.assertNotIn("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", popen.call_args.kwargs["env"])
+        session.close()
+        killpg.assert_called_with(123, signal.SIGTERM)
+        self.assertTrue(session.closing)
+        session.close(force=True)
+        killpg.assert_called_with(123, signal.SIGKILL)
+        process.poll.return_value = 0
+        session.close()
+        self.assertEqual(killpg.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

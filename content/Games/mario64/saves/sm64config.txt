@@ -1,7 +1,7 @@
 fullscreen true
 window_x 4294967295
 window_y 4294967295
-window_w 640
+window_w 800
 window_h 480
 vsync true
 texture_filtering 1
@@ -19,20 +19,33 @@ key_cup 0148 ffff ffff
 key_cdown 0150 ffff ffff 
 key_cleft 014b ffff ffff 
 key_cright 014d ffff ffff 
+key_dup 0014 ffff ffff 
+key_ddown 0022 ffff ffff 
+key_dleft 0021 ffff ffff 
+key_dright 0023 ffff ffff 
 key_stickup 0011 ffff ffff 
 key_stickdown 001f ffff ffff 
 key_stickleft 001e ffff ffff 
 key_stickright 0020 ffff ffff 
 stick_deadzone 16
 rumble_strength 50
+precache true
+mouse_enable false
+skip_intro true
+vanillacam_parallel false
+vanillacam_srmario false
+vanillacam_c_up_sounds true
+vanillacam_parallel_col false
 bettercam_enable false
+bettercam_legacy false
 bettercam_analog true
 bettercam_mouse_look false
+bettercam_mouse_speed 15
 bettercam_invertx true
 bettercam_inverty false
 bettercam_xsens 50
 bettercam_ysens 50
-bettercam_aggression 0
-bettercam_pan_level 0
-bettercam_degrade 10
-skip_intro false
+bettercam_turnhelper true
+bettercam_opaque true
+bettercam_inputtype 0
+bettercam_debug false

@@ -4,14 +4,16 @@ import subprocess
 import platform
 import pygame
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
-from helpers.controller_support import refresh_joysticks
+from helpers.controller_support import button_for_event, refresh_joysticks
 from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header
+from helpers.menu_sounds import MenuSounds
 
 IS_LINUX = platform.system() == "Linux"
 
 pygame.init()
 pygame.joystick.init()
 pygame.font.init()
+sounds = MenuSounds()
 
 SCREEN_WIDTH = 800
 SCREEN_HEIGHT = 480
@@ -97,12 +99,15 @@ while running:
     action = None
 
     events = pygame.event.get()
+    joysticks = refresh_joysticks(joysticks, events)
     for event in events:
         if event.type == pygame.QUIT:
             running = False
         elif event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
-                if state == "PASSWORD": state = "LIST"
+                if state == "PASSWORD":
+                    state = "LIST"
+                    sounds.play("back")
                 else: running = False
             elif event.key == pygame.K_UP: action = "UP"
             elif event.key == pygame.K_DOWN: action = "DOWN"
@@ -117,12 +122,14 @@ while running:
             elif hy == -1: action = "DOWN"
             elif hy == 1: action = "UP"
         elif event.type == pygame.JOYBUTTONDOWN:
-            if event.button == 0: action = "CONFIRM"
-            elif event.button == 1:
-                if state == "PASSWORD": state = "LIST"
+            button = button_for_event(event, joysticks)
+            if button == 0: action = "CONFIRM"
+            elif button == 1:
+                if state == "PASSWORD":
+                    state = "LIST"
+                    sounds.play("back")
                 else: running = False
 
-    joysticks = refresh_joysticks(joysticks, events)
     # Joystick Axis Polling with Debounce
     if joysticks and joysticks[0].get_numaxes() >= 2:
         ax_x = joysticks[0].get_axis(0)
@@ -145,6 +152,13 @@ while running:
         networks = get_wifi_networks()
         state = "LIST"
         continue
+
+    if action in ("UP", "DOWN", "LEFT", "RIGHT"):
+        sounds.play("move")
+    elif action == "CONFIRM":
+        sounds.play("select")
+    elif action == "BACKSPACE":
+        sounds.play("back")
 
     if state == "LIST":
         if action == "DOWN" and networks:
@@ -268,5 +282,6 @@ while running:
 
     pygame.display.flip()
 
+sounds.exit()
 pygame.quit()
 sys.exit()
