@@ -18,11 +18,15 @@ class AeroBackground:
         atmosphere = pygame.Surface((width, height), pygame.SRCALPHA)
         pygame.draw.ellipse(atmosphere, (150, 233, 255, 18), (-180, -250, 1000, 480))
         pygame.draw.ellipse(atmosphere, (122, 240, 216, 15), (130, 300, 900, 360))
+        self.background.blit(atmosphere, (0, 0))
+        self.base_background = self.background.copy()
+        static_waves = pygame.Surface((width, height), pygame.SRCALPHA)
         for offset in range(3):
             points = [(x, int(350 + offset * 14 + 24 * math.sin(x / 180 + offset * 0.6)))
                       for x in range(0, width + 1, 8)]
-            pygame.draw.lines(atmosphere, (185, 250, 255, 25 - offset * 5), False, points, 2)
-        self.background.blit(atmosphere, (0, 0))
+            pygame.draw.lines(static_waves, (185, 250, 255, 25 - offset * 5), False, points, 2)
+        self.background.blit(static_waves, (0, 0))
+        self.wave_layer = pygame.Surface((width, height), pygame.SRCALPHA)
 
         self.bubbles = []
         for _ in range(30):
@@ -40,7 +44,15 @@ class AeroBackground:
             })
 
     def draw(self, surface, delta_x=0, delta_y=0):
-        surface.blit(self.background, (0, 0))
+        surface.blit(self.base_background, (0, 0))
+        self.wave_layer.fill((0, 0, 0, 0))
+        phase = pygame.time.get_ticks() * 0.00065
+        for offset in range(3):
+            points = [(x, int(350 + offset * 14 + 24 * math.sin(x / 180 + offset * 0.6 - phase)))
+                      for x in range(0, self.width + 1, 8)]
+            pygame.draw.lines(self.wave_layer, (185, 250, 255, 25 - offset * 5), False, points, 2)
+        surface.blit(self.wave_layer, (0, 0))
+
         for bubble in self.bubbles:
             force = bubble["radius"] * 0.0036
             bubble["vx"] -= delta_x * force

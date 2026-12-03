@@ -5,9 +5,26 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import pygame
+
+from helpers.aero_theme import AeroBackground
 from helpers.battery_monitor import format_runtime, is_low_battery, read_battery
 from helpers.library_state import load_library_state, save_library_state
 from helpers.storage_stats import scan_storage
+
+
+class AeroBackgroundTests(unittest.TestCase):
+    def test_wave_lines_move_between_frames(self):
+        background = AeroBackground(800, 480)
+        background.bubbles = []
+        frames = []
+        for tick in (0, 1200):
+            surface = pygame.Surface((800, 480))
+            with patch("helpers.aero_theme.pygame.time.get_ticks", return_value=tick):
+                background.draw(surface)
+            frames.append(pygame.image.tostring(surface, "RGB"))
+
+        self.assertNotEqual(frames[0], frames[1])
 
 
 class BatteryTests(unittest.TestCase):

@@ -96,6 +96,57 @@ runpy.run_path(os.path.join(sys.argv[1], "content", "System", "gallery", "app.py
 print("EMPTY_OK")
 """
 
+DELETE_DRIVER = r"""
+import inspect
+import os
+from pathlib import Path
+import pygame
+import runpy
+import sys
+os.environ.update(SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
+sys.path.insert(0, sys.argv[1])
+state = {"step": 0}
+original_events = pygame.event.get
+def events(*args, **kwargs):
+    result = original_events(*args, **kwargs)
+    frame = inspect.currentframe().f_back
+    if "gallery" not in frame.f_locals:
+        return result
+    gallery = frame.f_locals["gallery"]
+    screenshots = Path(sys.argv[1], "screenshots")
+    if state["step"] == 0:
+        assert len(gallery.files) == 2 and not gallery.confirm_delete
+        event = pygame.event.Event(pygame.KEYDOWN, key=pygame.K_DELETE)
+    elif state["step"] == 1:
+        assert gallery.confirm_delete and (screenshots / "20261202-2.png").exists()
+        event = pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE)
+    elif state["step"] == 2:
+        assert not gallery.confirm_delete and len(gallery.files) == 2
+        event = pygame.event.Event(pygame.JOYBUTTONDOWN, button=2)
+    elif state["step"] == 3:
+        assert gallery.confirm_delete
+        event = pygame.event.Event(pygame.JOYBUTTONDOWN, button=1)
+    elif state["step"] == 4:
+        assert not gallery.confirm_delete and len(gallery.files) == 2
+        event = pygame.event.Event(pygame.JOYBUTTONDOWN, button=2)
+    elif state["step"] == 5:
+        assert gallery.confirm_delete
+        event = pygame.event.Event(pygame.JOYBUTTONDOWN, button=0)
+    elif state["step"] == 6:
+        assert not gallery.confirm_delete and len(gallery.files) == 1
+        assert gallery.files[0].name == "20261202-1.png"
+        assert not (screenshots / "20261202-2.png").exists()
+        event = pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE)
+    else:
+        return result
+    state["step"] += 1
+    result.append(event)
+    return result
+pygame.event.get = events
+runpy.run_path(os.path.join(sys.argv[1], "content", "System", "gallery", "app.py"), run_name="__main__")
+print("DELETE_OK")
+"""
+
 LAUNCHER_DRIVER = r"""
 import inspect
 import json
@@ -243,6 +294,28 @@ class GalleryTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("EMPTY_OK", result.stdout)
             self.assertFalse((root / "screenshots").exists())
+
+    def test_screenshot_delete_requires_confirmation_and_refreshes_gallery(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            self.prepare(root)
+            screenshots = root / "screenshots"
+            screenshots.mkdir()
+            image_script = (
+                "import pygame,sys; pygame.init(); "
+                "s=pygame.Surface((20,10)); s.fill((10,80,150)); "
+                "pygame.image.save(s,sys.argv[1]); pygame.image.save(s,sys.argv[2])"
+            )
+            env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
+            subprocess.run([sys.executable, "-B", "-c", image_script,
+                            str(screenshots / "20261202-1.png"), str(screenshots / "20261202-2.png")],
+                           env=env, check=True, capture_output=True, timeout=10)
+            result = subprocess.run([sys.executable, "-B", "-c", DELETE_DRIVER, str(root)],
+                                    cwd=root, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("DELETE_OK", result.stdout)
+            self.assertTrue((screenshots / "20261202-1.png").exists())
+            self.assertFalse((screenshots / "20261202-2.png").exists())
 
     def test_gallery_can_launch_while_game_is_running(self):
         with tempfile.TemporaryDirectory() as name:

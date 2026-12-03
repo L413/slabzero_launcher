@@ -95,7 +95,8 @@ offers a force close. Screenshots are saved in `screenshots/`.
 Open **Gallery** under System to browse them, including while a game is
 running in the background. Use the arrow keys, controller, or mouse to select
 an image; Enter or X opens it, Escape or Circle goes back, and R or Triangle
-refreshes the list. The gallery does not delete or modify screenshots.
+refreshes the list. Press Delete on the keyboard or Square on the controller
+to remove the selected screenshot after confirming with Enter or X.
 The game overlay does not open over system apps. System app controls use the
 launcher’s move, select, and back sounds when audio is available.
 

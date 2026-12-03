@@ -41,6 +41,7 @@ SCREEN_HEIGHT = 480
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONTENT_DIR = os.path.join(BASE_DIR, "content")
 SFX_DIR = os.path.join(BASE_DIR, "sfx")
+LOGO_PATH = os.path.join(BASE_DIR, "assets", "branding", "slab-zero-logo.png")
 CONFIG_DIR = os.path.join(BASE_DIR, "config")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "settings_config.json")
 LIBRARY_FILE = os.path.join(CONFIG_DIR, "library_state.json")
@@ -246,6 +247,14 @@ if IS_WSL and not joysticks:
 
 aero = AeroBackground(SCREEN_WIDTH, SCREEN_HEIGHT)
 bg_surface = aero.background
+if os.path.isfile(LOGO_PATH):
+    transition_logo = pygame.image.load(LOGO_PATH).convert_alpha()
+else:
+    print(f"Logo asset unavailable: {LOGO_PATH}", file=sys.stderr)
+    transition_logo = pygame.Surface((96, 96), pygame.SRCALPHA)
+    pygame.draw.rect(transition_logo, (47, 130, 170), (0, 0, 96, 96))
+    pygame.draw.rect(transition_logo, (205, 244, 255), (0, 0, 96, 96), width=4)
+transition_logo = pygame.transform.smoothscale(transition_logo, (96, 96))
 
 # ==============================================================================
 # GRAPHICS HELPERS
@@ -265,7 +274,6 @@ def draw_shadow_text(surface, text, font, x, y, align="center", alpha=255, color
 
 def show_transition_screen(title, detail, duration_ms=1400, sound=None):
     global joysticks
-    heading_font = pygame.font.Font(None, 56)
     if sound:
         if sound.play() is None:
             print(f"Cannot play sound for {title}: no audio channel available", file=sys.stderr)
@@ -282,9 +290,7 @@ def show_transition_screen(title, detail, duration_ms=1400, sound=None):
 
         screen.blit(bg_surface, (0, 0))
         center_x = SCREEN_WIDTH // 2
-        pygame.draw.circle(screen, (35, 83, 125), (center_x, 155), 46, width=2)
-        pygame.draw.circle(screen, (85, 180, 225), (center_x, 155), 32, width=3)
-        draw_shadow_text(screen, "S", heading_font, center_x, 134, color=(220, 240, 255))
+        screen.blit(transition_logo, transition_logo.get_rect(center=(center_x, 155)))
         draw_shadow_text(screen, "S L A B   Z E R O", title_font, center_x, 225)
         draw_shadow_text(screen, title, cat_font, center_x, 280, color=(200, 225, 245))
         draw_shadow_text(screen, detail, meta_font, center_x, 315, color=(145, 170, 195))
