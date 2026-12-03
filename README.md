@@ -108,9 +108,31 @@ launcher reports an error instead. Newly created streams are checked while
 the game is in the background, so they may briefly play before being muted.
 
 Optional overlay sounds can be added to `sfx/` as `.wav`, `.mp3`, or `.ogg`:
-`overlay_open`, `submenu_open`, `back`, `capture`, `volume`,
+`overlay_open`, `submenu_open`, `back`, `screenshot`, `volume`,
 `close_confirm`, `game_close`, and `return_home`. When a file is absent,
 the launcher uses the existing select or move sound instead.
+Screenshots use the `capture` volume setting; the older `capture` sound name
+still works if `screenshot` is absent.
+
+For quieter secondary actions, add `minor_select.wav` (or `.mp3`) and
+`minor_back.wav` (or `.mp3`) to `sfx/`. Opening an app's options menu uses
+`minor_select`; starting the game uses the main `select` sound. The minor
+sounds also play for secondary selections and going back, including resuming
+from the overlay. Without them, the existing select, back, move, or resume
+sounds are used instead.
+
+Edit `config/audio_mixer.json` to adjust individual sound volumes. The
+`launcher` and `system_apps` sections are separate; values range from `0`
+(mute) to `1` (full volume). If a sound file is missing, its fallback sound
+uses the fallback's volume. Restart the launcher and reopen system apps after
+editing. Invalid values are reported in the terminal and use defaults. This
+file does not change background music or the system volume.
+
+The included `sfx/startup.wav` and `sfx/shutdown.wav` play during launcher
+transitions. Music starts once the home screen appears. You can replace these
+files; to use MP3 instead, remove the corresponding WAV and name the MP3
+`startup.mp3` or `shutdown.mp3`. Longer sounds extend the transition so they
+can finish.
 
 This is an experimental 800x480 Sway session, not a universal desktop overlay:
 only games launched from this session can be managed. Games need a compatible

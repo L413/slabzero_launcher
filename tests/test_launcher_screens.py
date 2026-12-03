@@ -6,9 +6,30 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import wave
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def prepare_power_test(root):
+    shutil.copyfile(ROOT / "launcher.py", root / "launcher.py")
+    shutil.copytree(ROOT / "helpers", root / "helpers", ignore=shutil.ignore_patterns("__pycache__"))
+    game = root / "content" / "Games" / "example"
+    game.mkdir(parents=True)
+    (game / "app.json").write_text(json.dumps({"name": "Example", "exec": "example"}))
+    for folder in ("shutdown", "reboot"):
+        app = root / "content" / "System" / folder
+        app.mkdir(parents=True)
+        shutil.copyfile(ROOT / "content" / "System" / folder / "app.json", app / "app.json")
+    sfx = root / "sfx"
+    sfx.mkdir()
+    for name in ("startup.wav", "shutdown.wav"):
+        with wave.open(str(sfx / name), "wb") as sound:
+            sound.setparams((1, 2, 44100, 0, "NONE", "not compressed"))
+            sound.writeframes(b"\0\0" * 4410)
+    shutil.copyfile(ROOT / "sfx" / "bgm.mp3", sfx / "bgm.mp3")
+
 
 DRIVER = r"""
 import json
@@ -409,6 +430,421 @@ print("RESULT:" + json.dumps(state["items"]))
 
 
 class LauncherScreenTests(unittest.TestCase):
+    def test_row_labels_draw_above_overlapping_icons(self):
+        driver = r"""
+import inspect
+import os
+import pygame
+import runpy
+import sys
+
+os.environ.update(SLABZERO_DESKTOP="1", SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
+sys.path.insert(0, sys.argv[1])
+state = {"phase": 0, "configured": False}
+original_events = pygame.event.get
+def events(*args, **kwargs):
+    result = original_events(*args, **kwargs)
+    frame = inspect.currentframe().f_back
+    if frame.f_code.co_name != "<module>" or not frame.f_globals.get("running"):
+        return result
+    g = frame.f_globals
+    if not state["configured"]:
+        items = g["categories"][0]["items"]
+        for item in items:
+            item["icon"].fill((255, 0, 0, 255))
+            item["active_icon"].fill((0, 255, 0, 255))
+        g["active_glow"].fill((0, 0, 0, 0))
+        state["configured"] = True
+    if state["phase"] == 0:
+        g["item_indices"][0] = 1
+        g["row_scroll_x"][0] = g["SPACING_X"]
+    elif state["phase"] == 1:
+        g["item_indices"][0] = 0
+        g["row_scroll_x"][0] = g["SPACING_X"]
+    else:
+        result.append(pygame.event.Event(pygame.QUIT))
+    return result
+pygame.event.get = events
+original_flip = pygame.display.flip
+def flip():
+    frame = inspect.currentframe().f_back
+    if frame.f_code.co_name == "<module>" and state["configured"] and state["phase"] < 2:
+        g = frame.f_globals
+        screen = g["screen"]
+        x_pos = 116 if state["phase"] == 0 else int(266 - 150 * (1 - g["LERP_SPEED"]))
+        icon_size = g["ICON_SIZE"] if state["phase"] == 0 else g["ACTIVE_ICON_SIZE"]
+        left = max(0, x_pos - icon_size // 2)
+        right = min(126, x_pos + icon_size // 2)
+        pixels = [screen.get_at((x, y)) for x in range(left, right) for y in range(240, 265)]
+        if state["phase"] == 0:
+            assert any(r > 240 and g < 10 and b < 10 for r, g, b, _ in pixels), "No overlapping red icon"
+        else:
+            assert any(g > 240 and r < 10 and b < 10 for r, g, b, _ in pixels), "No overlapping green icon"
+        assert any(g > 180 and b > 180 for _, g, b, _ in pixels), "Row label was covered by icon"
+        state["phase"] += 1
+    return original_flip()
+pygame.display.flip = flip
+try:
+    runpy.run_path(os.path.join(sys.argv[1], "launcher.py"), run_name="__main__")
+except SystemExit as error:
+    if error.code not in (0, None):
+        raise
+assert state["phase"] == 2
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            shutil.copyfile(ROOT / "launcher.py", root / "launcher.py")
+            shutil.copytree(ROOT / "helpers", root / "helpers", ignore=shutil.ignore_patterns("__pycache__"))
+            for name in ("First", "Second"):
+                app = root / "content" / "Games" / name
+                app.mkdir(parents=True)
+                (app / "app.json").write_text(json.dumps({"name": name, "exec": "example"}))
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", driver, str(root)],
+                cwd=root, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_included_transition_sounds_load_and_play(self):
+        script = """
+import pygame
+from helpers.menu_sounds import load_sfx
+pygame.mixer.init()
+for name in ("startup", "shutdown"):
+    sound = load_sfx(name, 0.6)
+    assert sound is not None and sound.get_length() > 0
+    channel = sound.play()
+    assert channel is not None and channel.get_busy()
+    channel.stop()
+pygame.mixer.quit()
+"""
+        env = dict(os.environ, SDL_AUDIODRIVER="dummy", PYGAME_HIDE_SUPPORT_PROMPT="1")
+        result = subprocess.run([sys.executable, "-B", "-c", script], cwd=ROOT, env=env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_startup_and_shutdown_sounds_and_music_timing(self):
+        driver = r"""
+import inspect
+import os
+import pygame
+import runpy
+import sys
+
+mode = sys.argv[2]
+os.environ.update(SLABZERO_DESKTOP="1", SDL_VIDEODRIVER="dummy",
+                  SDL_AUDIODRIVER="slabzero-invalid-driver" if mode == "no_audio" else "dummy")
+sys.path.insert(0, sys.argv[1])
+from helpers import menu_sounds
+state = {"events": [], "step": 0}
+def record(name):
+    state["events"].append((name, pygame.time.get_ticks()))
+class Effect:
+    def __init__(self, name): self.name = name
+    def play(self):
+        record(self.name)
+        return object()
+    def get_length(self): return 1.6
+effects = {name: Effect(name) for name in ("startup", "shutdown", "select", "minor_select")}
+menu_sounds.load_sfx = lambda name, volume=0.5: None if mode in ("missing", "no_audio") else effects.get(name)
+class Music:
+    def load(self, path): pass
+    def set_volume(self, value): pass
+    def play(self, *args, **kwargs): record("music")
+    def stop(self): record("music_stop")
+    def fadeout(self, duration): pass
+pygame.mixer.music = Music()
+original_flip = pygame.display.flip
+def flip():
+    frame = inspect.currentframe().f_back
+    if frame.f_code.co_name == "<module>" and frame.f_globals.get("running"):
+        if not any(name == "home" for name, _ in state["events"]):
+            record("home")
+    return original_flip()
+pygame.display.flip = flip
+original_quit = pygame.quit
+def quit():
+    record("quit")
+    original_quit()
+pygame.quit = quit
+original_events = pygame.event.get
+def events(*args, **kwargs):
+    result = original_events(*args, **kwargs)
+    frame = inspect.currentframe().f_back
+    if mode == "startup_quit" and frame.f_code.co_name == "show_transition_screen":
+        if frame.f_locals["title"] == "Starting up":
+            result.append(pygame.event.Event(pygame.QUIT))
+    elif frame.f_code.co_name == "<module>" and frame.f_globals.get("running"):
+        if any(name == "home" for name, _ in state["events"]):
+            if mode in ("power", "restart", "exit") and state["step"] < 2:
+                result.append(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+                state["step"] += 1
+            elif mode in ("quit", "missing", "no_audio") and state["step"] == 0:
+                result.append(pygame.event.Event(pygame.QUIT))
+                state["step"] += 1
+    return result
+pygame.event.get = events
+try:
+    runpy.run_path(os.path.join(sys.argv[1], "launcher.py"), run_name="__main__")
+except SystemExit as error:
+    if error.code not in (0, None):
+        raise
+names = [name for name, _ in state["events"]]
+times = dict(state["events"])
+if mode == "startup_quit":
+    assert names == ["startup", "quit"], names
+else:
+    assert names.count("home") == 1, names
+    if mode == "no_audio":
+        assert "music" not in names
+    else:
+        assert names.count("music") == 1 and names.index("home") < names.index("music"), names
+    if mode in ("missing", "no_audio"):
+        assert "startup" not in names and "shutdown" not in names
+    else:
+        assert names.index("startup") < names.index("home")
+        assert times["home"] - times["startup"] >= 1600
+        assert names.index("music_stop") < names.index("shutdown") < names.index("quit"), names
+        assert times["quit"] - times["shutdown"] >= 1600
+    if mode in ("power", "restart"):
+        assert names.count("minor_select") == 1 and "select" not in names, names
+    elif mode == "exit":
+        assert names.count("minor_select") == 1 and names.count("select") == 1, names
+"""
+        for mode in ("power", "restart", "exit", "quit", "missing", "no_audio", "startup_quit"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                shutil.copyfile(ROOT / "launcher.py", root / "launcher.py")
+                shutil.copytree(ROOT / "helpers", root / "helpers", ignore=shutil.ignore_patterns("__pycache__"))
+                app = root / "content" / "System" / "power"
+                app.mkdir(parents=True)
+                name = {"restart": "Restart", "exit": "Exit"}.get(mode, "Shut Down")
+                (app / "app.json").write_text(json.dumps({"name": name, "exec": ""}))
+                sfx = root / "sfx"
+                sfx.mkdir()
+                (sfx / "bgm.mp3").touch()
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", driver, str(root), mode],
+                    cwd=root, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_power_menus_hide_info_and_favorites_without_invisible_buttons(self):
+        driver = r"""
+import inspect
+import json
+import os
+import pygame
+import runpy
+import sys
+
+os.environ.update(SLABZERO_DESKTOP="1", SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
+sys.path.insert(0, sys.argv[1])
+state = {"step": 0, "frames": 0}
+original_events = pygame.event.get
+def events(*args, **kwargs):
+    result = original_events(*args, **kwargs)
+    frame = inspect.currentframe().f_back
+    if frame.f_code.co_name != "<module>" or not frame.f_globals.get("running"):
+        return result
+    g = frame.f_globals
+    state["frames"] += 1
+    if state["frames"] > 100:
+        raise RuntimeError(f"Stalled at step {state['step']}")
+    item = g["categories"][g["cat_idx"]]["items"][g["item_indices"][g["cat_idx"]]]
+    step = state["step"]
+    event = None
+    if step == 0:
+        assert list(g["menu_options"](item)) == json.loads(sys.argv[2])
+        assert len(g["menu_button_rects"](item)) == len(g["menu_options"](item))
+        event = pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN)
+    elif step == 1 and g["modal_view"] == "menu":
+        rects = g["menu_button_rects"](item)
+        if len(rects) < 4:
+            event = pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1,
+                                       pos=(400, rects[-1].bottom + 15))
+        else:
+            state["step"] += 1
+    elif step == 2 and g["modal_view"] == "menu":
+        event = pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1,
+                                   pos=g["menu_button_rects"](item)[-1].center)
+    elif step == 3 and g["modal_view"] is None:
+        event = pygame.event.Event(pygame.QUIT)
+    if event is not None:
+        state["step"] += 1
+        result.append(event)
+    return result
+pygame.event.get = events
+try:
+    runpy.run_path(os.path.join(sys.argv[1], "launcher.py"), run_name="__main__")
+except SystemExit as error:
+    if error.code not in (0, None):
+        raise
+assert state["step"] == 4
+"""
+        cases = (
+            ("Shut Down", "", ["Shut Down", "Cancel"]),
+            ("shutdown", "", ["Shut Down", "Cancel"]),
+            ("Restart", "restart", ["Restart", "Cancel"]),
+            ("reboot", "restart", ["Restart", "Cancel"]),
+            ("Exit", "", ["Exit", "App Info", "Cancel"]),
+            ("Example", "example", ["Open", "App Info", "Add to Favorites", "Cancel"]),
+        )
+        for name, command, expected in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                shutil.copyfile(ROOT / "launcher.py", root / "launcher.py")
+                shutil.copytree(ROOT / "helpers", root / "helpers", ignore=shutil.ignore_patterns("__pycache__"))
+                app = root / "content" / "System" / "example"
+                app.mkdir(parents=True)
+                (app / "app.json").write_text(json.dumps({"name": name, "exec": command}))
+                if name == "Restart":
+                    config = root / "config"
+                    config.mkdir()
+                    (config / "library_state.json").write_text(
+                        json.dumps({"favorites": [str(app)], "recent": {}})
+                    )
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", driver, str(root), json.dumps(expected)],
+                    cwd=root, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                if name == "Restart":
+                    self.assertEqual(json.loads((config / "library_state.json").read_text())["favorites"], [str(app)])
+
+    def test_minor_sounds_for_secondary_actions_and_overlay_resume(self):
+        driver = r"""
+import inspect
+import os
+import pygame
+import runpy
+import sys
+
+os.environ.update(SLABZERO_COMPOSITOR="1", SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
+sys.path.insert(0, sys.argv[1])
+from helpers import compositor, menu_sounds
+compositor.sync_game_audio = lambda sessions, audible: None
+state = {"step": 0, "frames": 0, "played": [], "launched": False, "volumes": {}, "captures": 0}
+class Effect:
+    def __init__(self, name): self.name = name
+    def play(self): state["played"].append(self.name)
+effects = {name: Effect(name) for name in ("select", "resume", "minor_select", "minor_back",
+                                          "screenshot", "capture")}
+if sys.argv[2] != "screenshot":
+    del effects["screenshot"]
+if sys.argv[2] == "default":
+    del effects["capture"]
+def load_sfx(name, volume=0.5):
+    state["volumes"][name] = volume
+    return effects.get(name)
+menu_sounds.load_sfx = load_sfx
+original_events = pygame.event.get
+def events(*args, **kwargs):
+    result = original_events(*args, **kwargs)
+    frame = inspect.currentframe().f_back
+    if frame.f_code.co_name != "<module>" or not frame.f_globals.get("running"):
+        return result
+    g = frame.f_globals
+    state["frames"] += 1
+    if state["frames"] > 100:
+        raise RuntimeError(f"Stalled at step {state['step']}")
+    step = state["step"]
+    event = None
+    if step == 0 and g["icon_hitboxes"]:
+        assert g["submenu_open_sfx"] is effects["minor_select"]
+        assert state["volumes"]["move"] == 0.17
+        assert state["volumes"]["minor_select"] == 0.82
+        assert state["volumes"]["minor_back"] == 0.93
+        assert state["volumes"]["startup"] == 0.11
+        assert state["volumes"]["shutdown"] == 0.13
+        assert state["volumes"]["select"] == 0.34
+        assert state["volumes"]["screenshot"] == 0.24
+        expected_capture = {"screenshot": "screenshot", "legacy": "capture", "default": "select"}[sys.argv[2]]
+        assert g["capture_sfx"] is effects[expected_capture]
+        event = pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(266, 240))
+    elif step == 1 and g["modal_view"] == "menu":
+        assert state["played"] == ["minor_select"]
+        item = g["categories"][g["cat_idx"]]["items"][g["item_indices"][g["cat_idx"]]]
+        event = pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=g["menu_button_rects"](item)[1].center)
+    elif step == 2 and g["modal_view"] == "info":
+        assert state["played"] == ["minor_select", "minor_select"]
+        event = pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE)
+    elif step == 3 and g["modal_view"] == "menu":
+        assert state["played"][-1] == "minor_back"
+        item = g["categories"][g["cat_idx"]]["items"][g["item_indices"][g["cat_idx"]]]
+        event = pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=g["menu_button_rects"](item)[-1].center)
+    elif step == 4 and g["modal_view"] is None:
+        assert state["played"][-1] == "minor_back"
+        class Process:
+            pid = 12345
+            def poll(self): return None
+        class Session:
+            process = Process()
+        g["compositor_games"]["game"] = Session()
+        g["compositor_active"] = "game"
+        g["sway_tree"] = lambda: {"type": "workspace", "name": "game", "nodes": [
+            {"id": 1, "pid": os.getpid()}, {"id": 2, "pid": 12345}]}
+        g["sway_command"] = lambda command: None
+        g["compositor_view"] = "overlay"
+        g["compositor_submenu"] = 1
+        g["compositor_screenshot"] = lambda: state.update(captures=state["captures"] + 1)
+        g["compositor_handle_events"]([pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN)])
+        expected_capture = {"screenshot": "screenshot", "legacy": "capture", "default": "select"}[sys.argv[2]]
+        assert state["captures"] == 1 and state["played"][-1] == expected_capture
+        g["compositor_resume"]("game")
+        assert state["played"][-1] == "minor_back"
+        g["compositor_view"] = "home"
+        g["compositor_resume"]("game")
+        assert state["played"][-1] == "resume"
+        g["minor_back_sfx"] = None
+        g["compositor_view"] = "overlay"
+        g["compositor_resume"]("game")
+        assert state["played"][-1] == "resume"
+        g["compositor_games"].clear()
+        g["compositor_view"] = "home"
+        event = pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(266, 240))
+    elif step == 5 and g["modal_view"] == "menu":
+        assert state["played"][-1] == "minor_select"
+        g["play_launch_transition"] = lambda *args: None
+        g["compositor_launch"] = lambda item: state.update(launched=True)
+        item = g["categories"][g["cat_idx"]]["items"][g["item_indices"][g["cat_idx"]]]
+        event = pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=g["menu_button_rects"](item)[0].center)
+    elif step == 6 and state["launched"]:
+        assert state["played"][-1] == "select"
+        event = pygame.event.Event(pygame.QUIT)
+    if event is not None:
+        state["step"] += 1
+        result.append(event)
+    return result
+pygame.event.get = events
+try:
+    runpy.run_path(os.path.join(sys.argv[1], "launcher.py"), run_name="__main__")
+except SystemExit as error:
+    if error.code not in (0, None):
+        raise
+assert state["step"] == 7
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            shutil.copyfile(ROOT / "launcher.py", root / "launcher.py")
+            shutil.copytree(ROOT / "helpers", root / "helpers", ignore=shutil.ignore_patterns("__pycache__"))
+            config = root / "config"
+            config.mkdir()
+            (config / "audio_mixer.json").write_text(json.dumps({"launcher": {
+                "move": 0.17, "minor_select": 0.82, "minor_back": 0.93,
+                "startup": 0.11, "shutdown": 0.13, "select": 0.34, "capture": 0.24,
+            }}))
+            app = root / "content" / "Games" / "example"
+            app.mkdir(parents=True)
+            (app / "app.json").write_text(json.dumps({"name": "Example", "exec": "example"}))
+            for mode in ("screenshot", "legacy", "default"):
+                with self.subTest(mode=mode):
+                    result = subprocess.run(
+                        [sys.executable, "-B", "-c", driver, str(root), mode],
+                        cwd=root, capture_output=True, text=True, timeout=20,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_overlay_menu_button_requires_release_before_toggling_again(self):
         driver = r"""
 import inspect
@@ -856,6 +1292,8 @@ def events(*args, **kwargs):
     g = caller.f_globals
     if not g.get("running"):
         return result
+    if not g["icon_hitboxes"]:
+        return result
     if not state["setup"]:
         original_draw = g["draw_shadow_text"]
         def record_text(surface, text, *args, **kwargs):
@@ -1120,10 +1558,13 @@ controller_support._button_mapping.cache_clear = lambda: None''',
             'os.environ["SDL_AUDIODRIVER"] = "dummy"',
             'os.environ["SDL_AUDIODRIVER"] = "slabzero-invalid-driver"',
         )
-        result = subprocess.run(
-            [sys.executable, "-B", "-c", driver, str(ROOT), "5"],
-            cwd=ROOT, capture_output=True, text=True, timeout=20,
-        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            prepare_power_test(root)
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", driver, str(root), "0"],
+                cwd=root, capture_output=True, text=True, timeout=20,
+            )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         line = next(line for line in result.stdout.splitlines() if line.startswith("RESULT:"))
         self.assertIn("Shutting down", json.loads(line[len("RESULT:"):])["seen"])
@@ -1152,12 +1593,14 @@ controller_support._button_mapping.cache_clear = lambda: None''',
                 self.assertEqual(json.loads(line[len("RESULT:"):]), expected)
 
     def test_startup_fps_and_power_screens(self):
-        for right_presses, expected, label in ((5, "Shutting down", "Shut Down"),
-                                              (6, "Restart requested", "Restart")):
-            with self.subTest(screen=expected):
+        for right_presses, expected, label in ((0, "Shutting down", "Shut Down"),
+                                              (1, "Restart requested", "Restart")):
+            with self.subTest(screen=expected), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                prepare_power_test(root)
                 result = subprocess.run(
-                    [sys.executable, "-B", "-c", DRIVER, str(ROOT), str(right_presses)],
-                    cwd=ROOT, capture_output=True, text=True, timeout=20,
+                    [sys.executable, "-B", "-c", DRIVER, str(root), str(right_presses)],
+                    cwd=root, capture_output=True, text=True, timeout=20,
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 lines = [line for line in result.stdout.splitlines() if line.startswith("RESULT:")]

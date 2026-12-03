@@ -27,7 +27,7 @@ from helpers.controller_support import button_for_event, refresh_joysticks
 from helpers.aero_theme import AeroBackground
 from helpers.battery_monitor import format_runtime, is_low_battery, read_battery
 from helpers.library_state import load_library_state, save_library_state
-from helpers.menu_sounds import load_sfx
+from helpers.menu_sounds import load_sfx, load_sfx_volumes
 
 # ==============================================================================
 # CONFIGURATION & STATE
@@ -222,19 +222,23 @@ def start_bgm():
         except (OSError, pygame.error) as error:
             print(f"Background music unavailable: {error}", file=sys.stderr)
 
-start_bgm()
-
-move_sfx = load_sfx("move", 0.4)
-select_sfx = load_sfx("select", 0.6)
-resume_sfx = load_sfx("resume", 0.6)
-overlay_open_sfx = load_sfx("overlay_open", 0.6) or select_sfx
-submenu_open_sfx = load_sfx("submenu_open", 0.6) or select_sfx
-back_sfx = load_sfx("back", 0.4) or move_sfx
-capture_sfx = load_sfx("capture", 0.6) or select_sfx
-volume_sfx = load_sfx("volume", 0.4) or move_sfx
-close_confirm_sfx = load_sfx("close_confirm", 0.6) or select_sfx
-game_close_sfx = load_sfx("game_close", 0.6) or select_sfx
-return_home_sfx = load_sfx("return_home", 0.6) or select_sfx
+sfx_volumes = load_sfx_volumes("launcher")
+startup_sfx = load_sfx("startup", sfx_volumes["startup"])
+shutdown_sfx = load_sfx("shutdown", sfx_volumes["shutdown"])
+move_sfx = load_sfx("move", sfx_volumes["move"])
+select_sfx = load_sfx("select", sfx_volumes["select"])
+resume_sfx = load_sfx("resume", sfx_volumes["resume"])
+minor_select_sfx = load_sfx("minor_select", sfx_volumes["minor_select"]) or select_sfx
+minor_back_sfx = load_sfx("minor_back", sfx_volumes["minor_back"])
+overlay_open_sfx = load_sfx("overlay_open", sfx_volumes["overlay_open"]) or select_sfx
+submenu_open_sfx = load_sfx("submenu_open", sfx_volumes["submenu_open"]) or minor_select_sfx
+back_sfx = minor_back_sfx or load_sfx("back", sfx_volumes["back"]) or move_sfx
+capture_sfx = (load_sfx("screenshot", sfx_volumes["capture"])
+               or load_sfx("capture", sfx_volumes["capture"]) or select_sfx)
+volume_sfx = load_sfx("volume", sfx_volumes["volume"]) or move_sfx
+close_confirm_sfx = load_sfx("close_confirm", sfx_volumes["close_confirm"]) or select_sfx
+game_close_sfx = load_sfx("game_close", sfx_volumes["game_close"]) or select_sfx
+return_home_sfx = load_sfx("return_home", sfx_volumes["return_home"]) or select_sfx
 
 joysticks = refresh_joysticks([])
 if IS_WSL and not joysticks:
@@ -259,9 +263,14 @@ def draw_shadow_text(surface, text, font, x, y, align="center", alpha=255, color
     surface.blit(shadow_surf, (x + 1, y + 1))
     surface.blit(text_surf, (x, y))
 
-def show_transition_screen(title, detail, duration_ms=1400):
+def show_transition_screen(title, detail, duration_ms=1400, sound=None):
     global joysticks
     heading_font = pygame.font.Font(None, 56)
+    if sound:
+        if sound.play() is None:
+            print(f"Cannot play sound for {title}: no audio channel available", file=sys.stderr)
+        else:
+            duration_ms = max(duration_ms, math.ceil(sound.get_length() * 1000))
     start = pygame.time.get_ticks()
     while True:
         elapsed = pygame.time.get_ticks() - start
@@ -286,7 +295,7 @@ def show_transition_screen(title, detail, duration_ms=1400):
             return True
         clock.tick(60)
 
-if not show_transition_screen("Starting up", "Preparing the launcher"):
+if not show_transition_screen("Starting up", "Preparing the launcher", sound=startup_sfx):
     pygame.quit()
     sys.exit(0)
 
@@ -524,6 +533,8 @@ def can_launch(item):
 
 def menu_options(item):
     action_label = system_actions.get(item["name"].strip().lower())
+    if action_label in ("Shut Down", "Restart"):
+        return (action_label, "Cancel")
     running_game = IS_COMPOSITOR and app_key(item) in compositor_games
     if action_label is None:
         if running_game:
@@ -531,18 +542,22 @@ def menu_options(item):
         else:
             action_label = "Open" if item.get("category", "").lower() == "system" and item["exec"] else "Start"
     if not item["exec"]:
-        return (action_label, "App Info", "Cancel")
-    is_favorite = library_state is not None and app_key(item) in library_state["favorites"]
-    options = (action_label, "App Info", "Remove Favorite" if is_favorite else "Add to Favorites", "Cancel")
-    return (options[0], "Close Game", *options[1:]) if running_game else options
+        options = (action_label, "App Info", "Cancel")
+    else:
+        is_favorite = library_state is not None and app_key(item) in library_state["favorites"]
+        options = (action_label, "App Info", "Remove Favorite" if is_favorite else "Add to Favorites", "Cancel")
+        if running_game:
+            options = (options[0], "Close Game", *options[1:])
+    return options
 
 
 def menu_button_rects(item):
-    if len(menu_options(item)) == 5:
+    count = len(menu_options(item))
+    if count == 5:
         return [pygame.Rect(246, 184 + index * 31, 308, 28) for index in range(5)]
     if item["exec"]:
-        return [pygame.Rect(246, 185 + index * 40, 308, 34) for index in range(4)]
-    return [pygame.Rect(246, y, 308, 38) for y in (190, 236, 282)]
+        return [pygame.Rect(246, 185 + index * 40, 308, 34) for index in range(count)]
+    return [pygame.Rect(246, y, 308, 38) for y in (190, 236, 282)[:count]]
 
 
 def fit_text(text, font, width):
@@ -625,6 +640,7 @@ def compositor_show_overlay():
 
 def compositor_resume(key):
     global compositor_active, compositor_view
+    was_overlay = compositor_view == "overlay"
     session = compositor_games[key]
     if session.process.poll() is not None:
         raise RuntimeError("The game has already exited")
@@ -651,8 +667,9 @@ def compositor_resume(key):
     compositor_view = "game"
     compositor_update_audio(force=True)
     pygame.event.clear(pygame.WINDOWFOCUSGAINED)
-    if resume_sfx:
-        resume_sfx.play()
+    sound = (minor_back_sfx or resume_sfx) if was_overlay else resume_sfx
+    if sound:
+        sound.play()
 
 
 def compositor_launch(item):
@@ -1164,6 +1181,7 @@ def play_launch_transition(app_item, center_x, center_y):
 # MAIN EVENT LOOP
 # ==============================================================================
 running = True
+startup_music_pending = True
 while running:
     clock.tick(60)
     current_time = pygame.time.get_ticks()
@@ -1356,9 +1374,13 @@ while running:
 
         if modal_view:
             if action == "BACK":
+                if back_sfx:
+                    back_sfx.play()
                 modal_confirm_close = False
                 modal_view = "menu" if modal_view == "info" else None
             elif modal_view == "info" and action == "SELECT":
+                if back_sfx:
+                    back_sfx.play()
                 modal_view = "menu"
             elif modal_view == "menu":
                 item = current_cat_items[item_indices[cat_idx]]
@@ -1371,8 +1393,17 @@ while running:
                     modal_selection = (modal_selection + 1) % len(options)
                 elif action == "SELECT":
                     selected_option = options[modal_selection]
-                    if selected_option != "Close Game" and select_sfx:
-                        select_sfx.play()
+                    if modal_selection == 0:
+                        power_action = system_actions.get(item["name"].strip().lower())
+                        sound = None if power_action in ("Shut Down", "Restart") else select_sfx
+                    elif selected_option == "Cancel":
+                        sound = back_sfx
+                    elif selected_option == "Close Game":
+                        sound = None
+                    else:
+                        sound = minor_select_sfx
+                    if sound:
+                        sound.play()
                     if modal_selection == 0:
                         if can_launch(current_cat_items[item_indices[cat_idx]]):
                             modal_view = None
@@ -1430,7 +1461,7 @@ while running:
             modal_view = "menu"
             modal_selection = 0
             modal_confirm_close = False
-            if select_sfx: select_sfx.play()
+            if minor_select_sfx: minor_select_sfx.play()
         elif action == "LAUNCH" and current_cat_items:
             app_to_run = current_cat_items[item_indices[cat_idx]]
 
@@ -1444,11 +1475,11 @@ while running:
                 if pygame.mixer.get_init():
                     pygame.mixer.music.stop()
                 if target_name in {"restart", "reboot"}:
-                    show_transition_screen("Restart requested", "Closing the launcher")
+                    show_transition_screen("Restart requested", "Closing the launcher", sound=shutdown_sfx)
                 elif target_name in {"shut down", "shutdown"}:
-                    show_transition_screen("Shutting down", "Closing the launcher")
+                    show_transition_screen("Shutting down", "Closing the launcher", sound=shutdown_sfx)
                 else:
-                    show_transition_screen("Goodbye", "Closing the launcher")
+                    show_transition_screen("Goodbye", "Closing the launcher", sound=shutdown_sfx)
                 pygame.quit()
                 sys.exit(0)
 
@@ -1601,12 +1632,10 @@ while running:
     draw_shadow_text(screen, "YOUR LIBRARY", stats_font, 24, 82, align="left", color=(193, 235, 243))
     icon_hitboxes = []
 
-    # Categories & Non-Active Icons
+    # Non-Active Icons
     for c_i, category in enumerate(categories):
         y_pos = int(center_y + (c_i * SPACING_Y) - scroll_y)
         is_current_cat = (c_i == cat_idx)
-        alpha_val = 255 if is_current_cat else 110
-        draw_shadow_text(screen, category["title"], cat_font, center_x - 140, y_pos, align="right", alpha=alpha_val)
 
         for i_i, item in enumerate(category["items"]):
             if is_current_cat and i_i == item_indices[cat_idx]:
@@ -1644,7 +1673,12 @@ while running:
         if IS_COMPOSITOR and app_key(active_item) in compositor_games:
             draw_shadow_text(screen, "RUNNING", stats_font, x_pos, y_pos + 118,
                              align="center", color=(174, 245, 195))
-        
+
+    for c_i, category in enumerate(categories):
+        y_pos = int(center_y + (c_i * SPACING_Y) - scroll_y)
+        alpha_val = 255 if c_i == cat_idx else 110
+        draw_shadow_text(screen, category["title"], cat_font, center_x - 140, y_pos, align="right", alpha=alpha_val)
+
     # --- HUD STATUS BAR (Features 11 & 13) ---
     hud_x = SCREEN_WIDTH - 20
 
@@ -1724,6 +1758,13 @@ while running:
         screen.blit(dim_overlay, (0, 0))
 
     pygame.display.flip()
+    if startup_music_pending and running:
+        startup_music_pending = False
+        start_bgm()
 
+if shutdown_sfx:
+    if pygame.mixer.get_init():
+        pygame.mixer.music.stop()
+    show_transition_screen("Goodbye", "Closing the launcher", sound=shutdown_sfx)
 pygame.quit()
 sys.exit()

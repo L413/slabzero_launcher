@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import wave
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -187,6 +188,87 @@ print("RESULT:" + json.dumps({"seen": sorted(state["seen"]), "scans": state["sca
 
 
 class SystemAppScreenTests(unittest.TestCase):
+    def test_minor_wav_and_mp3_files_load_and_play(self):
+        script = """
+import os
+import sys
+import json
+import pygame
+from helpers import menu_sounds
+pygame.mixer.init()
+menu_sounds.SFX_DIR = sys.argv[1]
+menu_sounds.AUDIO_CONFIG = os.path.join(sys.argv[1], "audio_mixer.json")
+sounds = menu_sounds.MenuSounds()
+assert sounds.move and sounds.select and sounds.back
+assert abs(sounds.move.get_volume() - 0.22) < 0.01
+assert abs(sounds.select.get_volume() - 0.78) < 0.01
+assert abs(sounds.back.get_volume() - 0.91) < 0.01
+sounds.play("select")
+assert pygame.mixer.get_busy()
+sounds.play("back")
+sounds.exit()
+with open(menu_sounds.AUDIO_CONFIG, "w") as config:
+    json.dump({"system_apps": {"minor_select": 0}}, config)
+assert menu_sounds.MenuSounds().select.get_volume() == 0
+pygame.mixer.quit()
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            (Path(temp_dir) / "audio_mixer.json").write_text(json.dumps({
+                "system_apps": {"move": 0.22, "minor_select": 0.78, "minor_back": 0.91}
+            }))
+            with wave.open(str(Path(temp_dir) / "minor_select.wav"), "wb") as sound:
+                sound.setparams((1, 2, 44100, 0, "NONE", "not compressed"))
+                sound.writeframes(b"\0\0" * 4410)
+            shutil.copyfile(ROOT / "sfx" / "move.mp3", Path(temp_dir) / "minor_back.mp3")
+            shutil.copyfile(ROOT / "sfx" / "move.mp3", Path(temp_dir) / "move.mp3")
+            env = dict(os.environ, SDL_AUDIODRIVER="dummy", PYGAME_HIDE_SUPPORT_PROMPT="1")
+            result = subprocess.run([sys.executable, "-B", "-c", script, temp_dir], cwd=ROOT, env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_minor_sounds_use_optional_files_and_fall_back_to_existing_sounds(self):
+        from helpers.menu_sounds import MenuSounds
+        effects = {name: object() for name in ("move", "select", "back", "minor_select", "minor_back")}
+        with patch("pygame.mixer.get_init", return_value=(44100, -16, 2)), \
+             patch("helpers.menu_sounds.load_sfx", side_effect=lambda name, volume: effects.get(name)):
+            sounds = MenuSounds()
+        self.assertIs(sounds.select, effects["minor_select"])
+        self.assertIs(sounds.back, effects["minor_back"])
+
+        del effects["minor_select"], effects["minor_back"]
+        with patch("pygame.mixer.get_init", return_value=(44100, -16, 2)), \
+             patch("helpers.menu_sounds.load_sfx", side_effect=lambda name, volume: effects.get(name)):
+            sounds = MenuSounds()
+        self.assertIs(sounds.select, effects["select"])
+        self.assertIs(sounds.back, effects["back"])
+
+    def test_audio_mixer_config_validation_and_missing_file(self):
+        from helpers.menu_sounds import DEFAULT_VOLUMES, load_sfx_volumes
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = Path(temp_dir) / "audio_mixer.json"
+            config.write_text(json.dumps({
+                "launcher": {
+                    "startup": 0, "shutdown": 1, "move": -0.1,
+                    "minor_back": True, "capture": "loud", "unknown": 0.5,
+                },
+                "system_apps": {"move": 0.14},
+                "unknown_section": {},
+            }))
+            with patch("helpers.menu_sounds.AUDIO_CONFIG", str(config)), \
+                 patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                launcher = load_sfx_volumes("launcher")
+                system = load_sfx_volumes("system_apps")
+            self.assertEqual((launcher["startup"], launcher["shutdown"], system["move"]), (0, 1, 0.14))
+            for name in ("move", "minor_back", "capture"):
+                self.assertEqual(launcher[name], DEFAULT_VOLUMES["launcher"][name])
+                self.assertIn(f"launcher.{name}", stderr.getvalue())
+            self.assertIn("launcher.unknown", stderr.getvalue())
+            self.assertIn("unknown_section", stderr.getvalue())
+            with patch("helpers.menu_sounds.AUDIO_CONFIG", str(config) + ".missing"), \
+                 patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                self.assertEqual(load_sfx_volumes("launcher"), DEFAULT_VOLUMES["launcher"])
+            self.assertIn("Cannot read audio mixer config", stderr.getvalue())
+
     def test_existing_sound_assets_play_with_dummy_audio(self):
         script = """
 import pygame
