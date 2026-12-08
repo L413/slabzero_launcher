@@ -1,10 +1,12 @@
 import os
 import json
 import io
+import shutil
 import signal
 import socket
 import subprocess
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from compositor_launcher import launcher_pid, main, start_wsl_centering
@@ -74,7 +76,7 @@ class CompositorTests(unittest.TestCase):
 
     @patch("compositor_launcher.sys.argv", ["compositor_launcher.py"])
     @patch("compositor_launcher.finish_wsl_centering")
-    @patch("compositor_launcher.start_wsl_centering", return_value=None)
+    @patch("compositor_launcher.start_wsl_centering", return_value=(None, (0, 0)))
     @patch("compositor_launcher.subprocess.Popen")
     def test_overlay_hotkey_does_not_repeat(self, popen, start, finish):
         configs = []
@@ -90,12 +92,64 @@ class CompositorTests(unittest.TestCase):
     @patch("compositor_launcher.subprocess.Popen")
     def test_centering_waits_for_windows_helper_snapshot(self, popen, select):
         helper = popen.return_value
-        helper.stdout = io.StringIO("READY\n")
+        helper.stdout = io.StringIO("READY 1600 960\n")
         select.return_value = ([helper.stdout], [], [])
-        self.assertIs(start_wsl_centering(), helper)
+        self.assertEqual(start_wsl_centering(), (helper, (1600, 960)))
         self.assertEqual(popen.call_args.args[0][:4],
                          ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command"])
         helper.terminate.assert_not_called()
+
+    @patch("compositor_launcher.select.select")
+    @patch("compositor_launcher.subprocess.Popen")
+    def test_invalid_monitor_dimensions_are_reported(self, popen, select):
+        helper = popen.return_value
+        helper.stdout = io.StringIO("READY 800 0\n")
+        helper.communicate.return_value = ("", "")
+        select.return_value = ([helper.stdout], [], [])
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(start_wsl_centering(), (None, (0, 0)))
+        self.assertIn("Invalid monitor dimensions", stderr.getvalue())
+        helper.terminate.assert_called_once()
+
+    @unittest.skipUnless(shutil.which("powershell.exe"), "Windows PowerShell is unavailable")
+    def test_windows_monitor_selection(self):
+        helper = Path(__file__).resolve().parents[1] / "helpers" / "center_wsl_window.ps1"
+        declarations = helper.read_text(encoding="utf-8").split(
+            "\n[SlabZeroWindows]::SetDpiAwareness()", 1
+        )[0]
+        script = declarations + r"""
+$monitors = New-Object 'System.Collections.Generic.List[SlabZeroWindows+MonitorInfo]'
+$monitor = New-Object SlabZeroWindows+MonitorInfo
+$monitor.Device = '\\.\DISPLAY2'
+$rect = New-Object SlabZeroWindows+Rect
+$rect.Right = 1600
+$rect.Bottom = 960
+$monitor.Monitor = $rect
+$monitors.Add($monitor)
+if ($null -eq [SlabZeroWindows]::MatchingSecond($monitors)) { throw '5:3 display did not match' }
+$rect.Right = 1631
+$monitor.Monitor = $rect
+$monitors[0] = $monitor
+if ($null -eq [SlabZeroWindows]::MatchingSecond($monitors)) { throw 'within 2% did not match' }
+$rect.Right = 1633
+$monitor.Monitor = $rect
+$monitors[0] = $monitor
+if ($null -ne [SlabZeroWindows]::MatchingSecond($monitors)) { throw 'over 2% matched' }
+$rect.Right = 1600
+$monitor.Monitor = $rect
+$monitor.Flags = 1
+$monitors[0] = $monitor
+if ($null -ne [SlabZeroWindows]::MatchingSecond($monitors)) { throw 'primary display matched' }
+$monitor.Flags = 0
+$monitor.Device = '\\.\DISPLAY3'
+$monitors[0] = $monitor
+if ($null -ne [SlabZeroWindows]::MatchingSecond($monitors)) { throw 'wrong display matched' }
+"""
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     @patch("compositor_launcher.sys.argv", ["compositor_launcher.py"])
     @patch.dict(os.environ, {"WSL_DISTRO_NAME": "Debian"})
@@ -104,8 +158,15 @@ class CompositorTests(unittest.TestCase):
     @patch("compositor_launcher.subprocess.Popen")
     def test_wsl_centering_is_started_before_compositor(self, popen, start, finish):
         events = []
-        start.side_effect = lambda: events.append("helper") or "helper process"
-        popen.side_effect = lambda *args, **kwargs: events.append("sway") or Mock(wait=lambda: 0)
+        start.side_effect = lambda: events.append("helper") or ("helper process", (1600, 960))
+        def start_sway(args, **kwargs):
+            events.append("sway")
+            with open(args[2], encoding="utf-8") as config:
+                contents = config.read()
+                self.assertIn("output * resolution 1600x960", contents)
+                self.assertIn("output * scale 2.0000", contents)
+            return Mock(wait=lambda: 0)
+        popen.side_effect = start_sway
         self.assertEqual(main(), 0)
         self.assertEqual(events, ["helper", "sway"])
         finish.assert_called_once_with("helper process")

@@ -17,9 +17,11 @@ Running the launcher requires WSLg, Python 3 and pygame. On WSLg it also
 requires Sway: the normal launcher command starts the compositor session so
 compatible games can use the overlay. To use the plain desktop launcher
 without the overlay instead, run `SLABZERO_DESKTOP=1 python3 launcher.py`.
-The WSL compositor session uses a Windows PowerShell helper to center its
-new window on the monitor where Windows opens it. If multiple matching
-windows appear at once, the helper reports an error instead of guessing.
+The WSL compositor session uses a Windows PowerShell helper to fill Windows
+display 2 when it is a secondary display with an aspect ratio within 2% of
+the launcher's 5:3 layout. Otherwise, it centers the window on the primary
+display. It also requests keyboard focus; Windows may prevent this. If multiple
+matching windows appear at once, the helper reports an error instead of guessing.
 On other Wayland desktops, window placement is controlled by the desktop
 compositor; the plain desktop launcher requests centering where SDL supports it.
 

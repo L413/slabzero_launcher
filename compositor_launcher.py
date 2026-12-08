@@ -24,9 +24,15 @@ def start_wsl_centering():
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         ready, _, _ = select.select([process.stdout], [], [], 10)
-        if not ready or process.stdout.readline().strip() != "READY":
+        if not ready:
             raise RuntimeError("Windows centering helper did not start")
-        return process
+        response = process.stdout.readline().strip().split()
+        if len(response) != 3 or response[0] != "READY":
+            raise RuntimeError("Windows centering helper did not start")
+        width, height = map(int, response[1:])
+        if width < 0 or height < 0 or (width == 0) != (height == 0):
+            raise ValueError("Invalid monitor dimensions")
+        return process, (width, height)
     except (OSError, ValueError, RuntimeError) as error:
         if process is not None:
             process.terminate()
@@ -34,7 +40,7 @@ def start_wsl_centering():
             if stderr.strip():
                 print(stderr.strip(), file=sys.stderr)
         print(f"Cannot center WSLg window: {error}", file=sys.stderr)
-        return None
+        return None, (0, 0)
 
 
 def finish_wsl_centering(process):
@@ -94,9 +100,16 @@ def main():
     command = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} --run-launcher"
     toggle_command = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} --toggle-overlay"
     is_wsl = bool(os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP")) or "microsoft" in os.uname().release.lower()
+    centering, (display_width, display_height) = (
+        start_wsl_centering() if is_wsl else (None, (0, 0))
+    )
+    scale = (f"output * scale {min(display_width / 800, display_height / 480):.4f}\n"
+             if display_width else "")
+    resolution = f"{display_width}x{display_height}" if display_width else "800x480"
     config = f"""\
 {"xwayland disable" if is_wsl else "xwayland enable"}
-output * resolution 800x480
+output * resolution {resolution}
+{scale}\
 default_border none
 default_floating_border none
 focus_follows_mouse no
@@ -115,7 +128,6 @@ exec {command}
     with tempfile.TemporaryDirectory(prefix="slabzero-compositor-") as directory:
         config_path = Path(directory) / "sway.conf"
         config_path.write_text(config, encoding="utf-8")
-        centering = start_wsl_centering() if is_wsl else None
         try:
             process = subprocess.Popen(["sway", "-c", str(config_path)], cwd=ROOT, env=env)
         except OSError as error:
