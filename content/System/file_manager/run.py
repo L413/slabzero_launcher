@@ -348,7 +348,7 @@ while running:
                 if can_del:
                     confirm_delete_target = target["full_path"]
                     delete_hold_start = current_time
-                    sounds.play("select")
+                    sounds.play("minor_select")
                 else:
                     blocked_reason = reason
                     blocked_until = current_time + 2500
@@ -393,7 +393,7 @@ while running:
     if action in ("UP", "DOWN"):
         sounds.play("move")
     elif action in ("A", "STORAGE", "REFRESH"):
-        sounds.play("select")
+        sounds.play("minor_select")
     elif action == "B" and running:
         sounds.play("back")
 

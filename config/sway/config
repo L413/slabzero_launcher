@@ -1,0 +1,11 @@
+xwayland enable
+default_border none
+default_floating_border none
+focus_follows_mouse no
+include ~/.config/sway/config.d/*
+set $mod Mod4
+
+for_window [title="^Slab Zero - Gallery$"] fullscreen enable, focus
+bindsym $mod+Return exec foot
+bindsym --no-repeat F12 exec ~/.local/bin/slabzero-compositor --toggle-overlay
+exec env SLABZERO_COMPOSITOR=1 SDL_VIDEODRIVER=wayland SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 ~/.local/bin/slabzero-compositor --run-launcher

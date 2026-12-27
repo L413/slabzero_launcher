@@ -1,0 +1,626 @@
+import copy
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
+
+import pygame
+from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header, night_active
+from helpers.backup import backup_config
+from helpers import bluetooth_audio, file_drop
+from helpers.controller_support import button_for_event, refresh_joysticks, reload_button_preferences
+from helpers.cpu_profiles import PROFILES, apply_profile
+from helpers.menu_sounds import MenuSounds, keyboard_sound
+from helpers.settings_store import load_settings, save_settings
+from helpers.theme import color as theme_color
+from osk import OnScreenKeyboard
+import settings_services as service
+
+
+CATEGORIES = ("Wi-Fi", "Display", "Audio", "Moonlight", "Controller Test", "System & Power")
+RESTART_EXIT = 75
+SETUP_EXIT = 76
+
+
+class SettingsApp:
+    def __init__(self):
+        pygame.init()
+        pygame.joystick.init()
+        self.screen = pygame.display.set_mode((800, 480))
+        pygame.display.set_caption("Slab Zero - Settings")
+        self.font = pygame.font.Font(None, 25)
+        self.small = pygame.font.Font(None, 20)
+        self.title_font = pygame.font.Font(None, 32)
+        self.aero = AeroBackground()
+        self.sounds = MenuSounds()
+        self.clock = pygame.time.Clock()
+        self.joysticks = refresh_joysticks([])
+        self.controller_index = 0
+        self.testing_controller = False
+        self.held_axes = set()
+        self.category = 0
+        self.panel = False
+        self.selected = 0
+        self.scroll = 0
+        self.highlight_y = 75.0
+        self.highlight_panel = False
+        self.osk = None
+        self.osk_target = None
+        self.confirm = None
+        self.running = True
+        self.exit_code = 0
+        self.toast = ""
+        self.toast_until = 0
+        self.worker = ThreadPoolExecutor(max_workers=1)
+        self.future = None
+        self.future_kind = None
+        self.pending_query = None
+        self.networks = []
+        self.ssid = "Loading..."
+        self.ip = "Unavailable"
+        self.wifi_mock = False
+        self.display = {"resolution": "800x480", "rotation": "normal", "scale": "1.0"}
+        self.display_mock = False
+        self.display_ready = False
+        self.volume = None
+        self.muted = False
+        self.bluetooth_devices = []
+        self.bluetooth_mock = False
+        self.file_drop_state = None
+        self.info = service.system_info()
+        self.next_info = time.monotonic() + 3
+        try:
+            self.settings = load_settings()
+            self.settings_error = None
+        except (OSError, ValueError) as error:
+            self.settings = None
+            self.settings_error = str(error)
+            self.notify(f"Cannot load settings: {error}")
+        self.submit("wifi", service.scan_wifi)
+
+    def notify(self, message):
+        self.toast = message
+        self.toast_until = time.monotonic() + 7
+        print(message, file=sys.stderr)
+
+    def submit(self, kind, function, *args):
+        if self.future is not None:
+            self.notify("Please wait for the current operation")
+            return False
+        self.future_kind = kind
+        self.future = self.worker.submit(function, *args)
+        return True
+
+    def poll(self):
+        if self.future is None or not self.future.done():
+            return
+        kind, future = self.future_kind, self.future
+        self.future = None
+        self.future_kind = None
+        try:
+            result = future.result()
+            if kind == "wifi":
+                self.networks, self.ssid, self.ip, self.wifi_mock = result
+            elif kind == "connect":
+                self.notify("Connected; refreshing Wi-Fi")
+                self.submit("wifi", service.scan_wifi)
+            elif kind == "display":
+                self.display, self.display_mock = result
+                self.display_ready = True
+            elif kind == "display_apply":
+                self.display = result
+                self.notify("Display applied and saved")
+            elif kind == "audio_read":
+                self.volume, self.muted = result
+            elif kind == "volume":
+                self.volume = result
+            elif kind == "mute":
+                self.muted = result
+            elif kind == "update":
+                if result:
+                    self.notify("Update applied; restarting launcher")
+                    self.exit_code = RESTART_EXIT
+                    self.running = False
+                else:
+                    self.notify("Already up to date")
+            elif kind == "backup":
+                self.notify(f"Backup saved: {result.name}")
+            elif kind == "cpu_profile":
+                values = copy.deepcopy(self.settings)
+                values["cpu_profile"], message = result
+                if self.save(values):
+                    self.notify(message)
+            elif kind == "bluetooth_scan":
+                self.bluetooth_devices, self.bluetooth_mock = result
+                self.notify("Bluetooth unavailable on desktop" if self.bluetooth_mock
+                            else f"Found {len(self.bluetooth_devices)} audio device(s)")
+            elif kind == "bluetooth_toggle":
+                self.notify("Bluetooth device updated; scanning")
+                self.submit("bluetooth_scan", bluetooth_audio.scan)
+            elif kind in ("file_drop_status", "file_drop_start", "file_drop_stop"):
+                self.file_drop_state = result
+                if kind == "file_drop_start":
+                    self.notify("File drop started; trusted networks only (HTTP)")
+                elif kind == "file_drop_stop":
+                    self.notify("File drop stopped")
+            elif kind == "power":
+                self.notify("Power request sent")
+        except (OSError, ValueError, RuntimeError) as error:
+            self.notify(str(error))
+        if self.pending_query and self.future is None:
+            kind, function = self.pending_query
+            self.pending_query = None
+            self.submit(kind, function)
+
+    def save(self, values):
+        if self.settings is None:
+            self.notify(f"Settings not saved: {self.settings_error}")
+            return False
+        try:
+            save_settings(values)
+        except (OSError, ValueError) as error:
+            self.notify(f"Cannot save settings: {error}")
+            return False
+        self.settings = values
+        reload_button_preferences()
+        return True
+
+    def enter_category(self):
+        self.panel = True
+        self.selected = 0
+        self.scroll = 0
+        queries = {
+            0: ("wifi", service.scan_wifi),
+            1: ("display", service.query_display),
+            2: ("audio_read", service.read_audio),
+            5: ("file_drop_status", file_drop.status),
+        }
+        query = queries.get(self.category)
+        if self.category == 1:
+            self.display_ready = False
+        if query:
+            if self.future is not None:
+                self.pending_query = query if self.future_kind != query[0] else None
+            else:
+                self.pending_query = None
+                self.submit(*query)
+        else:
+            self.pending_query = None
+
+    def rows(self):
+        s = self.settings
+        if self.category == 0:
+            rows = [(f'{n["ssid"]}  {n["signal"]}%  {"Open" if n["security"] in ("", "--") else "Locked"}',
+                     "network", n) for n in self.networks]
+            return rows + [("Refresh networks", "refresh", None)]
+        if self.category == 1:
+            return [(f'Resolution: {self.display["resolution"]}', "resolution", None),
+                    (f'Rotation: {self.display["rotation"]}', "rotation", None),
+                    (f'UI scale: {self.display["scale"]}', "scale", None),
+                    (f'Brightness: {s["brightness"]}%' if s else "Brightness: unavailable", "brightness", None),
+                    (f'Sleep timeout: {s["sleep_timeout"] or "Never"} min' if s else "Sleep: unavailable",
+                     "sleep_timeout", None),
+                    (f'Night Mode: {"On" if s and s["night_mode"] else "Off"}', "night_mode", None),
+                    (f'Night start: {s["night_start"]}' if s else "Night start: unavailable", "night_start", None),
+                    (f'Night end: {s["night_end"]}' if s else "Night end: unavailable", "night_end", None)]
+        if self.category == 2:
+            return [(f'Volume: {self.volume}%' if self.volume is not None else "Volume: unavailable", "volume", None),
+                    (f'Mute: {"On" if self.muted else "Off"}', "mute", None),
+                    ("Test Sound", "test_sound", None),
+                    ("Scan Bluetooth audio", "bluetooth_scan", None)] + [
+                    (f'{device["name"]}  {"Connected" if device["connected"] else "Paired" if device["paired"] else "New"}',
+                     "bluetooth_device", device) for device in self.bluetooth_devices]
+        if self.category == 3:
+            m = s["moonlight"] if s else None
+            return [(f'Host: {m["host"] or "Auto-discover"}' if m else "Host: unavailable", "host", None),
+                    (f'Bitrate: {m["bitrate"]} Mbps' if m else "Bitrate: unavailable", "bitrate", None),
+                    (f'FPS: {m["fps"]}' if m else "FPS: unavailable", "fps", None),
+                    (f'Codec: {m["codec"]}' if m else "Codec: unavailable", "codec", None)]
+        if self.category == 4:
+            count = len(self.joysticks)
+            controller = f"{min(self.controller_index + 1, count)}/{count}" if count else "None"
+            return [(f"Test controller: {controller}", "test_pad", None),
+                    (f'Swap A/B: {"On" if s and s["swap_ab"] else "Off"}', "swap_ab", None),
+                    (f'Deadzone: {s["deadzone"]:.2f}' if s else "Deadzone: unavailable", "deadzone", None)]
+        return [(f'Critical battery: {s["critical_battery"]}%' if s else "Critical battery: unavailable",
+                 "critical_battery", None),
+                (f'Performance: {s["cpu_profile"]}' if s else "Performance: unavailable", "cpu_profile", None),
+                (f'File Drop: {"On" if self.file_drop_state else "Off"}', "file_drop", None),
+                (f'Code: {self.file_drop_state["code"]}' if self.file_drop_state else "File Drop disabled",
+                 "file_drop_info", None),
+                (f'Portal: http://{self.ip if self.ip != "Unavailable" else "slabzero.local"}:8080',
+                 "file_drop_info", None),
+                ("Run Setup Wizard", "setup_wizard", None),
+                ("Check for Updates", "update", None), ("Backup Config", "backup", None), ("Reboot", "reboot", None),
+                ("Safe Shutdown", "shutdown", None)]
+
+    def change(self, key, direction):
+        if key == "test_pad":
+            if self.joysticks:
+                self.controller_index = (self.controller_index + direction) % len(self.joysticks)
+            else:
+                self.notify("No controller detected")
+            return
+        if key in ("resolution", "rotation", "scale"):
+            if not self.display_ready:
+                self.notify("Display information is unavailable; reopen the panel to retry")
+                return
+            choices = {"resolution": service.RESOLUTIONS, "rotation": service.ROTATIONS, "scale": service.SCALES}[key]
+            current = self.display[key]
+            index = choices.index(current) if current in choices else (-1 if direction > 0 else 0)
+            values = dict(self.display, **{key: choices[(index + direction) % len(choices)]})
+            if self.display_mock:
+                self.display = values
+                self.notify("WSL mock display: changes are not applied or saved")
+            else:
+                def apply():
+                    service.apply_display(values)
+                    return values
+                self.submit("display_apply", apply)
+            return
+        if key == "volume":
+            if self.volume is None:
+                self.notify("Audio volume unavailable")
+                return
+            value = max(0, min(100, self.volume + direction * 5))
+            def volume():
+                service.set_audio(volume=value)
+                return value
+            self.submit("volume", volume)
+            return
+        if not self.settings:
+            self.notify(f"Settings unavailable: {self.settings_error}")
+            return
+        if key == "cpu_profile":
+            choices = tuple(PROFILES)
+            selected = choices[(choices.index(self.settings[key]) + direction) % len(choices)]
+            self.submit("cpu_profile", lambda: (selected, apply_profile(selected)))
+            return
+        values = copy.deepcopy(self.settings)
+        m = values["moonlight"]
+        if key == "bitrate":
+            m[key] = max(5, min(30, m[key] + direction))
+        elif key in ("fps", "codec"):
+            choices = (30, 60) if key == "fps" else ("hevc", "h264")
+            m[key] = choices[(choices.index(m[key]) + direction) % len(choices)]
+        elif key in ("swap_ab", "night_mode"):
+            values[key] = not values[key]
+        elif key in ("night_start", "night_end"):
+            hour, minute = map(int, values[key].split(":"))
+            total = (hour * 60 + minute + direction * 30) % (24 * 60)
+            values[key] = f"{total // 60:02d}:{total % 60:02d}"
+        elif key == "deadzone":
+            values[key] = round(max(0.05, min(0.95, values[key] + direction * 0.05)), 2)
+        elif key == "brightness":
+            values[key] = max(10, min(100, values[key] + direction * 5))
+        elif key == "critical_battery":
+            values[key] = max(1, min(20, values[key] + direction))
+        elif key == "sleep_timeout":
+            choices = (0, 1, 2, 5, 10)
+            values[key] = choices[(choices.index(values[key]) + direction) % len(choices)]
+        else:
+            return
+        if self.save(values):
+            if key == "brightness":
+                paths = list(Path("/sys/class/backlight").glob("*"))
+                if paths:
+                    try:
+                        maximum = int((paths[0] / "max_brightness").read_text())
+                        (paths[0] / "brightness").write_text(str(min(maximum, max(5, maximum * values[key] // 100))))
+                    except (OSError, ValueError) as error:
+                        self.notify(f"Brightness saved but could not be applied: {error}")
+                else:
+                    self.notify("Brightness saved; no backlight device available")
+            else:
+                self.notify("Settings saved")
+
+    def activate(self, key, data):
+        if key == "network":
+            if self.wifi_mock:
+                self.notify("WSL mock network cannot be connected")
+            elif data["security"] not in ("", "--"):
+                self.osk = OnScreenKeyboard("Wi-Fi password", secret=True)
+                self.osk_target = ("wifi", data)
+                pygame.key.start_text_input()
+            else:
+                self.submit("connect", service.connect_wifi, data, "")
+        elif key == "refresh":
+            self.submit("wifi", service.scan_wifi)
+        elif key == "host":
+            if self.settings:
+                self.osk = OnScreenKeyboard("Moonlight host IP or hostname", self.settings["moonlight"]["host"])
+                self.osk_target = ("host", None)
+                pygame.key.start_text_input()
+            else:
+                self.notify(f"Settings unavailable: {self.settings_error}")
+        elif key == "mute":
+            if self.volume is None:
+                self.notify("Audio volume unavailable")
+                return
+            value = not self.muted
+            def mute():
+                service.set_audio(mute=value)
+                return value
+            self.submit("mute", mute)
+        elif key == "test_sound":
+            if self.sounds.select:
+                self.sounds.play("select")
+            else:
+                self.notify("Test sound unavailable")
+        elif key == "bluetooth_scan":
+            self.submit("bluetooth_scan", bluetooth_audio.scan)
+        elif key == "bluetooth_device":
+            self.submit("bluetooth_toggle", bluetooth_audio.toggle, data)
+        elif key == "file_drop":
+            if self.file_drop_state:
+                self.submit("file_drop_stop", file_drop.stop)
+            else:
+                self.submit("file_drop_start", file_drop.start)
+        elif key == "setup_wizard":
+            if self.future is not None:
+                self.notify("Please wait for the current operation")
+            else:
+                self.exit_code = SETUP_EXIT
+                self.running = False
+        elif key == "test_pad":
+            self.testing_controller = True
+        elif key in ("swap_ab", "fps", "codec", "night_mode"):
+            self.change(key, 1)
+        elif key == "backup":
+            self.submit("backup", backup_config, ROOT)
+        elif key in ("update", "reboot", "shutdown"):
+            self.confirm = key
+
+    def confirm_action(self):
+        action, self.confirm = self.confirm, None
+        self.sounds.play("select")
+        if action == "update":
+            self.submit("update", service.update_repository)
+        elif action == "reboot":
+            self.sounds.play_wait("shutdown")
+            self.submit("power", service.run, ["sudo", "-A", "reboot"])
+        elif action == "shutdown":
+            self.sounds.play_wait("shutdown")
+            self.submit("power", service.run, ["sudo", "-A", "shutdown", "-h", "now"])
+
+    def action(self, action):
+        if self.testing_controller:
+            if action == "stop_test":
+                self.testing_controller = False
+            return
+        if self.osk:
+            self.sounds.play(keyboard_sound(self.osk, action))
+            result = self.osk.action(action)
+            if result == "done":
+                value = self.osk.value
+                target, data = self.osk_target
+                self.osk = None
+                pygame.key.stop_text_input()
+                if target == "wifi":
+                    self.submit("connect", service.connect_wifi, data, value)
+                else:
+                    settings = copy.deepcopy(self.settings)
+                    settings["moonlight"]["host"] = value.strip()
+                    if self.save(settings):
+                        self.notify("Moonlight host saved")
+            elif result == "cancel":
+                self.osk = None
+                pygame.key.stop_text_input()
+            return
+        if self.confirm:
+            if action == "select":
+                self.confirm_action()
+            elif action == "back":
+                self.confirm = None
+                self.sounds.play("back")
+            return
+        if action == "back":
+            if self.panel:
+                self.panel = False
+            else:
+                if self.future:
+                    self.notify("Please wait for the current operation")
+                    return
+                self.running = False
+            if self.running:
+                self.sounds.play("back")
+        elif not self.panel:
+            if action in ("up", "down"):
+                self.category = (self.category + (-1 if action == "up" else 1)) % len(CATEGORIES)
+                self.sounds.play("move")
+            elif action in ("select", "right"):
+                self.enter_category()
+                self.sounds.play("minor_select")
+        else:
+            rows = self.rows()
+            self.selected = min(self.selected, len(rows) - 1)
+            if action in ("up", "down"):
+                self.selected = (self.selected + (-1 if action == "up" else 1)) % len(rows)
+                self.sounds.play("move")
+            elif action in ("left", "right"):
+                sound = "minor_select" if rows[self.selected][1] in ("cpu_profile", "night_mode", "swap_ab") else "move"
+                self.sounds.play(sound)
+                self.change(rows[self.selected][1], -1 if action == "left" else 1)
+            elif action == "select":
+                key = rows[self.selected][1]
+                if key != "test_sound":
+                    self.sounds.play("select" if key == "backup" else "minor_select")
+                self.activate(*rows[self.selected][1:])
+
+    def event_action(self, event):
+        if self.testing_controller:
+            if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+                return "stop_test"
+            if event.type == pygame.JOYBUTTONDOWN and button_for_event(event, self.joysticks) == 7:
+                return "stop_test"
+            return None
+        if event.type == pygame.KEYDOWN:
+            if self.osk and event.key == pygame.K_BACKSPACE:
+                self.osk.value = self.osk.value[:-1]
+                self.sounds.play("back")
+                return None
+            return {pygame.K_UP: "up", pygame.K_DOWN: "down", pygame.K_LEFT: "left",
+                    pygame.K_RIGHT: "right", pygame.K_RETURN: "select", pygame.K_KP_ENTER: "select",
+                    pygame.K_ESCAPE: "back"}.get(event.key)
+        if event.type == pygame.JOYBUTTONDOWN:
+            return {0: "select", 1: "back", 8: "up", 9: "down", 10: "left", 11: "right"}.get(
+                button_for_event(event, self.joysticks))
+        if event.type == pygame.JOYHATMOTION:
+            x, y = event.value
+            return ("right" if x > 0 else "left") if x else ("up" if y > 0 else "down") if y else None
+        if event.type == pygame.JOYAXISMOTION and event.axis in (0, 1):
+            axis = (getattr(event, "instance_id", 0), event.axis)
+            if abs(event.value) < 0.4:
+                self.held_axes.discard(axis)
+            elif abs(event.value) > 0.6 and axis not in self.held_axes:
+                self.held_axes.add(axis)
+                return (("right" if event.value > 0 else "left") if event.axis == 0
+                        else ("down" if event.value > 0 else "up"))
+        return None
+
+    def draw(self):
+        self.aero.draw(self.screen, night=night_active(self.settings or {}))
+        draw_header(self.screen, "Settings", self.title_font,
+                    "D-pad: navigate   A: select   B: back", self.small)
+        for i, category in enumerate(CATEGORIES):
+            rect = pygame.Rect(15, 75 + i * 58, 220, 49)
+            draw_glass_row(self.screen, rect)
+            color = theme_color("text") if self.category == i else theme_color("text_muted")
+            self.screen.blit(self.font.render(category, True, color), (28, rect.y + 14))
+        draw_glass_row(self.screen, (247, 75, 538, 354))
+        y = 88
+        if self.category == 0:
+            label = f"SSID: {self.ssid}   IP: {self.ip}" + (" [MOCK]" if self.wifi_mock else "")
+            self.text(label, 263, y, 505, self.small)
+            y += 30
+        elif self.category == 5:
+            temp, ram, disk, arch = self.info
+            self.text(f"CPU: {temp}  RAM: {ram}", 263, y, 505, self.small)
+            self.text(f"Disk: {disk}  Architecture: {arch}", 263, y + 22, 505, self.small)
+            y += 55
+        rows = self.rows()
+        self.selected = min(self.selected, len(rows) - 1)
+        visible = max(1, (429 - y - 43) // 48 + 1)
+        if self.category == 4:
+            visible = min(visible, 3)
+        previous_scroll = self.scroll
+        self.scroll = max(0, min(self.scroll, self.selected, len(rows) - visible))
+        if self.selected >= self.scroll + visible:
+            self.scroll = self.selected - visible + 1
+        overflow = len(rows) > visible
+        row_width = 490 if overflow else 510
+        target_y = y + (self.selected - self.scroll) * 48 if self.panel else 75 + self.category * 58
+        if self.highlight_panel != self.panel or self.scroll != previous_scroll:
+            self.highlight_y = float(target_y)
+            self.highlight_panel = self.panel
+        self.highlight_y += (target_y - self.highlight_y) * 0.3
+        highlight = pygame.Rect(260 if self.panel else 15, round(self.highlight_y),
+                                row_width if self.panel else 220, 43 if self.panel else 49)
+        draw_glass_row(self.screen, highlight, True)
+        for i, (label, _, _) in enumerate(rows[self.scroll:self.scroll + visible]):
+            rect = pygame.Rect(260, y + i * 48, row_width, 43)
+            if not self.panel or self.scroll + i != self.selected:
+                draw_glass_row(self.screen, rect)
+            self.text(label, rect.x + 14, rect.y + 11, row_width - 30, self.font)
+        if overflow:
+            self.draw_scrollbar(y, visible, len(rows))
+        if self.category == 4:
+            self.draw_controller(y + 150)
+        if self.testing_controller:
+            self.text("Test mode: press any buttons or move sticks; Start/Esc exits", 20, 447, 760, self.small)
+        elif self.toast and time.monotonic() < self.toast_until:
+            self.text(self.toast, 20, 447, 760, self.small)
+        elif self.future:
+            self.text("Working...", 20, 447, 760, self.small)
+        if self.osk:
+            self.osk.draw(self.screen, self.font, self.small)
+        if self.confirm:
+            shade = pygame.Surface((800, 480), pygame.SRCALPHA)
+            shade.fill(theme_color("text_on_accent", 185))
+            self.screen.blit(shade, (0, 0))
+            draw_glass_row(self.screen, (145, 165, 510, 150), True)
+            self.text(f'Confirm {self.confirm}?', 180, 193, 440, self.title_font)
+            self.text("A: confirm     B: cancel", 180, 250, 440, self.font)
+        pygame.display.flip()
+
+    def draw_scrollbar(self, y, visible, count):
+        x = 765
+        top = y + 3
+        bottom = y + (visible - 1) * 48 + 40
+        up = theme_color("accent") if self.scroll else theme_color("accent_dim")
+        down = theme_color("accent") if self.scroll + visible < count else theme_color("accent_dim")
+        pygame.draw.polygon(self.screen, up, ((x, top), (x - 5, top + 7), (x + 5, top + 7)))
+        pygame.draw.polygon(self.screen, down, ((x, bottom), (x - 5, bottom - 7), (x + 5, bottom - 7)))
+        track = pygame.Rect(x - 2, top + 11, 4, bottom - top - 22)
+        pygame.draw.rect(self.screen, theme_color("accent_dim"), track, border_radius=2)
+        height = max(12, round(track.height * visible / count))
+        position = round((track.height - height) * self.scroll / (count - visible))
+        thumb = pygame.Rect(track.x, track.y + position, track.width, height)
+        pygame.draw.rect(self.screen, theme_color("accent"), thumb, border_radius=2)
+
+    def text(self, value, x, y, width, font):
+        value = str(value)
+        while value and font.size(value)[0] > width:
+            value = value[:-1]
+        self.screen.blit(font.render(value, True, theme_color("text")), (x, y))
+
+    def draw_controller(self, y):
+        if not self.joysticks:
+            self.text("No controller detected", 275, y, 470, self.font)
+            return
+        self.controller_index %= len(self.joysticks)
+        joy = self.joysticks[self.controller_index]
+        self.text(joy.get_name(), 275, y, 470, self.small)
+        for stick, x in enumerate((305, 390)):
+            axes = (stick * 2, stick * 2 + 1)
+            ax = joy.get_axis(axes[0]) if joy.get_numaxes() > axes[0] else 0
+            ay = joy.get_axis(axes[1]) if joy.get_numaxes() > axes[1] else 0
+            pygame.draw.circle(self.screen, theme_color("border"), (x, y + 80), 30, 2)
+            pygame.draw.circle(self.screen, theme_color("accent"), (x + int(ax * 27), y + 80 + int(ay * 27)), 6)
+            self.text(f'{("L", "R")[stick]} {ax:+.1f} {ay:+.1f}', x - 36, y + 116, 80, self.small)
+        for index in range(min(12, joy.get_numbuttons())):
+            x = 475 + index % 6 * 46
+            by = y + 50 + index // 6 * 48
+            color = theme_color("accent_alt") if joy.get_button(index) else theme_color("accent_dim")
+            pygame.draw.circle(self.screen, color, (x, by), 18)
+            text = self.small.render(str(index), True, theme_color("text"))
+            self.screen.blit(text, text.get_rect(center=(x, by)))
+
+    def run(self):
+        try:
+            while self.running:
+                self.clock.tick(60)
+                self.poll()
+                if time.monotonic() >= self.next_info:
+                    self.info = service.system_info()
+                    self.next_info = time.monotonic() + 3
+                events = pygame.event.get()
+                self.joysticks = refresh_joysticks(self.joysticks, events)
+                for event in events:
+                    if event.type == pygame.QUIT:
+                        if self.future:
+                            self.notify("Please wait for the current operation")
+                        else:
+                            self.running = False
+                    elif self.osk and event.type == pygame.TEXTINPUT:
+                        self.osk.text(event.text)
+                        self.sounds.play("minor_select")
+                    else:
+                        action = self.event_action(event)
+                        if action:
+                            self.action(action)
+                self.draw()
+        finally:
+            self.worker.shutdown(wait=False, cancel_futures=True)
+            self.sounds.exit()
+            pygame.quit()
+        return self.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(SettingsApp().run())

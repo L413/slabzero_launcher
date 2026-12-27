@@ -1,4 +1,6 @@
 from pathlib import Path
+from collections import deque
+import time
 
 
 def _read_text(path):
@@ -51,9 +53,38 @@ def read_battery(power_supply_dir="/sys/class/power_supply"):
                     if remaining is not None and remaining >= 0 and rate:
                         seconds = int(remaining * 3600 / abs(rate))
                         break
+        voltage = _read_number(supply / "voltage_now")
         return {"percent": percent, "status": status, "runtime_seconds": seconds,
+                "voltage_uv": voltage if voltage and voltage > 0 else None,
                 "external_power": external_power}
     return None
+
+
+class DischargeEstimator:
+    """Estimate runtime from observed SOC loss; never extrapolate charging samples."""
+
+    def __init__(self, window_seconds=3600, minimum_seconds=60):
+        self.samples = deque()
+        self.window_seconds = window_seconds
+        self.minimum_seconds = minimum_seconds
+
+    def update(self, battery, now=None):
+        now = time.monotonic() if now is None else now
+        if (battery is None or battery["external_power"]
+                or battery["status"].lower() != "discharging"):
+            self.samples.clear()
+            return None
+        percent = battery["percent"]
+        if self.samples and (now <= self.samples[-1][0] or percent > self.samples[-1][1]):
+            self.samples.clear()
+        self.samples.append((now, percent))
+        while len(self.samples) > 1 and now - self.samples[1][0] >= self.window_seconds:
+            self.samples.popleft()
+        elapsed = now - self.samples[0][0]
+        lost = self.samples[0][1] - percent
+        if elapsed < self.minimum_seconds or lost <= 0:
+            return None
+        return int(percent * elapsed / lost)
 
 
 def is_low_battery(battery, threshold=15):

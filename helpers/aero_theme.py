@@ -1,7 +1,24 @@
 import math
 import random
+from datetime import datetime
 
 import pygame
+from helpers.theme import color as theme_color
+
+
+def night_active(settings, now=None):
+    if not settings.get("night_mode", False):
+        return False
+    now = now or datetime.now()
+    current = now.hour * 60 + now.minute
+    start = settings.get("night_start", "22:00")
+    end = settings.get("night_end", "07:00")
+    try:
+        start = int(start[:2]) * 60 + int(start[3:])
+        end = int(end[:2]) * 60 + int(end[3:])
+    except (ValueError, TypeError):
+        return False
+    return start <= current < end if start < end else current >= start or current < end
 
 
 class AeroBackground:
@@ -9,33 +26,40 @@ class AeroBackground:
         self.width = width
         self.height = height
         self.background = pygame.Surface((width, height))
-        top, bottom = (15, 70, 122), (9, 94, 103)
+        top, bottom = theme_color("gradient_top"), theme_color("gradient_bottom")
         for y in range(height):
             blend = y / height
             color = tuple(int(a * (1 - blend) + b * blend) for a, b in zip(top, bottom))
             pygame.draw.line(self.background, color, (0, y), (width, y))
 
         atmosphere = pygame.Surface((width, height), pygame.SRCALPHA)
-        pygame.draw.ellipse(atmosphere, (150, 233, 255, 18), (-180, -250, 1000, 480))
-        pygame.draw.ellipse(atmosphere, (122, 240, 216, 15), (130, 300, 900, 360))
+        pygame.draw.ellipse(atmosphere, theme_color("glass", 18), (-180, -250, 1000, 480))
+        pygame.draw.ellipse(atmosphere, theme_color("accent_alt", 15), (130, 300, 900, 360))
         self.background.blit(atmosphere, (0, 0))
         self.base_background = self.background.copy()
+        self.night_background = self.base_background.copy()
+        night = pygame.Surface((width, height), pygame.SRCALPHA)
+        for y in range(height):
+            alpha = int(125 * (1 - y / height))
+            pygame.draw.line(night, theme_color("night_tint", alpha), (0, y), (width, y))
+        self.night_background.blit(night, (0, 0))
         static_waves = pygame.Surface((width, height), pygame.SRCALPHA)
         for offset in range(3):
             points = [(x, int(350 + offset * 14 + 24 * math.sin(x / 180 + offset * 0.6)))
                       for x in range(0, width + 1, 8)]
-            pygame.draw.lines(static_waves, (185, 250, 255, 25 - offset * 5), False, points, 2)
+            pygame.draw.lines(static_waves, theme_color("glass", 25 - offset * 5), False, points, 2)
         self.background.blit(static_waves, (0, 0))
         self.wave_layer = pygame.Surface((width, height), pygame.SRCALPHA)
 
         self.bubbles = []
+        self.charging_bubbles = []
         for _ in range(30):
             radius = random.randint(5, 20)
             image = pygame.Surface((radius * 2 + 2, radius * 2 + 2), pygame.SRCALPHA)
             center = (radius + 1, radius + 1)
-            pygame.draw.circle(image, (183, 238, 255, 18), center, radius)
-            pygame.draw.circle(image, (221, 252, 255, 115), center, radius, 1)
-            pygame.draw.arc(image, (255, 255, 255, 190),
+            pygame.draw.circle(image, theme_color("accent_alt", 18), center, radius)
+            pygame.draw.circle(image, theme_color("glass", 115), center, radius, 1)
+            pygame.draw.arc(image, theme_color("specular", 190),
                             (4, 4, radius * 2 - 6, radius * 2 - 6), 0.9, 2.4, 2)
             self.bubbles.append({
                 "x": random.uniform(0, width), "y": random.uniform(0, height),
@@ -43,14 +67,14 @@ class AeroBackground:
                 "vx": 0.0, "vy": 0.0, "image": image,
             })
 
-    def draw(self, surface, delta_x=0, delta_y=0):
-        surface.blit(self.base_background, (0, 0))
-        self.wave_layer.fill((0, 0, 0, 0))
+    def draw(self, surface, delta_x=0, delta_y=0, charging=False, night=False):
+        surface.blit(self.night_background if night else self.base_background, (0, 0))
+        self.wave_layer.fill(theme_color("transparent"))
         phase = pygame.time.get_ticks() * 0.00065
         for offset in range(3):
             points = [(x, int(350 + offset * 14 + 24 * math.sin(x / 180 + offset * 0.6 - phase)))
                       for x in range(0, self.width + 1, 8)]
-            pygame.draw.lines(self.wave_layer, (185, 250, 255, 25 - offset * 5), False, points, 2)
+            pygame.draw.lines(self.wave_layer, theme_color("glass", 25 - offset * 5), False, points, 2)
         surface.blit(self.wave_layer, (0, 0))
 
         for bubble in self.bubbles:
@@ -73,23 +97,35 @@ class AeroBackground:
                 bubble["x"] = -radius
             surface.blit(bubble["image"], (int(bubble["x"] - radius), int(bubble["y"] - radius)))
 
+        if charging and len(self.charging_bubbles) < 20 and random.random() < 0.12:
+            self.charging_bubbles.append([random.randrange(self.width), self.height + 8,
+                                          random.randint(3, 7), random.uniform(0.7, 1.5)])
+        for bubble in self.charging_bubbles[:]:
+            bubble[1] -= bubble[3]
+            if bubble[1] < -bubble[2]:
+                self.charging_bubbles.remove(bubble)
+                continue
+            x, y, radius, _ = bubble
+            pygame.draw.circle(surface, theme_color("charge_bubble"), (int(x), int(y)), radius, 1)
+            pygame.draw.circle(surface, theme_color("charge_specular"), (int(x - radius / 3), int(y - radius / 3)), 1)
+
 
 def draw_header(surface, title, title_font, hint, hint_font):
     width = surface.get_width()
     header = pygame.Surface((width, 60), pygame.SRCALPHA)
-    header.fill((9, 41, 75, 120))
+    header.fill(theme_color("surface", 120))
     surface.blit(header, (0, 0))
-    pygame.draw.line(surface, (106, 183, 205), (20, 59), (width - 20, 59))
-    surface.blit(title_font.render(title, True, (240, 252, 255)), (24, 15))
-    text = hint_font.render(hint, True, (195, 234, 243))
+    pygame.draw.line(surface, theme_color("border"), (20, 59), (width - 20, 59))
+    surface.blit(title_font.render(title, True, theme_color("text")), (24, 15))
+    text = hint_font.render(hint, True, theme_color("text_muted"))
     surface.blit(text, (width - text.get_width() - 24, 22))
 
 
 def draw_glass_row(surface, rect, selected=False):
     rect = pygame.Rect(rect)
     panel = pygame.Surface(rect.size, pygame.SRCALPHA)
-    color = (150, 229, 244, 110) if selected else (8, 48, 77, 130)
-    border = (217, 252, 255, 210) if selected else (127, 207, 225, 85)
+    color = theme_color("accent", 110) if selected else theme_color("surface_light", 130)
+    border = theme_color("glass", 210) if selected else theme_color("border", 85)
     pygame.draw.rect(panel, color, panel.get_rect(), border_radius=18)
     pygame.draw.rect(panel, border, panel.get_rect(), width=1, border_radius=18)
     surface.blit(panel, rect)

@@ -1,5 +1,19 @@
 {
   "brightness": 75,
-  "sleep_timeout": 5,
-  "deadzone": 0.5
+  "sleep_timeout": 2,
+  "deadzone": 0.5,
+  "swap_ab": false,
+  "night_mode": false,
+  "night_start": "22:00",
+  "night_end": "07:00",
+  "critical_battery": 3,
+  "cpu_profile": "Balanced",
+  "setup_completed": true,
+  "default_app": "",
+  "moonlight": {
+    "host": "",
+    "bitrate": 10,
+    "fps": 60,
+    "codec": "hevc"
+  }
 }

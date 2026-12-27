@@ -280,7 +280,7 @@ class GalleryTests(unittest.TestCase):
                                     cwd=root, capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('"step": 9', result.stdout)
-            self.assertIn('"sounds": ["move", "select", "move", "back", "move", "select", "move", "move", "exit"]',
+            self.assertIn('"sounds": ["move", "minor_select", "move", "back", "move", "minor_select", "move", "move", "exit"]',
                           result.stdout)
             self.assertIn("Cannot open 20261202-3.png", result.stderr)
             self.assertEqual((screenshots / "20261202-1.png").read_bytes(), before)
@@ -321,7 +321,7 @@ class GalleryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             self.prepare(root)
-            shutil.copyfile(ROOT / "launcher.py", root / "launcher.py")
+            shutil.copyfile(ROOT / "src" / "launcher.py", root / "launcher.py")
             shutil.copyfile(ROOT / "content" / "System" / "gallery" / "app.json",
                             root / "content" / "System" / "gallery" / "app.json")
             result = subprocess.run([sys.executable, "-B", "-c", LAUNCHER_DRIVER, str(root)],
@@ -334,7 +334,7 @@ class GalleryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             self.prepare(root)
-            shutil.copyfile(ROOT / "launcher.py", root / "launcher.py")
+            shutil.copyfile(ROOT / "src" / "launcher.py", root / "launcher.py")
             result = subprocess.run([sys.executable, "-B", "-c", NO_SYSTEM_OVERLAY_DRIVER, str(root)],
                                     cwd=root, capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

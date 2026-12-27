@@ -1,15 +1,168 @@
-# Running on WSL
+# SlabZero Launcher
 
-On Windows, double-click `open-wsl.cmd` to open a Debian WSL terminal.
+## Debian 12 ARM64 setup
 
-If running from VS Code connected to WSL, run `open-wsl.sh` instead; it opens
+On a minimal Debian 12 ARM64 installation for the Radxa Zero 3W, log in as the
+user who should own the launcher. Git, network access, systemd, and sudo access
+are required. NetworkManager will be installed for Wi-Fi configuration; check
+your existing network setup before installing it on a remotely managed device.
+Run:
+
+```sh
+git clone https://github.com/L413/slabzero_launcher.git && cd slabzero_launcher && ./install.sh
+```
+
+Reboot after installation. The script installs Sway, Python/pygame, Java, audio
+tools, build dependencies and Moonlight Embedded; configures 50% RAM zram swap;
+and starts the launcher in Sway on TTY1. It adds the user to Debian's `video`
+group for access to the default seatd socket.
+It backs up an existing Sway config and getty override before replacing them.
+Re-running the script preserves the autostart block and skips an already-built
+Moonlight version.
+
+**Physical access warning:** TTY1 automatically logs in as the installing user
+without a password. Other TTYs retain their normal login behavior. To disable
+this, remove `/etc/systemd/system/getty@tty1.service.d/autologin.conf` (or
+restore the backed-up override), then run `sudo systemctl daemon-reload`.
+Removing the marked SlabZero block from `~/.bash_profile` disables the
+automatic Sway start. The script does not restart the currently active getty.
+Changing zram settings restarts its service and may temporarily disable swap.
+
+To opt into disabling the enabled `cups` and `ModemManager` services for
+future boots, run `./install.sh --optimize-boot`. This can disable printing
+or cellular modems. The script records which services it disabled; restore
+them with `./install.sh --restore-boot-services`. Neither option stops a
+service immediately. These steps do not guarantee a particular boot time.
+
+### Games
+
+The launcher reads per-app `app.json` manifests under `content/Games/` and
+includes entries for PokeMMO and Moonlight. Install the official Linux PokeMMO
+client separately at `~/PokeMMO/PokeMMO.sh` and provide its required game files
+according to the client instructions. Set `POKEMMO_DIR` before starting Sway
+to use another directory. Client and game files are not included.
+
+Press Super+Enter to open a terminal in Sway. Pair Moonlight Embedded with a
+Sunshine or GameStream host:
+`moonlight pair <host-ip>`. Approve the PIN on the host. The launcher entry
+uses the default streamed app. Set the host, bitrate, FPS and codec under
+**Settings > Moonlight**; a blank host uses discovery. To change the streamed
+app, adjust the command in `src/moonlight.py`.
+
+The installer builds the upstream Rockchip MPP backend when the relevant
+development package and libraries are available. If they are unavailable, it
+reports this and builds the SDL software backend instead. The launcher entry
+uses SDL because Moonlight's Rockchip backend uses direct DRM, which cannot
+share the display with Sway; hardware decoding is therefore **not** used by
+that entry. The direct-DRM `-platform rk` backend requires a compatible
+Rockchip kernel/userspace and a separate session with Sway stopped. Actual
+PokeMMO and Moonlight compatibility depends on the device's graphics drivers.
+
+Place `preview.mp4`, `preview.gif` (animated), or `preview.png` in an app's
+folder to show it behind the carousel. MP4 clips start after 5 seconds of focus;
+GIF/PNG previews appear after 1.5 seconds. MP4 takes precedence and may be up
+to 80 seconds long; longer or unreadable clips fall
+back to the normal background. Clips have black bars where needed, and their
+audio plays at half volume, crossfading with launcher music. The preview fades
+out when focus changes. Silent clips leave the music playing.
+Video is decoded using PyAV (`python3-av`) and displayed at up to 10 FPS.
+Low-resolution clips reduce CPU use. GIF/PNG decoding uses Pillow
+(`python3-pil`); files over 16 MiB, dimensions over 2048 pixels, and frames
+after the first 90 are not used.
+
+### Settings
+
+Open the **Settings** tile under System. Use the D-pad or arrow keys to select a
+category, A/Enter to enter or select, left/right to adjust a value, and B/Esc
+to return to the sidebar or launcher. Long lists show a scrollbar and arrows;
+move up or down to reveal more options. The on-screen keyboard also accepts
+physical keyboard input; its password field is masked. Wi-Fi connections use
+NetworkManager (`nmcli`); WSL without `nmcli` shows clearly labeled sample
+networks that cannot be connected. NetworkManager must manage the Wi-Fi device
+and the logged-in user must have permission to change network settings.
+
+Display changes are applied to all Sway outputs and written to
+`~/.config/sway/config.d/display.conf` only after Sway accepts them. Restart
+Sway after rerunning the installer so the new config include is loaded. On
+WSL without a Sway session the sample display is not applied or persisted.
+Audio uses ALSA Master, falling back to PipeWire `wpctl` when needed.
+Controller Test includes deadzone and a persistent A/B swap used by the
+launcher and shared system-app controls. Select **Test controller** to test
+all buttons without activating settings; press Start or Esc to leave test mode.
+Use left/right on that row to choose a connected controller. Brightness and sleep settings are
+retained; applying brightness requires write access to the backlight device.
+
+On a Radxa Zero 3, the setup wizard appears automatically until completed.
+It can also be reopened through **System & Power > Run Setup Wizard**. Connect
+or skip Wi-Fi, check the stick and adjust its deadzone, then select favorites
+and optionally set a default focused app. Changes are saved on completion.
+
+**Audio > Scan Bluetooth audio** lists detected audio devices; select a device
+to pair/connect or disconnect it. BlueZ, `bluetoothctl`, an enabled adapter,
+and any required pairing authorization must be available. Non-Radxa desktops
+show an unavailable stub.
+
+**System & Power > Performance** selects Battery Saver (`powersave`), Balanced
+(`schedutil`, or `ondemand` if unavailable), or Turbo (`performance`). The
+user needs permission to write each CPU policy's `scaling_governor`; an
+unsupported governor or permission failure is reported. The saved selection is
+reapplied at launcher startup. On non-Radxa desktops it is saved without
+changing the host CPU. Governors do not guarantee particular clock frequencies.
+
+**System & Power > File Drop** starts or stops a separate local server on port
+8080 which remains running after leaving Settings. Open the displayed device
+IP (or `http://slabzero.local:8080` where mDNS is configured), enter the code
+shown in Settings, and drop files into the page. Files are saved without
+overwriting into `uploads/`; they are not installed or applied automatically.
+Uploads are limited to 512 MiB each. **Use only a trusted network:** HTTP does
+not encrypt the access code or files. Stop the service when finished. Its
+private state and diagnostic log are in `$XDG_RUNTIME_DIR/slabzero/` (or
+`~/.cache/slabzero/` if that variable is unset).
+
+Theme colors for the launcher, overlays, background and Settings live in
+`helpers/theme.json`. Edit its named RGB/RGBA arrays and restart the launcher
+and Settings to apply changes. All named keys are required.
+
+Settings are stored in `config/settings_config.json`. Update checks run
+`git pull --ff-only`, then restart the launcher when a commit changes. Git refuses changes
+that would overwrite conflicting local files; commit or back up local changes
+before updating.
+Generated Python caches, captured screenshots, uploads and config backups are
+ignored for new Git additions. Files already tracked remain tracked and can
+still cause update conflicts, including device-local settings and game state.
+Power actions require confirmation and noninteractive sudo authorization (or
+a configured sudo askpass helper); failures are displayed. Wi-Fi passwords
+are passed to `nmcli` as command arguments and may be visible to local users
+while connecting.
+
+### Project layout
+
+```text
+launcher.py             compatibility entry point
+compositor_launcher.py  Sway session/overlay entry point
+src/                    launcher UI
+helpers/                shared UI, controller, audio, and compositor modules
+assets/                 branding and sound effects
+config/                 app state and Sway configuration
+content/                games, system apps, and their app.json manifests
+scripts/                startup, app, update, and release utilities
+tests/                  automated tests
+screenshots/            captured images
+install.sh              Debian 12 ARM64 setup
+```
+
+## Running on WSL
+
+On Windows, double-click `scripts/open-wsl.cmd` to open a Debian WSL terminal.
+
+If running from VS Code connected to WSL, run `bash scripts/open-wsl.sh` instead; it opens
 another WSL terminal using Windows Terminal. A `.cmd` file is a Windows batch
 file and cannot be run as a Linux command.
 
 Neither file launches the application. In the terminal, start it yourself:
 
 ```sh
-cd ~/slabzero-launcher
+cd ~/slabzero_launcher
 python3 launcher.py
 ```
 
@@ -25,7 +178,8 @@ matching windows appear at once, the helper reports an error instead of guessing
 On other Wayland desktops, window placement is controlled by the desktop
 compositor; the plain desktop launcher requests centering where SDL supports it.
 
-The launcher uses WSL's audio output. If audio
+The launcher uses WSL's audio output with a larger mixer buffer to reduce
+startup crackling; this may add a little sound latency. If audio
 is unavailable, it reports the error and continues without sound. Check that
 WSLg audio is working if sound is needed. To explicitly run without sound:
 
@@ -53,7 +207,7 @@ Replace `<busid>` with the controller's bus ID. Attaching gives WSL control of
 the USB device, so Windows cannot use it until it is detached with
 `usbipd detach --busid <busid>` or unplugged. A controller may also need a
 Linux driver or input-device permissions. Check `ls -l /dev/input` in WSL,
-then open Controller Calibration in the launcher to test it. If no input
+then open Settings > Controller Test in the launcher to test it. If no input
 device appears, check the USB attachment and Linux driver before troubleshooting
 the launcher. These USB steps do not describe Bluetooth controller passthrough.
 Some WSL kernels omit the dedicated DualSense (`hid-playstation`) driver; if
@@ -67,6 +221,8 @@ and Circle goes back. Unmapped gamepads use their raw button numbers.
 No controller is needed for launcher menus: use the arrow keys to navigate,
 Enter to select, and Escape to go back. Click the launcher window first if it
 does not respond to the keyboard.
+Back on the home screen does nothing; use the explicit power or exit actions
+when you want to leave the launcher.
 
 ## Game overlay (experimental)
 
@@ -110,32 +266,52 @@ are not muted to avoid changing other applications' audio settings; the
 launcher reports an error instead. Newly created streams are checked while
 the game is in the background, so they may briefly play before being muted.
 
-Optional overlay sounds can be added to `sfx/` as `.wav`, `.mp3`, or `.ogg`:
-`overlay_open`, `submenu_open`, `back`, `screenshot`, `volume`,
-`close_confirm`, `game_close`, and `return_home`. When a file is absent,
-the launcher uses the existing select or move sound instead.
-Screenshots use the `capture` volume setting; the older `capture` sound name
-still works if `screenshot` is absent.
+The Frutiger Aero pack in `assets/sfx/` contains ten WAV sounds. Each sound,
+including background music, prefers `.wav`, then falls back to `.mp3` or `.ogg`.
+Minor sounds accompany secondary actions; most major confirmations use `select`.
+Returning to the launcher or a game, closing a game, returning from an app, or
+waking the screensaver uses `resume` without an additional select or exit sound.
+Capture a
+screenshot through the overlay or with Print Screen in the compositor.
 
-For quieter secondary actions, add `minor_select.wav` (or `.mp3`) and
-`minor_back.wav` (or `.mp3`) to `sfx/`. Opening an app's options menu uses
-`minor_select`; starting the game uses the main `select` sound. The minor
-sounds also play for secondary selections and going back, including resuming
-from the overlay. Without them, the existing select, back, move, or resume
-sounds are used instead.
+Edit `config/audio_mixer.json` to adjust individual levels in the `launcher`
+and `system_apps` sections, from `0` (mute) to `1` (full volume). The balanced
+defaults keep `move` slightly quieter and music beneath the UI effects; the
+quieter screenshot recording uses a higher mixer gain to balance it.
+Restart the launcher and reopen system apps after editing. Missing or invalid
+values use defaults; invalid values are reported in the terminal. These levels
+do not change the system volume.
 
-Edit `config/audio_mixer.json` to adjust individual sound volumes. The
-`launcher` and `system_apps` sections are separate; values range from `0`
-(mute) to `1` (full volume). If a sound file is missing, its fallback sound
-uses the fallback's volume. Restart the launcher and reopen system apps after
-editing. Invalid values are reported in the terminal and use defaults. This
-file does not change background music or the system volume.
+`startup.wav` plays during normal boot; `superstartup.wav` replaces it for the
+first Setup Wizard boot, the restart after an in-app Git update, or when
+`"superstartup": true` is set in `config/settings_config.json`. If unavailable,
+the normal startup sound is used. Music starts when the home screen appears and
+pauses while a game runs. Startup and shutdown transitions wait for their sounds.
 
-The included `sfx/startup.wav` and `sfx/shutdown.wav` play during launcher
-transitions. Music starts once the home screen appears. You can replace these
-files; to use MP3 instead, remove the corresponding WAV and name the MP3
-`startup.mp3` or `shutdown.mp3`. Longer sounds extend the transition so they
-can finish.
+On the home screen, connected charging power adds bright bubbles and a pulsing
+battery glow. After three minutes without input, a bubble-and-clock screensaver
+fades in; the configured sleep timeout can blank the screen sooner. Press a
+button to wake it. The startup animation does not replace the startup sound.
+
+Settings > Display offers a scheduled Night Mode. Enable it and adjust its
+24-hour start and end times with left/right in 30-minute increments; equal times
+mean all day. Settings > System & Power sets the critical battery threshold
+(default 3%). The home screen asks before shutting down and defaults to dismiss;
+the warning re-arms when the battery recovers or external power is connected.
+The optional runtime estimate uses the kernel's battery estimate when available,
+otherwise observed SOC discharge over time; it is unavailable until sufficient
+discharge is observed and is only an approximation. The battery gauge must be
+exposed through Linux's power_supply interface.
+
+System & Power also provides Backup Config, which saves configuration files
+and game save folders as a timestamped ZIP under `backups/`. Review and protect
+these archives: configuration and saves can contain private information.
+Check for Updates uses a fast-forward-only Git pull and restarts the launcher
+only when the repository's commit changes. In a Sway session the launcher is
+automatically restarted after a crash, with backoff; a clean exit ends Sway.
+The warning also interrupts launcher-managed Sway games and overlays. Standalone
+system apps launched synchronously outside the launcher are not monitored
+while their process owns the display.
 
 This is an experimental 800x480 Sway session, not a universal desktop overlay:
 only games launched from this session can be managed. Games need a compatible
@@ -158,6 +334,6 @@ passes a relative save path to games that support that option.
 Close running games before opening other system apps or exiting normally. A
 game may also receive the controller's Create button while the overlay opens.
 
-`python3 overlay_test.py` remains a separate keyboard-only overlay prototype.
+`python3 scripts/overlay_test.py` remains a separate keyboard-only overlay prototype.
 
 Shared Python modules are in `helpers/`; run the launcher from the project root.

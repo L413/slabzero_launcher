@@ -1,0 +1,539 @@
+import os
+from pathlib import Path
+import subprocess
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import Mock, call, patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+import pygame
+import moonlight
+import settings_app
+import settings_services as service
+from src.setup_wizard import SetupWizard
+from helpers import bluetooth_audio, controller_support, file_drop
+from helpers.backup import backup_config
+from helpers.cpu_profiles import apply_profile
+from helpers.settings_store import load_settings, save_settings
+from osk import OnScreenKeyboard
+
+
+class SettingsServicesTests(unittest.TestCase):
+    def test_bluetooth_lists_audio_and_connects_or_disconnects(self):
+        with patch.object(bluetooth_audio, "command", side_effect=[
+                "", "Device AA:BB:CC:DD:EE:FF Earbuds\nDevice 00:11:22:33:44:55 Mouse",
+                "Icon: audio-headset\nPaired: yes\nConnected: no", "Icon: input-mouse"]):
+            devices, mock = bluetooth_audio.scan(on_device=True)
+        self.assertFalse(mock)
+        self.assertEqual(len(devices), 1)
+        with patch.object(bluetooth_audio, "command") as command:
+            bluetooth_audio.toggle(devices[0], on_device=True)
+            self.assertEqual(command.call_args.args[-2:], ("connect", "AA:BB:CC:DD:EE:FF"))
+            devices[0]["connected"] = True
+            bluetooth_audio.toggle(devices[0], on_device=True)
+            self.assertEqual(command.call_args.args[0], "disconnect")
+        self.assertEqual(bluetooth_audio.scan(on_device=False), ([], True))
+
+    def test_setup_wizard_saves_deadzone_favorites_and_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = root / "settings.json"
+            library = root / "library.json"
+            game = {"name": "Game", "dir": str(root / "game"), "exec": "game", "category": "Games"}
+            with patch("src.setup_wizard.service.scan_wifi", return_value=([], "Offline", "Unavailable", True)), \
+                 patch("src.setup_wizard.MenuSounds") as sounds:
+                wizard = SetupWizard([{"id": "games", "items": [game]}], settings, library)
+                try:
+                    wizard.future.result(timeout=3)
+                    wizard.poll()
+                    wizard.action("select")
+                    wizard.action("right")
+                    wizard.action("select")
+                    wizard.action("select")
+                    wizard.action("right")
+                    wizard.action("down")
+                    wizard.action("select")
+                    self.assertTrue(wizard.done)
+                    saved = load_settings(settings)
+                    self.assertTrue(saved["setup_completed"])
+                    self.assertEqual(saved["deadzone"], 0.6)
+                    self.assertEqual(saved["default_app"], str(root / "game"))
+                    self.assertEqual(wizard.library["favorites"], [str(root / "game")])
+                    self.assertEqual([call.args[0] for call in sounds.return_value.play.call_args_list],
+                                     ["minor_select", "move", "minor_select", "minor_select",
+                                      "minor_select", "move", "select"])
+                finally:
+                    wizard.close()
+
+    def test_keyboard_sound_mapping(self):
+        from helpers.menu_sounds import keyboard_sound
+        keyboard = OnScreenKeyboard("Test", "abc")
+        self.assertEqual(keyboard_sound(keyboard, "right"), "move")
+        self.assertEqual(keyboard_sound(keyboard, "select"), "minor_select")
+        self.assertEqual(keyboard_sound(keyboard, "back"), "back")
+        keyboard.row, keyboard.column = 4, 3
+        self.assertEqual(keyboard_sound(keyboard, "select"), "back")
+
+    def test_power_confirmation_waits_for_shutdown_sound(self):
+        app = settings_app.SettingsApp.__new__(settings_app.SettingsApp)
+        events = Mock()
+        app.sounds = events.sounds
+        app.submit = events.submit
+        for action in ("reboot", "shutdown"):
+            with self.subTest(action=action):
+                events.reset_mock()
+                app.confirm = action
+                app.confirm_action()
+                self.assertEqual(events.mock_calls[:2], [call.sounds.play("select"),
+                                                         call.sounds.play_wait("shutdown")])
+                self.assertEqual(events.mock_calls[2].args[0], "power")
+
+    def test_file_drop_authenticates_and_confines_uploads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_dir = root / "state"
+            with patch.object(file_drop, "ROOT", root), patch.object(file_drop, "STATE_DIR", state_dir), \
+                 patch.object(file_drop, "STATE", state_dir / "state.json"):
+                server = threading.Thread(target=file_drop.serve, args=("127.0.0.1", 0))
+                server.start()
+                try:
+                    deadline = time.monotonic() + 5
+                    while not file_drop.STATE.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    state = file_drop.status()
+                    url = f'http://127.0.0.1:{state["port"]}/upload'
+                    def upload(name, code):
+                        request = Request(url, data=b"rom", headers={"X-Code": code, "X-Filename": name})
+                        return urlopen(request, timeout=2)
+                    with self.assertRaises(HTTPError) as denied:
+                        upload("game.rom", "wrong")
+                    self.assertEqual(denied.exception.code, 403)
+                    with self.assertRaises(HTTPError) as traversal:
+                        upload("..%2Fconfig.json", state["code"])
+                    self.assertEqual(traversal.exception.code, 400)
+                    with upload("game.rom", state["code"]) as response:
+                        self.assertEqual(response.status, 201)
+                    self.assertEqual((root / "uploads/game.rom").read_bytes(), b"rom")
+                    with self.assertRaises(HTTPError) as collision:
+                        upload("game.rom", state["code"])
+                    self.assertEqual(collision.exception.code, 409)
+                finally:
+                    if file_drop.STATE.exists():
+                        file_drop.stop()
+                    server.join(timeout=5)
+                self.assertFalse(server.is_alive())
+
+    def test_cpu_profiles_apply_only_supported_governors_and_stub_off_device(self):
+        with tempfile.TemporaryDirectory() as directory:
+            policy = Path(directory) / "policy0"
+            policy.mkdir()
+            (policy / "scaling_available_governors").write_text("powersave schedutil performance")
+            governor = policy / "scaling_governor"
+            governor.write_text("schedutil")
+            self.assertIn("Desktop", apply_profile("Turbo", directory, on_device=False))
+            self.assertEqual(governor.read_text(), "schedutil")
+            apply_profile("Turbo", directory, on_device=True)
+            self.assertEqual(governor.read_text(), "performance")
+            (policy / "scaling_available_governors").write_text("performance")
+            with self.assertRaises(RuntimeError):
+                apply_profile("Battery Saver", directory, on_device=True)
+            self.assertEqual(governor.read_text(), "performance")
+
+    def test_cpu_profile_rolls_back_after_partial_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("policy0", "policy1"):
+                policy = root / name
+                policy.mkdir()
+                (policy / "scaling_available_governors").write_text("schedutil performance")
+                (policy / "scaling_governor").write_text("schedutil")
+            original = Path.write_text
+            def failing_write(path, data, *args, **kwargs):
+                if path == root / "policy1/scaling_governor" and data == "performance":
+                    raise PermissionError("test denial")
+                return original(path, data, *args, **kwargs)
+            with patch.object(Path, "write_text", failing_write), self.assertRaises(RuntimeError):
+                apply_profile("Turbo", root, on_device=True)
+            self.assertEqual((root / "policy0/scaling_governor").read_text(), "schedutil")
+
+    def test_nmcli_escaped_networks_and_arguments(self):
+        def fake_run(args, timeout=15):
+            if "wifi" in args:
+                return r"*:Cafe\: Guest:89:WPA2" + "\n:Open:40:--"
+            if "status" in args:
+                return "wlan0:wifi:connected"
+            return "192.168.1.4/24"
+        with patch.object(service, "run", side_effect=fake_run), patch.object(service, "is_wsl", return_value=False):
+            networks, current, address, mock = service.scan_wifi()
+        self.assertEqual((current, address, mock), ("Cafe: Guest", "192.168.1.4", False))
+        with patch.object(service, "run") as run:
+            service.connect_wifi(networks[0], "p'; $word")
+        run.assert_called_once_with(["nmcli", "dev", "wifi", "connect", "Cafe: Guest",
+                                     "password", "p'; $word"], timeout=45)
+
+    def test_wsl_missing_tools_and_audio_fallback(self):
+        with patch.object(service.shutil, "which", return_value=None), patch.object(service, "is_wsl", return_value=True):
+            self.assertTrue(service.scan_wifi()[3])
+            self.assertTrue(service.query_display()[1])
+        with patch.object(service, "run", side_effect=[RuntimeError("no amixer"), ""]) as run:
+            service.set_audio(volume=40)
+        self.assertEqual(run.call_args.args[0], ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "40%"])
+        with patch.object(service, "run", side_effect=RuntimeError("missing")):
+            with self.assertRaises(RuntimeError):
+                service.set_audio(mute=True)
+
+    def test_display_rejection_does_not_persist_and_success_does(self):
+        values = {"resolution": "1280x720", "rotation": "90", "scale": "1.25"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "display.conf"
+            with patch.object(service, "run", return_value='[{"success": false}]'):
+                with self.assertRaises(RuntimeError):
+                    service.apply_display(values, path)
+                self.assertFalse(path.exists())
+            with patch.object(service, "run", return_value='[{"success": true}]') as run:
+                service.apply_display(values, path)
+            self.assertEqual(path.read_text(), "output * resolution 1280x720 transform 90 scale 1.25\n")
+            self.assertEqual(run.call_args.args[0][0:2], ["swaymsg", "-r"])
+            if shutil.which("sway"):
+                result = subprocess.run(["sway", "--validate", "--config", str(path)],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_settings_validation_and_moonlight_uses_saved_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            data = load_settings(path)
+            data["moonlight"] = {"host": "192.168.0.5", "bitrate": 25, "fps": 30, "codec": "h264"}
+            save_settings(data, path)
+            with patch.object(moonlight, "load_settings", return_value=load_settings(path)), \
+                 patch.object(moonlight.os, "execvp") as execute:
+                moonlight.main()
+            self.assertEqual(execute.call_args.args[1], ["moonlight", "stream", "-platform", "sdl",
+                             "-bitrate", "25000", "-fps", "30", "-codec", "h264", "192.168.0.5"])
+            data["moonlight"]["host"] = "-help"
+            with self.assertRaises(ValueError):
+                save_settings(data, path)
+            self.assertEqual(load_settings(path)["moonlight"]["host"], "192.168.0.5")
+
+    def test_global_swap_reverses_events_and_held_buttons(self):
+        with patch.object(controller_support, "_swap_ab", False), \
+             patch.object(controller_support, "load_settings", return_value={"swap_ab": True}):
+            controller_support.reload_button_preferences()
+            event = pygame.event.Event(pygame.JOYBUTTONDOWN, button=0)
+            self.assertEqual(controller_support.button_for_event(event, []), 1)
+
+    def test_update_uses_fast_forward_only(self):
+        with patch.object(service, "run", side_effect=["old", "", "new"]) as run:
+            self.assertTrue(service.update_repository())
+        self.assertEqual(run.call_args_list[1].args[0], ["git", "-C", str(ROOT), "pull", "--ff-only"])
+        self.assertEqual(run.call_args_list[1].kwargs["timeout"], 120)
+        with patch.object(service, "run", side_effect=["same", "", "same"]):
+            self.assertFalse(service.update_repository())
+
+    def test_backup_includes_config_and_saves_without_following_symlinks(self):
+        from zipfile import ZipFile
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config").mkdir()
+            (root / "config/settings.json").write_text("{}")
+            saves = root / "content/Games/game/saves"
+            saves.mkdir(parents=True)
+            (saves / "save.dat").write_text("save")
+            (saves / "link").symlink_to(root / "config/settings.json")
+            archive = backup_config(root)
+            self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
+            with ZipFile(archive) as output:
+                self.assertEqual(set(output.namelist()),
+                                 {"config/settings.json", "content/Games/game/saves/save.dat"})
+
+    def test_keyboard_masks_and_edits(self):
+        keyboard = OnScreenKeyboard("Password", secret=True)
+        keyboard.action("select")
+        self.assertEqual(keyboard.value, "1")
+        keyboard.text("aB!")
+        keyboard.row, keyboard.column = 4, 3
+        keyboard.action("select")
+        self.assertEqual(keyboard.value, "1aB")
+        keyboard.column = 4
+        self.assertEqual(keyboard.action("select"), "done")
+
+
+class SettingsUiTests(unittest.TestCase):
+    def test_long_lists_show_more_rows_and_indicate_scroll_position(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            with patch.object(service, "scan_wifi", return_value=([], "none", "none", False)), \
+                 patch.object(settings_app, "load_settings", side_effect=lambda: load_settings(path)):
+                app = settings_app.SettingsApp()
+                try:
+                    app.future.result(timeout=3)
+                    app.poll()
+                    app.category, app.panel = 5, True
+                    rows = app.rows()
+
+                    def draw_and_capture():
+                        with patch.object(app, "text", wraps=app.text) as text, \
+                             patch.object(pygame.draw, "polygon", wraps=pygame.draw.polygon) as arrows:
+                            app.draw()
+                        labels = [call.args[0] for call in text.call_args_list]
+                        colors = [call.args[1] for call in arrows.call_args_list]
+                        return labels, colors, text.call_args_list
+
+                    labels, arrows, calls = draw_and_capture()
+                    self.assertTrue(all(row[0] in labels for row in rows[:6]))
+                    self.assertNotIn(rows[6][0], labels)
+                    self.assertEqual(arrows, [settings_app.theme_color("accent_dim"),
+                                              settings_app.theme_color("accent")])
+                    row_calls = [call for call in calls if call.args[0] in [row[0] for row in rows]]
+                    self.assertLessEqual(max(call.args[2] + 32 for call in row_calls), 429)
+
+                    for _ in range(6):
+                        app.action("down")
+                    labels, arrows, _ = draw_and_capture()
+                    self.assertEqual(app.scroll, 1)
+                    self.assertEqual(round(app.highlight_y), 143 + 5 * 48)
+                    self.assertNotIn(rows[0][0], labels)
+                    self.assertIn(rows[6][0], labels)
+                    self.assertEqual(arrows, [settings_app.theme_color("accent")] * 2)
+
+                    app.selected = len(rows) - 1
+                    labels, arrows, _ = draw_and_capture()
+                    self.assertIn(rows[-1][0], labels)
+                    self.assertEqual(round(app.highlight_y), 143 + 5 * 48)
+                    self.assertEqual(arrows, [settings_app.theme_color("accent"),
+                                              settings_app.theme_color("accent_dim")])
+                    app.action("down")
+                    labels, _, _ = draw_and_capture()
+                    self.assertEqual(app.scroll, 0)
+                    self.assertEqual(round(app.highlight_y), 143)
+                    self.assertIn(rows[0][0], labels)
+
+                    app.networks = [{"ssid": f"Network {i}", "signal": "80",
+                                     "security": "", "active": False} for i in range(8)]
+                    app.category, app.selected, app.scroll = 0, 0, 0
+                    wifi_rows = app.rows()
+                    labels, arrows, _ = draw_and_capture()
+                    self.assertTrue(all(row[0] in labels for row in wifi_rows[:6]))
+                    self.assertNotIn(wifi_rows[6][0], labels)
+                    self.assertEqual(len(arrows), 2)
+                    app.selected = len(wifi_rows) - 1
+                    labels, _, _ = draw_and_capture()
+                    self.assertIn("Refresh networks", labels)
+                    app.networks = []
+                    labels, arrows, _ = draw_and_capture()
+                    self.assertEqual((app.selected, app.scroll), (0, 0))
+                    self.assertIn("Refresh networks", labels)
+                    self.assertFalse(arrows)
+
+                    app.bluetooth_devices = [{"name": f"Headset {i}", "connected": False,
+                                              "paired": False} for i in range(6)]
+                    app.category, app.selected, app.scroll = 2, 0, 0
+                    audio_rows = app.rows()
+                    labels, arrows, _ = draw_and_capture()
+                    self.assertTrue(all(row[0] in labels for row in audio_rows[:7]))
+                    self.assertNotIn(audio_rows[7][0], labels)
+                    self.assertEqual(len(arrows), 2)
+                    app.selected = len(audio_rows) - 1
+                    labels, _, _ = draw_and_capture()
+                    self.assertIn(audio_rows[-1][0], labels)
+                    app.bluetooth_devices = []
+                    labels, arrows, _ = draw_and_capture()
+                    self.assertEqual((app.selected, app.scroll), (3, 0))
+                    self.assertFalse(arrows)
+
+                    app.category = 4
+                    labels, arrows, _ = draw_and_capture()
+                    self.assertTrue(all(row[0] in labels for row in app.rows()))
+                    self.assertFalse(arrows)
+                finally:
+                    app.worker.shutdown(wait=True, cancel_futures=True)
+                    pygame.quit()
+
+    def test_encrypted_wifi_password_is_sent_async_without_being_saved(self):
+        network = {"ssid": "Network", "signal": "80", "security": "WPA2", "active": False}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            with patch.object(service, "scan_wifi", return_value=([network], "none", "none", False)), \
+                 patch.object(service, "connect_wifi") as connect, \
+                 patch.object(settings_app, "load_settings", side_effect=lambda: load_settings(path)):
+                app = settings_app.SettingsApp()
+                try:
+                    app.future.result(timeout=3)
+                    app.poll()
+                    app.enter_category()
+                    app.future.result(timeout=3)
+                    app.poll()
+                    app.action("select")
+                    self.assertTrue(app.osk.secret)
+                    app.osk.text("secret")
+                    app.osk.row, app.osk.column = 4, 4
+                    app.action("select")
+                    app.future.result(timeout=3)
+                    app.poll()
+                    connect.assert_called_once_with(network, "secret")
+                    self.assertNotIn("secret", app.toast)
+                    self.assertFalse(path.exists())
+                finally:
+                    app.worker.shutdown(wait=True, cancel_futures=True)
+                    pygame.quit()
+
+    def test_launcher_opens_settings_tile_with_gamepad_select(self):
+        driver = r"""
+import inspect
+import os
+import pygame
+import runpy
+import sys
+import types
+root = sys.argv[1]
+original_get = pygame.event.get
+state = {"selected": False, "launched": False, "closed": False}
+def events():
+    result = original_get()
+    frame = inspect.currentframe().f_back
+    g = frame.f_globals
+    if frame.f_code.co_name != "<module>" or "categories" not in g:
+        return result
+    if not state["selected"]:
+        for i, category in enumerate(g["categories"]):
+            for j, item in enumerate(category["items"]):
+                if item["name"] == "Settings":
+                    g["cat_idx"] = i
+                    g["item_indices"][i] = j
+                    g["library_state"] = None
+                    g["record_app_launch"] = lambda *args: None
+                    def launch(command, **kwargs):
+                        assert "settings_app.py" in command
+                        state["launched"] = True
+                        return types.SimpleNamespace(returncode=0)
+                    g["subprocess"].run = launch
+                    state["selected"] = True
+                    result.append(pygame.event.Event(pygame.JOYBUTTONDOWN, button=0))
+                    return result
+    if state["launched"] and g.get("input_lockout_until", 0) and pygame.time.get_ticks() >= g["input_lockout_until"]:
+        state["closed"] = True
+        result.append(pygame.event.Event(pygame.QUIT))
+    return result
+pygame.event.get = events
+runpy.run_path(os.path.join(root, "launcher.py"), run_name="__main__")
+assert all(state.values()), state
+"""
+        env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy",
+                   SLABZERO_DESKTOP="1", PYTHONDONTWRITEBYTECODE="1")
+        result = subprocess.run([sys.executable, "-B", "-c", driver, str(ROOT)], cwd=ROOT,
+                                env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_event_loop_gamepad_navigation_and_host_keyboard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            events = [
+                pygame.event.Event(pygame.JOYHATMOTION, value=(0, -1)),
+                pygame.event.Event(pygame.JOYHATMOTION, value=(0, -1)),
+                pygame.event.Event(pygame.JOYHATMOTION, value=(0, -1)),
+                pygame.event.Event(pygame.JOYBUTTONDOWN, button=0),
+                pygame.event.Event(pygame.JOYBUTTONDOWN, button=0),
+                pygame.event.Event(pygame.TEXTINPUT, text="10.0.0.2"),
+            ] + [pygame.event.Event(pygame.JOYHATMOTION, value=(0, -1)) for _ in range(4)] + [
+                pygame.event.Event(pygame.JOYHATMOTION, value=(1, 0)) for _ in range(4)
+            ] + [
+                pygame.event.Event(pygame.JOYBUTTONDOWN, button=0),
+                pygame.event.Event(pygame.JOYBUTTONDOWN, button=1),
+                pygame.event.Event(pygame.JOYBUTTONDOWN, button=1),
+            ]
+            with patch.object(service.shutil, "which", return_value=None), \
+                 patch.object(service, "is_wsl", return_value=True), \
+                 patch.object(settings_app, "load_settings", side_effect=lambda: load_settings(path)), \
+                 patch.object(settings_app, "save_settings", side_effect=lambda values: save_settings(values, path)), \
+                 patch.object(settings_app, "reload_button_preferences"), \
+                 patch.object(controller_support, "_swap_ab", False):
+                app = settings_app.SettingsApp()
+                app.future.result(timeout=3)
+                app.poll()
+                with patch.object(pygame.event, "get", side_effect=lambda: [events.pop(0)] if events else [
+                        pygame.event.Event(pygame.QUIT)]):
+                    self.assertEqual(app.run(), 0)
+            self.assertEqual(load_settings(path)["moonlight"]["host"], "10.0.0.2")
+            self.assertFalse(events)
+
+    def test_all_tabs_keyboard_and_save_with_missing_tools(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            with patch.object(service.shutil, "which", return_value=None), \
+                 patch.object(service, "is_wsl", return_value=True), \
+                 patch.object(settings_app, "load_settings", side_effect=lambda: load_settings(path)), \
+                 patch.object(settings_app, "save_settings", side_effect=lambda values: save_settings(values, path)), \
+                 patch.object(settings_app, "reload_button_preferences"), \
+                 patch.object(service, "run", side_effect=RuntimeError("tool unavailable")):
+                app = settings_app.SettingsApp()
+                try:
+                    app.future.result(timeout=3)
+                    app.poll()
+                    for category in range(6):
+                        app.category = category
+                        app.action("select")
+                        if app.future:
+                            try:
+                                app.future.result(timeout=3)
+                            except RuntimeError:
+                                pass
+                            app.poll()
+                        app.draw()
+                        if category == 0:
+                            self.assertTrue(app.wifi_mock)
+                            app.action("select")
+                            self.assertIn("cannot be connected", app.toast)
+                        elif category == 1:
+                            app.action("right")
+                            self.assertIn("not applied", app.toast)
+                        elif category == 2:
+                            app.action("right")
+                            self.assertIn("unavailable", app.toast)
+                        elif category == 3:
+                            app.action("select")
+                            self.assertIsNotNone(app.osk)
+                            app.osk.text("192.168.1.9")
+                            app.osk.row, app.osk.column = 4, 4
+                            app.action("select")
+                            self.assertEqual(load_settings(path)["moonlight"]["host"], "192.168.1.9")
+                            app.action("down")
+                            app.action("right")
+                            self.assertEqual(load_settings(path)["moonlight"]["bitrate"], 11)
+                        elif category == 4:
+                            app.action("select")
+                            self.assertTrue(app.testing_controller)
+                            self.assertIsNone(app.event_action(pygame.event.Event(pygame.JOYBUTTONDOWN, button=0)))
+                            app.action(app.event_action(pygame.event.Event(pygame.JOYBUTTONDOWN, button=7)))
+                            self.assertFalse(app.testing_controller)
+                            app.action("down")
+                            app.action("select")
+                            self.assertTrue(load_settings(path)["swap_ab"])
+                        elif category == 5:
+                            while app.rows()[app.selected][1] != "reboot":
+                                app.action("down")
+                            app.action("select")
+                            self.assertEqual(app.confirm, "reboot")
+                            app.action("back")
+                            self.assertIsNone(app.confirm)
+                        app.action("back")
+                        self.assertFalse(app.panel)
+                    app.action("back")
+                    self.assertFalse(app.running)
+                finally:
+                    app.worker.shutdown(wait=True, cancel_futures=True)
+                    pygame.quit()
+
+
+if __name__ == "__main__":
+    unittest.main()

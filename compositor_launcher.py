@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from helpers.compositor import sway_tree
 
 
@@ -68,7 +69,17 @@ def launcher_pid(tree):
 
 
 def run_launcher():
-    result = subprocess.run([sys.executable, str(ROOT / "launcher.py")], cwd=ROOT, check=False)
+    delay = 1
+    while True:
+        started = time.monotonic()
+        result = subprocess.run([sys.executable, str(ROOT / "launcher.py")], cwd=ROOT, check=False)
+        if result.returncode == 0:
+            break
+        if time.monotonic() - started >= 60:
+            delay = 1
+        print(f"Launcher exited with {result.returncode}; restarting in {delay}s", file=sys.stderr)
+        time.sleep(delay)
+        delay = min(delay * 2, 30)
     command = b"exit"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(5)
@@ -84,21 +95,22 @@ def run_launcher():
 def main():
     if sys.argv[1:] == ["--run-launcher"]:
         return run_launcher()
-    if sys.argv[1:] == ["--toggle-overlay"]:
+    if sys.argv[1:] in (["--toggle-overlay"], ["--screenshot"]):
         try:
             pid = launcher_pid(sway_tree())
             if pid is None:
                 raise RuntimeError("Launcher window not found")
-            os.kill(pid, signal.SIGUSR1)
+            os.kill(pid, signal.SIGUSR1 if sys.argv[1] == "--toggle-overlay" else signal.SIGUSR2)
             return 0
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             print(f"Cannot toggle the overlay: {error}", file=sys.stderr)
             return 1
     if sys.argv[1:]:
-        print("Usage: python3 compositor_launcher.py", file=sys.stderr)
+        print("Usage: python3 compositor_launcher.py [--run-launcher|--toggle-overlay|--screenshot]", file=sys.stderr)
         return 2
     command = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} --run-launcher"
     toggle_command = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} --toggle-overlay"
+    screenshot_command = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} --screenshot"
     is_wsl = bool(os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP")) or "microsoft" in os.uname().release.lower()
     centering, (display_width, display_height) = (
         start_wsl_centering() if is_wsl else (None, (0, 0))
@@ -113,9 +125,11 @@ output * resolution {resolution}
 default_border none
 default_floating_border none
 focus_follows_mouse no
+include ~/.config/sway/config.d/*
 for_window [title="^Slab Zero - OS Environment$"] floating enable, move position 0 0
 for_window [title="^Slab Zero - Gallery$"] fullscreen enable, focus
 bindsym --no-repeat F12 exec {toggle_command}
+bindsym --no-repeat Print exec {screenshot_command}
 exec {command}
 """
     env = os.environ.copy()

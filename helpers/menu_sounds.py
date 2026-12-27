@@ -5,22 +5,19 @@ import sys
 import pygame
 
 
-SFX_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sfx")
-AUDIO_CONFIG = os.path.join(os.path.dirname(SFX_DIR), "config", "audio_mixer.json")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SFX_DIR = os.path.join(ROOT, "assets", "sfx")
+AUDIO_CONFIG = os.path.join(ROOT, "config", "audio_mixer.json")
 
-DEFAULT_VOLUMES = {
-    "launcher": {
-        "startup": 0.6, "shutdown": 0.6, "move": 0.3, "select": 0.6,
-        "resume": 0.6, "minor_select": 0.7, "minor_back": 0.5,
-        "overlay_open": 0.6, "submenu_open": 0.6, "back": 0.4,
-        "capture": 0.6, "volume": 0.4, "close_confirm": 0.6,
-        "game_close": 0.6, "return_home": 0.6,
-    },
-    "system_apps": {
-        "move": 0.2, "minor_select": 0.5, "select": 0.6,
-        "minor_back": 1.0, "back": 0.4,
-    },
+BALANCED_VOLUMES = {
+    "move": 0.35, "minor_select": 0.55, "minor_back": 0.55,
+    "select": 0.65, "resume": 0.65, "screenshot": 0.90,
+    "startup": 0.70, "superstartup": 0.70, "shutdown": 0.70, "bgm": 0.35,
+    "overlay_open": 0.55, "submenu_open": 0.55, "back": 0.55,
+    "capture": 0.90, "volume": 0.35, "close_confirm": 0.55,
+    "game_close": 0.65, "return_home": 0.55,
 }
+DEFAULT_VOLUMES = {scope: BALANCED_VOLUMES.copy() for scope in ("launcher", "system_apps")}
 
 
 def load_sfx_volumes(scope):
@@ -50,18 +47,23 @@ def load_sfx_volumes(scope):
     return volumes
 
 
+def sound_paths(filename):
+    for ext in (".wav", ".mp3", ".ogg"):
+        path = os.path.join(SFX_DIR, filename + ext)
+        if os.path.isfile(path):
+            yield path
+
+
 def load_sfx(filename, volume=0.5):
     if not pygame.mixer.get_init():
         return None
-    for ext in (".wav", ".mp3", ".ogg"):
-        path = os.path.join(SFX_DIR, filename + ext)
-        if os.path.exists(path):
-            try:
-                sound = pygame.mixer.Sound(path)
-                sound.set_volume(volume)
-                return sound
-            except (OSError, pygame.error) as error:
-                print(f"Cannot load sound {path}: {error}", file=sys.stderr)
+    for path in sound_paths(filename):
+        try:
+            sound = pygame.mixer.Sound(path)
+            sound.set_volume(volume)
+            return sound
+        except (OSError, pygame.error) as error:
+            print(f"Cannot load sound {path}: {error}", file=sys.stderr)
     return None
 
 
@@ -74,8 +76,11 @@ class MenuSounds:
             except pygame.error as error:
                 print(f"Audio unavailable; continuing without sound: {error}", file=sys.stderr)
         self.move = load_sfx("move", volumes["move"])
-        self.select = load_sfx("minor_select", volumes["minor_select"]) or load_sfx("select", volumes["select"])
+        self.select = load_sfx("select", volumes["select"])
+        self.minor_select = load_sfx("minor_select", volumes["minor_select"]) or self.select
+        self.select = self.select or self.minor_select
         self.back = load_sfx("minor_back", volumes["minor_back"]) or load_sfx("back", volumes["back"]) or self.move
+        self.shutdown = load_sfx("shutdown", volumes["shutdown"])
 
     def play(self, name):
         sound = getattr(self, name)
@@ -83,6 +88,23 @@ class MenuSounds:
             sound.play()
 
     def exit(self):
-        if self.back:
+        if self.back and os.environ.get("SLABZERO_LAUNCHER_PARENT") != "1":
             self.back.play()
             pygame.time.wait(min(250, round(self.back.get_length() * 1000)))
+
+    def play_wait(self, name):
+        sound = getattr(self, name)
+        if sound:
+            channel = sound.play()
+            if channel:
+                pygame.time.wait(round(sound.get_length() * 1000))
+            else:
+                print(f"Cannot play {name}: no audio channel available", file=sys.stderr)
+
+
+def keyboard_sound(keyboard, action):
+    if action == "back" or (action == "select" and keyboard.rows[keyboard.row][keyboard.column] == "DELETE"):
+        return "back"
+    if action == "select":
+        return "minor_select"
+    return "move"

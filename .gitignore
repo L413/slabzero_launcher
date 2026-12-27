@@ -1,0 +1,7 @@
+# Generated Python bytecode caches
+__pycache__/
+
+# Device-generated files
+/screenshots/[0-9]*-[0-9]*-[0-9]*.png
+/uploads/
+/backups/slabzero-*.zip

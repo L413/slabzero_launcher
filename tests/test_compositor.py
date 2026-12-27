@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from compositor_launcher import launcher_pid, main, start_wsl_centering
+from compositor_launcher import launcher_pid, main, run_launcher, start_wsl_centering
 from helpers.compositor import (
     GameSession, game_arguments, get_volume, set_volume, should_start_compositor, sway_command,
     sync_game_audio, window_for_pid, window_for_process_group, window_is_visible, workspace_for_window,
@@ -17,6 +17,17 @@ from helpers.compositor import (
 
 
 class CompositorTests(unittest.TestCase):
+    def test_watchdog_restarts_crashes_and_honors_clean_exit(self):
+        with patch("compositor_launcher.subprocess.run", side_effect=[
+                Mock(returncode=1), Mock(returncode=2), Mock(returncode=0)]) as run, \
+             patch("compositor_launcher.time.sleep") as sleep, \
+             patch("compositor_launcher.socket.socket") as make_socket, \
+             patch.dict(os.environ, {"SWAYSOCK": "/tmp/test-sway"}):
+            self.assertEqual(run_launcher(), 0)
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+        make_socket.return_value.__enter__.return_value.sendall.assert_called_once()
+
     def test_wsl_launcher_starts_compositor_only_on_supported_desktop(self):
         env = {"WAYLAND_DISPLAY": "wayland-0"}
         self.assertTrue(should_start_compositor(True, env))
@@ -74,6 +85,14 @@ class CompositorTests(unittest.TestCase):
         self.assertEqual(main(), 0)
         kill.assert_called_once_with(42, signal.SIGUSR1)
 
+    @patch("compositor_launcher.os.kill")
+    @patch("compositor_launcher.sway_tree")
+    @patch("compositor_launcher.sys.argv", ["compositor_launcher.py", "--screenshot"])
+    def test_screenshot_hotkey_signals_launcher(self, tree, kill):
+        tree.return_value = {"nodes": [{"name": "Slab Zero - OS Environment", "pid": 42}]}
+        self.assertEqual(main(), 0)
+        kill.assert_called_once_with(42, signal.SIGUSR2)
+
     @patch("compositor_launcher.sys.argv", ["compositor_launcher.py"])
     @patch("compositor_launcher.finish_wsl_centering")
     @patch("compositor_launcher.start_wsl_centering", return_value=(None, (0, 0)))
@@ -87,6 +106,7 @@ class CompositorTests(unittest.TestCase):
         popen.side_effect = start_sway
         self.assertEqual(main(), 0)
         self.assertIn("bindsym --no-repeat F12 exec ", configs[0])
+        self.assertIn("bindsym --no-repeat Print exec ", configs[0])
 
     @patch("compositor_launcher.select.select")
     @patch("compositor_launcher.subprocess.Popen")
@@ -249,6 +269,11 @@ if ($null -ne [SlabZeroWindows]::MatchingSecond($monitors)) { throw 'wrong displ
         process.poll.return_value = 0
         session.close()
         self.assertEqual(killpg.call_count, 2)
+
+    @patch("helpers.compositor.subprocess.Popen")
+    def test_system_session_marks_launcher_parent(self, popen):
+        GameSession({"exec": "gallery", "dir": "/gallery", "category": "System"})
+        self.assertEqual(popen.call_args.kwargs["env"]["SLABZERO_LAUNCHER_PARENT"], "1")
 
 
 if __name__ == "__main__":

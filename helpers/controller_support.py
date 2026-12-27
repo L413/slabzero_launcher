@@ -5,11 +5,29 @@ import time
 
 import pygame
 from pygame._sdl2 import controller
+from helpers.settings_store import load_settings
 
 
-BUTTON_NAMES = ("a", "b", "x", "y", "leftshoulder", "rightshoulder", "back", "start")
+BUTTON_NAMES = ("a", "b", "x", "y", "leftshoulder", "rightshoulder", "back", "start",
+                "dpup", "dpdown", "dpleft", "dpright")
 _last_wsl_device_check = 0.0
 _wsl_device_signature = None
+_swap_ab = False
+
+
+def reload_button_preferences():
+    global _swap_ab
+    try:
+        _swap_ab = load_settings()["swap_ab"]
+    except (OSError, ValueError) as error:
+        print(f"Cannot load controller preferences: {error}", file=sys.stderr)
+
+
+def _logical_button(button):
+    return 1 - button if _swap_ab and button in (0, 1) else button
+
+
+reload_button_preferences()
 
 
 def _wsl_input_devices():
@@ -52,18 +70,19 @@ def _button_mapping(joy):
 def button_for_event(event, joysticks):
     instance_id = getattr(event, "instance_id", None)
     if instance_id is None:
-        return event.button
+        return _logical_button(event.button)
     joy = next((joy for joy in joysticks if joy.get_instance_id() == instance_id), None)
     if joy is None:
         return None
     mapping = _button_mapping(joy)
     if mapping is None:
-        return event.button
-    return next((button for button, physical in mapping.items() if physical == event.button), None)
+        return _logical_button(event.button)
+    return _logical_button(next((button for button, physical in mapping.items() if physical == event.button), None))
 
 
 def button_is_pressed(joy, button):
     mapping = _button_mapping(joy)
+    button = _logical_button(button)
     physical = button if mapping is None else mapping.get(button)
     return physical is not None and physical < joy.get_numbuttons() and joy.get_button(physical)
 

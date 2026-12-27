@@ -1,0 +1,6 @@
+{
+  "name": "Settings",
+  "exec": "python ../../../src/settings_app.py",
+  "author": "System Settings",
+  "order": 1
+}

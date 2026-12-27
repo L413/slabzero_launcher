@@ -276,10 +276,10 @@ def main():
                 gallery.move(-COLUMNS if action == "up" else COLUMNS)
             elif action == "select" and gallery.image is not None:
                 gallery.fullscreen = not gallery.fullscreen
-                sounds.play("select")
+                sounds.play("minor_select" if gallery.fullscreen else "back")
             elif action == "delete" and not gallery.fullscreen and gallery.files:
                 gallery.confirm_delete = True
-                sounds.play("select")
+                sounds.play("minor_select")
             elif action == "back":
                 if gallery.fullscreen:
                     gallery.fullscreen = False
@@ -288,7 +288,7 @@ def main():
                     running = False
             elif action == "refresh":
                 gallery.refresh()
-                sounds.play("select")
+                sounds.play("minor_select")
             if (not was_confirming_delete and action != "refresh"
                     and gallery.selected != previous_selection):
                 sounds.play("move")

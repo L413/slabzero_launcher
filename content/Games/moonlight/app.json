@@ -1,0 +1,6 @@
+{
+  "name": "Moonlight",
+  "exec": "bash ../../../scripts/run-moonlight.sh",
+  "author": "Moonlight",
+  "category": "Games"
+}

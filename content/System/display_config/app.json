@@ -1,6 +1,0 @@
-{
-  "name": "Display Config",
-  "exec": "python app.py",
-  "author": "System Hardware",
-  "order": 1
-}
