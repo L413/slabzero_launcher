@@ -47,7 +47,7 @@ restore_boot_services
                                     env=dict(os.environ, HOME=directory), capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             commands = (Path(directory) / "commands").read_text().splitlines()
-            self.assertEqual(commands, ["-A systemctl disable cups.service", "-A systemctl enable cups.service"])
+            self.assertEqual(commands, ["systemctl disable cups.service", "systemctl enable cups.service"])
             self.assertFalse((Path(directory) / ".config/slabzero/boot-services-disabled").exists())
 
     def test_zram_respects_armbian_and_other_managers(self):
@@ -68,7 +68,6 @@ swapon() {
     [[ "$MODE" != inspection_error ]]
 }
 sudo() {
-    shift
     printf '%s\n' "$*" >> "$COMMAND_LOG"
     case "$1" in cp|install) command "$@" ;; esac
 }
@@ -144,7 +143,7 @@ cat "$WORK_DIR/moonlight-marker"
 source "$1"
 WORK_DIR="$2"
 sudo() {
-    case "$2" in cmp|test) return 1 ;; *) return 0 ;; esac
+    case "$1" in cmp|test) return 1 ;; *) return 0 ;; esac
 }
 configure_session
 configure_session

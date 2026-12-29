@@ -34,7 +34,7 @@ install_moonlight() {
     for package in librockchip-mpp-dev librga-dev; do
         candidate="$(apt-cache policy "$package" | awk '/Candidate:/ {print $2}')"
         if [[ -n "$candidate" && "$candidate" != "(none)" ]]; then
-            if sudo -A apt-get install -y "$package"; then
+            if sudo apt-get install -y "$package"; then
                 [[ "$package" != librockchip-mpp-dev ]] || mpp=true
             else
                 echo "Optional $package could not be installed; continuing without it." >&2
@@ -71,11 +71,11 @@ install_moonlight() {
             -DCMAKE_DISABLE_FIND_PACKAGE_Rockchip=TRUE
         cmake --build "$WORK_DIR/moonlight-build" --parallel 1
     fi
-    sudo -A cmake --install "$WORK_DIR/moonlight-build"
-    sudo -A ldconfig
+    sudo cmake --install "$WORK_DIR/moonlight-build"
+    sudo ldconfig
     printf '%s\n' "$marker" > "$WORK_DIR/moonlight-marker"
-    sudo -A install -d /usr/local/share/slabzero
-    sudo -A install -m 644 "$WORK_DIR/moonlight-marker" /usr/local/share/slabzero/moonlight-build
+    sudo install -d /usr/local/share/slabzero
+    sudo install -m 644 "$WORK_DIR/moonlight-marker" /usr/local/share/slabzero/moonlight-build
 }
 
 unit_in_use() {
@@ -118,7 +118,7 @@ configure_zram() {
                 return
             fi
         fi
-        sudo -A apt-get install -y zram-tools
+        sudo apt-get install -y zram-tools
         config="$defaults/zramswap"
         service=zramswap.service
         if [[ -f "$config" ]]; then
@@ -130,11 +130,11 @@ configure_zram() {
     fi
     if ! cmp -s "$WORK_DIR/zram-config" "$config"; then
         if [[ -e "$config" ]]; then
-            sudo -A cp -a "$config" "${config}.slabzero-backup-$(date +%Y%m%d%H%M%S)"
+            sudo cp -a "$config" "${config}.slabzero-backup-$(date +%Y%m%d%H%M%S)"
         fi
-        sudo -A install -m 644 "$WORK_DIR/zram-config" "$config"
+        sudo install -m 644 "$WORK_DIR/zram-config" "$config"
     fi
-    sudo -A systemctl enable "$service"
+    sudo systemctl enable "$service"
     echo "Zram settings will take effect after reboot; existing swap was not restarted."
 }
 
@@ -187,30 +187,30 @@ ExecStart=
 ExecStart=-/sbin/agetty --autologin $USER_NAME --noclear %I \$TERM
 EOF
     local override=/etc/systemd/system/getty@tty1.service.d/autologin.conf
-    if ! sudo -A cmp -s "$WORK_DIR/autologin.conf" "$override"; then
-        sudo -A install -d /etc/systemd/system/getty@tty1.service.d
-        if sudo -A test -e "$override"; then
-            sudo -A cp -a "$override" "${override}.slabzero-backup-$(date +%Y%m%d%H%M%S)"
+    if ! sudo cmp -s "$WORK_DIR/autologin.conf" "$override"; then
+        sudo install -d /etc/systemd/system/getty@tty1.service.d
+        if sudo test -e "$override"; then
+            sudo cp -a "$override" "${override}.slabzero-backup-$(date +%Y%m%d%H%M%S)"
         fi
-        sudo -A install -m 644 "$WORK_DIR/autologin.conf" "$override"
-        sudo -A systemctl daemon-reload
+        sudo install -m 644 "$WORK_DIR/autologin.conf" "$override"
+        sudo systemctl daemon-reload
     fi
-    sudo -A systemctl enable getty@tty1.service
-    sudo -A systemctl enable --now seatd.service
+    sudo systemctl enable getty@tty1.service
+    sudo systemctl enable --now seatd.service
     for group in video input render audio netdev seat; do
         if getent group "$group" >/dev/null; then groups+=("$group"); fi
     done
     if ((${#groups[@]})); then
         local group_list
         group_list="$(IFS=,; echo "${groups[*]}")"
-        sudo -A usermod -aG "$group_list" "$USER_NAME"
+        sudo usermod -aG "$group_list" "$USER_NAME"
     fi
     cat > "$WORK_DIR/slabzero-power" <<EOF
 $USER_NAME ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff, /usr/bin/systemctl reboot
 EOF
-    sudo -A visudo -cf "$WORK_DIR/slabzero-power"
-    sudo -A install -d -m 755 /etc/sudoers.d
-    sudo -A install -m 440 -o root -g root \
+    sudo visudo -cf "$WORK_DIR/slabzero-power"
+    sudo install -d -m 755 /etc/sudoers.d
+    sudo install -m 440 -o root -g root \
         "$WORK_DIR/slabzero-power" /etc/sudoers.d/slabzero-power
 }
 
@@ -226,7 +226,7 @@ configure_boot_optimization() {
     for service in cups.service ModemManager.service; do
         if systemctl is-enabled --quiet "$service" 2>/dev/null; then
             printf '%s\n' "$service" >> "$state"
-            sudo -A systemctl disable "$service"
+            sudo systemctl disable "$service"
         fi
     done
     echo "Disabled recorded services for future boots; restore with install.sh --restore-boot-services."
@@ -240,7 +240,7 @@ restore_boot_services() {
     fi
     while IFS= read -r service; do
         case "$service" in
-            cups.service|ModemManager.service) sudo -A systemctl enable "$service" ;;
+            cups.service|ModemManager.service) sudo systemctl enable "$service" ;;
             *) echo "Unexpected service in $state: $service" >&2; return 1 ;;
         esac
     done < "$state"
@@ -282,8 +282,8 @@ main() {
     fi
     WORK_DIR="$(mktemp -d)"
     status "Installing Debian packages"
-    sudo -A apt-get update
-    sudo -A apt-get install -y sway xwayland seatd foot git python3 python3-pygame python3-pil python3-av python3-numpy python3-pip python3-venv python3-flask network-manager bluez \
+    sudo apt-get update
+    sudo apt-get install -y sway xwayland seatd foot git python3 python3-pygame python3-pil python3-av python3-numpy python3-pip python3-venv python3-flask network-manager bluez \
         default-jre alsa-utils grim pipewire pipewire-pulse wireplumber libspa-0.2-bluetooth pulseaudio-utils \
         build-essential cmake pkg-config libopus-dev libevdev-dev libudev-dev libasound2-dev \
         libavahi-client-dev uuid-dev libcurl4-openssl-dev libssl-dev libexpat1-dev \
