@@ -16,14 +16,15 @@ from helpers import bluetooth_audio, file_drop
 from helpers.controller_support import button_for_event, refresh_joysticks, reload_button_preferences
 from helpers.cpu_profiles import PROFILES, apply_profile
 from helpers.menu_sounds import MenuSounds, keyboard_sound
-from helpers.settings_store import load_settings, save_settings
+from helpers.settings_store import FPS_LIMITS, load_settings, save_settings
 from helpers.theme import color as theme_color
 from helpers.warp_transition import WarpPresenter
 from osk import OnScreenKeyboard
 import settings_services as service
 
 
-CATEGORIES = ("Wi-Fi", "Display", "Audio", "Moonlight", "Controller Test", "System & Power")
+CATEGORIES = ("Wi-Fi", "Display", "Audio", "Moonlight", "Controller Test", "System & Power", "Bluetooth")
+SIDEBAR_SPACING = 50
 RESTART_EXIT = 75
 SETUP_EXIT = 76
 INSTALL_EXIT = 77
@@ -56,6 +57,7 @@ class SettingsApp:
         self.osk = None
         self.osk_target = None
         self.confirm = None
+        self.confirm_data = None
         self.running = True
         self.exit_code = 0
         self.toast = ""
@@ -68,6 +70,11 @@ class SettingsApp:
         self.ssid = "Loading..."
         self.ip = "Unavailable"
         self.wifi_mock = False
+        self.wifi_enabled = False
+        self.wifi_device = ""
+        self.wifi_error = ""
+        self.wifi_ready = False
+        self.next_connectivity = time.monotonic() + 10
         self.display = {"resolution": "800x480", "rotation": "normal", "scale": "1.0"}
         self.display_mock = False
         self.display_ready = False
@@ -75,6 +82,9 @@ class SettingsApp:
         self.muted = False
         self.bluetooth_devices = []
         self.bluetooth_mock = False
+        self.bluetooth_powered = False
+        self.bluetooth_ready = False
+        self.bluetooth_error = ""
         self.file_drop_state = None
         self.info = service.system_info()
         self.next_info = time.monotonic() + 3
@@ -101,7 +111,16 @@ class SettingsApp:
         return True
 
     def poll(self):
-        if self.future is None or not self.future.done():
+        if self.future is None:
+            if (self.panel and not self.osk and not self.confirm
+                    and time.monotonic() >= self.next_connectivity):
+                if self.category == 0:
+                    self.submit("wifi", service.scan_wifi, False)
+                elif self.category == 6:
+                    self.submit("bluetooth_read", bluetooth_audio.read_state)
+                self.next_connectivity = time.monotonic() + 10
+            return
+        if not self.future.done():
             return
         kind, future = self.future_kind, self.future
         self.future = None
@@ -109,10 +128,16 @@ class SettingsApp:
         try:
             result = future.result()
             if kind == "wifi":
-                self.networks, self.ssid, self.ip, self.wifi_mock = result
-            elif kind == "connect":
-                self.notify("Connected; refreshing Wi-Fi")
-                self.submit("wifi", service.scan_wifi)
+                self.networks, self.ssid, self.ip, self.wifi_mock = (
+                    result.networks, result.ssid, result.ip, result.mock)
+                self.wifi_enabled, self.wifi_device = result.enabled, result.device
+                self.wifi_error, self.wifi_ready = result.error, True
+                self.next_connectivity = time.monotonic() + 10
+                if result.error:
+                    self.notify(result.error)
+            elif kind in ("connect", "wifi_power", "wifi_disconnect"):
+                self.notify("Connected; refreshing Wi-Fi" if kind == "connect" else "Wi-Fi updated")
+                self.submit("wifi", service.scan_wifi, False)
             elif kind == "display":
                 self.display, self.display_mock = result
                 self.display_ready = True
@@ -147,13 +172,19 @@ class SettingsApp:
                 values["cpu_profile"], message = result
                 if self.save(values):
                     self.notify(message)
-            elif kind == "bluetooth_scan":
-                self.bluetooth_devices, self.bluetooth_mock = result
-                self.notify("Bluetooth unavailable on desktop" if self.bluetooth_mock
-                            else f"Found {len(self.bluetooth_devices)} audio device(s)")
-            elif kind == "bluetooth_toggle":
-                self.notify("Bluetooth device updated; scanning")
-                self.submit("bluetooth_scan", bluetooth_audio.scan)
+            elif kind in ("bluetooth_scan", "bluetooth_read"):
+                self.bluetooth_devices, self.bluetooth_mock = result.devices, result.mock
+                self.bluetooth_powered, self.bluetooth_ready = result.powered, True
+                self.bluetooth_error = ""
+                self.next_connectivity = time.monotonic() + 10
+                if kind == "bluetooth_scan" or result.mock:
+                    self.notify("Bluetooth unavailable on desktop" if result.mock
+                                else f"Found {len(result.devices)} Bluetooth device(s)")
+            elif kind in ("bluetooth_toggle", "bluetooth_power", "bluetooth_forget"):
+                self.notify(result or "Bluetooth updated")
+                self.submit("bluetooth_read", bluetooth_audio.read_state)
+            elif kind == "bluetooth_audio":
+                self.notify("Bluetooth audio output selected")
             elif kind in ("file_drop_status", "file_drop_start", "file_drop_stop"):
                 self.file_drop_state = result
                 if kind == "file_drop_start":
@@ -163,6 +194,11 @@ class SettingsApp:
             elif kind == "power":
                 self.notify("Power request sent")
         except (OSError, ValueError, RuntimeError) as error:
+            if kind == "wifi":
+                self.wifi_error = str(error)
+                self.wifi_ready = False
+            elif kind.startswith("bluetooth_"):
+                self.bluetooth_error = str(error)
             self.notify(str(error))
         if self.pending_query and self.future is None:
             kind, function = self.pending_query
@@ -191,6 +227,7 @@ class SettingsApp:
             1: ("display", service.query_display),
             2: ("audio_read", service.read_audio),
             5: ("file_drop_status", file_drop.status),
+            6: ("bluetooth_read", bluetooth_audio.read_state),
         }
         query = queries.get(self.category)
         if self.category == 1:
@@ -207,8 +244,15 @@ class SettingsApp:
     def rows(self):
         s = self.settings
         if self.category == 0:
-            rows = [(f'{n["ssid"]}  {n["signal"]}%  {"Open" if n["security"] in ("", "--") else "Locked"}',
-                     "network", n) for n in self.networks]
+            rows = [(f'{"Connected" if n["active"] else "Saved" if n.get("uuid") else "Join"}: '
+                     f'{n["ssid"]}  {n["signal"] + "%" if n["signal"].isdigit() else "Signal unknown"}  '
+                     f'{"Open" if n["security"] in ("", "--") else n["security"]}', "network", n)
+                    for n in self.networks]
+            rows += [(f'Change password: {n["ssid"]}', "wifi_password", n) for n in self.networks
+                     if n.get("uuid") and n["security"] not in ("", "--", "Saved")]
+            rows.append((f'Wi-Fi: {"On" if self.wifi_enabled else "Off"}', "wifi_power", None))
+            if any(n["active"] for n in self.networks):
+                rows.append(("Disconnect Wi-Fi", "wifi_disconnect", self.wifi_device))
             return rows + [("Refresh networks", "refresh", None)]
         if self.category == 1:
             return [(f'Resolution: {self.display["resolution"]}', "resolution", None),
@@ -224,9 +268,7 @@ class SettingsApp:
             return [(f'Volume: {self.volume}%' if self.volume is not None else "Volume: unavailable", "volume", None),
                     (f'Mute: {"On" if self.muted else "Off"}', "mute", None),
                     ("Test Sound", "test_sound", None),
-                    ("Scan Bluetooth audio", "bluetooth_scan", None)] + [
-                    (f'{device["name"]}  {"Connected" if device["connected"] else "Paired" if device["paired"] else "New"}',
-                     "bluetooth_device", device) for device in self.bluetooth_devices]
+                    ("Scan Bluetooth audio", "bluetooth_scan", None)] + self.bluetooth_rows(audio_only=True)
         if self.category == 3:
             m = s["moonlight"] if s else None
             return [(f'Host: {m["host"] or "Auto-discover"}' if m else "Host: unavailable", "host", None),
@@ -239,9 +281,16 @@ class SettingsApp:
             return [(f"Test controller: {controller}", "test_pad", None),
                     (f'Swap A/B: {"On" if s and s["swap_ab"] else "Off"}', "swap_ab", None),
                     (f'Deadzone: {s["deadzone"]:.2f}' if s else "Deadzone: unavailable", "deadzone", None)]
+        if self.category == 6:
+            return [(f'Bluetooth: {"On" if self.bluetooth_powered else "Off"}', "bluetooth_power", None),
+                    ("Scan for new devices", "bluetooth_scan", None),
+                    ("Refresh paired devices", "bluetooth_read", None)] + self.bluetooth_rows()
         return [(f'Critical battery: {s["critical_battery"]}%' if s else "Critical battery: unavailable",
                  "critical_battery", None),
                 (f'Performance: {s["cpu_profile"]}' if s else "Performance: unavailable", "cpu_profile", None),
+                (f'Idle FPS: {s["idle_fps"]} (max 15)' if s else "Idle FPS: unavailable", "idle_fps", None),
+                (f'Launcher FPS: {s["launcher_fps"]} (max 60)' if s else "Launcher FPS: unavailable",
+                 "launcher_fps", None),
                 (f'Auto-start launcher: {"On" if s and s["auto_start_launcher"] else "Off"}',
                  "auto_start_launcher", None),
                 (f'Return to launcher when closed: {"On" if s and s["relaunch_on_close"] else "Off"}',
@@ -254,6 +303,21 @@ class SettingsApp:
                 ("Run Setup Wizard", "setup_wizard", None),
                 ("Check for Updates", "update", None), ("Backup Config", "backup", None), ("Reboot", "reboot", None),
                 ("Safe Shutdown", "shutdown", None)]
+
+    def bluetooth_rows(self, audio_only=False):
+        rows = []
+        for device in self.bluetooth_devices:
+            if audio_only and not device.get("audio", True):
+                continue
+            action = ("Disconnect" if device["connected"] else "Connect" if device["paired"]
+                      else "Pair & connect")
+            rows.append((f'{action}: {device["name"]}', "bluetooth_device", device))
+            if not audio_only:
+                if device["connected"] and device.get("audio"):
+                    rows.append((f'Use for audio: {device["name"]}', "bluetooth_audio", device))
+                if device["paired"]:
+                    rows.append((f'Forget: {device["name"]}', "bluetooth_forget", device))
+        return rows
 
     def change(self, key, direction):
         if key == "test_pad":
@@ -314,6 +378,8 @@ class SettingsApp:
             values[key] = round(max(0.05, min(0.95, values[key] + direction * 0.05)), 2)
         elif key == "brightness":
             values[key] = max(10, min(100, values[key] + direction * 5))
+        elif key in FPS_LIMITS:
+            values[key] = max(1, min(FPS_LIMITS[key], values[key] + direction))
         elif key == "critical_battery":
             values[key] = max(1, min(20, values[key] + direction))
         elif key == "sleep_timeout":
@@ -342,9 +408,19 @@ class SettingsApp:
                 self.notify("Settings saved")
 
     def activate(self, key, data):
-        if key == "network":
+        if (key in ("network", "wifi_password", "wifi_power", "wifi_disconnect", "refresh")
+                or key.startswith("bluetooth_")) and self.future is not None:
+            self.notify("Please wait for the current operation")
+            return
+        if key in ("network", "wifi_password"):
             if self.wifi_mock:
                 self.notify("WSL mock network cannot be connected")
+            elif key == "network" and data["active"]:
+                self.notify(f'Already connected to {data["ssid"]}; use Disconnect Wi-Fi to leave')
+            elif key == "network" and data.get("uuid"):
+                self.submit("connect", service.connect_wifi, data, None)
+            elif "802.1X" in data["security"].upper() or "EAP" in data["security"].upper():
+                self.notify("Enterprise Wi-Fi needs a configured NetworkManager profile")
             elif data["security"] not in ("", "--"):
                 self.osk = OnScreenKeyboard("Wi-Fi password", secret=True)
                 self.osk_target = ("wifi", data)
@@ -353,6 +429,13 @@ class SettingsApp:
                 self.submit("connect", service.connect_wifi, data, "")
         elif key == "refresh":
             self.submit("wifi", service.scan_wifi)
+        elif key == "wifi_power":
+            if self.wifi_mock or not self.wifi_ready:
+                self.notify("Wi-Fi controls unavailable")
+            else:
+                self.submit("wifi_power", service.set_wifi_power, not self.wifi_enabled)
+        elif key == "wifi_disconnect":
+            self.confirm, self.confirm_data = "disconnect Wi-Fi", data
         elif key == "host":
             if self.settings:
                 self.osk = OnScreenKeyboard("Moonlight host IP or hostname", self.settings["moonlight"]["host"])
@@ -376,8 +459,19 @@ class SettingsApp:
                 self.notify("Test sound unavailable")
         elif key == "bluetooth_scan":
             self.submit("bluetooth_scan", bluetooth_audio.scan)
+        elif key == "bluetooth_read":
+            self.submit("bluetooth_read", bluetooth_audio.read_state)
+        elif key == "bluetooth_power":
+            if self.bluetooth_mock or not self.bluetooth_ready:
+                self.notify("Bluetooth controls unavailable")
+            else:
+                self.submit("bluetooth_power", bluetooth_audio.set_power, not self.bluetooth_powered)
         elif key == "bluetooth_device":
             self.submit("bluetooth_toggle", bluetooth_audio.toggle, data)
+        elif key == "bluetooth_audio":
+            self.submit("bluetooth_audio", service.select_bluetooth_audio, data)
+        elif key == "bluetooth_forget":
+            self.confirm, self.confirm_data = "forget Bluetooth device", data
         elif key == "file_drop":
             if self.file_drop_state:
                 self.submit("file_drop_stop", file_drop.stop)
@@ -406,6 +500,10 @@ class SettingsApp:
             self.submit("update_check", service.check_for_updates)
         elif action == "install update":
             self.submit("update", service.update_repository)
+        elif action == "disconnect Wi-Fi":
+            self.submit("wifi_disconnect", service.disconnect_wifi, self.confirm_data)
+        elif action == "forget Bluetooth device":
+            self.submit("bluetooth_forget", bluetooth_audio.forget, self.confirm_data)
         elif action == "reboot":
             self.sounds.play_wait("shutdown")
             service.hide_terminal_console()
@@ -518,7 +616,7 @@ class SettingsApp:
         draw_header(self.screen, "Settings", self.title_font,
                     "D-pad: navigate   A: select   B: back", self.small)
         for i, category in enumerate(CATEGORIES):
-            rect = pygame.Rect(15, 75 + i * 58, 220, 49)
+            rect = pygame.Rect(15, 75 + i * SIDEBAR_SPACING, 220, 45)
             draw_glass_row(self.screen, rect)
             color = theme_color("text") if self.category == i else theme_color("text_muted")
             self.screen.blit(self.font.render(category, True, color), (28, rect.y + 14))
@@ -526,6 +624,12 @@ class SettingsApp:
         y = 88
         if self.category == 0:
             label = f"SSID: {self.ssid}   IP: {self.ip}" + (" [MOCK]" if self.wifi_mock else "")
+            self.text(label, 263, y, 505, self.small)
+            y += 30
+        elif self.category == 6:
+            label = ("Bluetooth unavailable on desktop" if self.bluetooth_mock else
+                     "Put your device in pairing mode, then scan" if self.bluetooth_powered else
+                     "Turn Bluetooth on to discover devices")
             self.text(label, 263, y, 505, self.small)
             y += 30
         elif self.category == 5:
@@ -544,13 +648,14 @@ class SettingsApp:
             self.scroll = self.selected - visible + 1
         overflow = len(rows) > visible
         row_width = 490 if overflow else 510
-        target_y = y + (self.selected - self.scroll) * 48 if self.panel else 75 + self.category * 58
+        target_y = (y + (self.selected - self.scroll) * 48 if self.panel
+                    else 75 + self.category * SIDEBAR_SPACING)
         if self.highlight_panel != self.panel or self.scroll != previous_scroll:
             self.highlight_y = float(target_y)
             self.highlight_panel = self.panel
         self.highlight_y += (target_y - self.highlight_y) * 0.3
         highlight = pygame.Rect(260 if self.panel else 15, round(self.highlight_y),
-                                row_width if self.panel else 220, 43 if self.panel else 49)
+                                row_width if self.panel else 220, 43 if self.panel else 45)
         draw_glass_row(self.screen, highlight, True)
         for i, (label, _, _) in enumerate(rows[self.scroll:self.scroll + visible]):
             rect = pygame.Rect(260, y + i * 48, row_width, 43)
@@ -563,10 +668,18 @@ class SettingsApp:
             self.draw_controller(y + 150)
         if self.testing_controller:
             self.text("Test mode: press any buttons or move sticks; Start/Esc exits", 20, 447, 760, self.small)
+        elif self.future:
+            progress = {"wifi": "Reading Wi-Fi...", "connect": "Connecting to Wi-Fi...",
+                        "bluetooth_scan": "Discovering Bluetooth devices (8 seconds)...",
+                        "bluetooth_toggle": "Pairing / connecting Bluetooth device...",
+                        "bluetooth_read": "Reading Bluetooth devices..."}
+            self.text(progress.get(self.future_kind, "Working..."), 20, 447, 760, self.small)
         elif self.toast and time.monotonic() < self.toast_until:
             self.text(self.toast, 20, 447, 760, self.small)
-        elif self.future:
-            self.text("Working...", 20, 447, 760, self.small)
+        elif self.category == 0 and self.wifi_error:
+            self.text(self.wifi_error, 20, 447, 760, self.small)
+        elif self.category in (2, 6) and self.bluetooth_error:
+            self.text(self.bluetooth_error, 20, 447, 760, self.small)
         if self.osk:
             self.osk.draw(self.screen, self.font, self.small)
         if self.confirm:
@@ -575,6 +688,8 @@ class SettingsApp:
             self.screen.blit(shade, (0, 0))
             draw_glass_row(self.screen, (145, 165, 510, 150), True)
             title = "Install update now?" if self.confirm == "install update" else f"Confirm {self.confirm}?"
+            if self.confirm == "forget Bluetooth device":
+                title = f'Forget {self.confirm_data["name"]}?'
             self.text(title, 180, 193, 440, self.title_font)
             self.text("A: confirm     B: cancel", 180, 250, 440, self.font)
         self.warp_presenter.present(self.screen)

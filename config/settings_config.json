@@ -1,6 +1,8 @@
 {
   "brightness": 75,
   "sleep_timeout": 2,
+  "idle_fps": 5,
+  "launcher_fps": 30,
   "deadzone": 0.5,
   "swap_ab": false,
   "night_mode": false,

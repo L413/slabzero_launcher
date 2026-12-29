@@ -20,18 +20,27 @@ def _read_number(path):
         return None
 
 
+def read_external_power(power_supply_dir="/sys/class/power_supply"):
+    root = Path(power_supply_dir)
+    try:
+        supplies = sorted(root.iterdir())
+    except OSError:
+        return False
+    return any(
+        (supply_type == "Mains" or supply_type.startswith("USB"))
+        and _read_number(supply / "online") == 1
+        for supply in supplies
+        for supply_type in [_read_text(supply / "type") or ""]
+    )
+
+
 def read_battery(power_supply_dir="/sys/class/power_supply"):
     root = Path(power_supply_dir)
     try:
         supplies = sorted(root.iterdir())
     except OSError:
         return None
-    external_power = any(
-        (supply_type == "Mains" or supply_type.startswith("USB"))
-        and _read_number(supply / "online") == 1
-        for supply in supplies
-        for supply_type in [_read_text(supply / "type") or ""]
-    )
+    external_power = read_external_power(root)
     for supply in supplies:
         if _read_text(supply / "type") != "Battery":
             continue

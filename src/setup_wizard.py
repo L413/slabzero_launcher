@@ -45,8 +45,8 @@ class SetupWizard:
         try:
             result = future.result()
             if kind == "scan":
-                self.networks, ssid, _, self.wifi_mock = result
-                self.message = f"Current: {ssid}" + (" (demo)" if self.wifi_mock else "")
+                self.networks, self.wifi_mock = result.networks, result.mock
+                self.message = result.error or f"Current: {result.ssid}" + (" (demo)" if self.wifi_mock else "")
             else:
                 self.message = "Connected"
         except (OSError, RuntimeError, ValueError) as error:
@@ -138,6 +138,10 @@ class SetupWizard:
                 network = choices[self.selected]
                 if self.wifi_mock:
                     self.message = "Demo network cannot be connected"
+                elif network["active"]:
+                    self.message = f'Already connected to {network["ssid"]}'
+                elif network.get("uuid"):
+                    self.submit("connect", service.connect_wifi, network, None)
                 elif network["security"] not in ("", "--"):
                     self.network = network
                     self.keyboard = OnScreenKeyboard("Wi-Fi password", secret=True)

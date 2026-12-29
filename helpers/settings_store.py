@@ -7,8 +7,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SETTINGS_FILE = ROOT / "config" / "settings_config.json"
+FPS_LIMITS = {"idle_fps": 15, "launcher_fps": 60}
 DEFAULTS = {
     "brightness": 80, "sleep_timeout": 5, "deadzone": 0.55,
+    "idle_fps": 5, "launcher_fps": 30,
     "swap_ab": False,
     "night_mode": False, "night_start": "22:00", "night_end": "07:00", "critical_battery": 3,
     "cpu_profile": "Balanced",
@@ -53,6 +55,8 @@ def load_settings(path=SETTINGS_FILE):
             or m["codec"] not in ("hevc", "h264")
             or type(values["brightness"]) is not int or not 10 <= values["brightness"] <= 100
             or type(values["sleep_timeout"]) is not int or values["sleep_timeout"] not in (0, 1, 2, 5, 10)
+            or any(type(values[key]) is not int or not 1 <= values[key] <= maximum
+                   for key, maximum in FPS_LIMITS.items())
             or isinstance(values["deadzone"], bool) or not isinstance(values["deadzone"], (int, float))
             or not 0.05 <= values["deadzone"] <= 0.95):
         raise ValueError("Invalid settings value")

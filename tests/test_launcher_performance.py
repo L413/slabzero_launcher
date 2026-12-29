@@ -2,7 +2,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
+import tempfile
 import unittest
 
 
@@ -21,8 +23,19 @@ sys.path.insert(0, sys.argv[1])
 from helpers import cpu_profiles, warp_transition
 cpu_profiles.is_radxa = lambda: False
 warp_transition.play_warp = lambda *args, **kwargs: None
-state = {"start": None, "cpu": 0, "frames": 0, "renders": 0, "scales": 0, "loads": 0,
+state = {"start": None, "cpu": 0, "frames": 0, "renders": 0, "scales": 0, "loads": 0, "rates": [],
          "moved": False}
+original_clock = pygame.time.Clock
+class Clock:
+    def __init__(self):
+        self.clock = original_clock()
+    def tick(self, rate=0):
+        if state["start"] is not None:
+            state["rates"].append(rate)
+        return self.clock.tick(rate)
+    def __getattr__(self, name):
+        return getattr(self.clock, name)
+pygame.time.Clock = Clock
 original_font = pygame.font.Font
 class Font:
     def __init__(self, *args, **kwargs):
@@ -98,17 +111,19 @@ print("RESULT:" + json.dumps(state))
 
 
 class LauncherPerformanceTests(unittest.TestCase):
-    def run_launcher(self, mode):
+    def run_launcher(self, mode, root=ROOT):
         env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy",
                    SLABZERO_DESKTOP="1", PYGAME_HIDE_SUPPORT_PROMPT="1")
-        result = subprocess.run([sys.executable, "-B", "-c", DRIVER, str(ROOT), mode],
-                                cwd=ROOT, env=env, capture_output=True, text=True, timeout=20)
+        result = subprocess.run([sys.executable, "-B", "-c", DRIVER, str(root), mode],
+                                cwd=root, env=env, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return json.loads(next(line[7:] for line in result.stdout.splitlines() if line.startswith("RESULT:")))
 
     def test_idle_rendering_is_paced_and_reuses_text_images_and_scaling(self):
         result = self.run_launcher("idle")
-        self.assertLessEqual(result["frames"], result["elapsed"] * 16 + 2, result)
+        self.assertLessEqual(result["frames"], result["elapsed"] * 6 + 2, result)
+        self.assertIn(5, result["rates"], result)
+        self.assertLessEqual(max(result["rates"]), 30, result)
         self.assertLess(result["renders"], 100, result)
         self.assertEqual(result["scales"], 0, result)
         self.assertEqual(result["loads"], 0, result)
@@ -117,12 +132,30 @@ class LauncherPerformanceTests(unittest.TestCase):
         result = self.run_launcher("input")
         self.assertEqual(result["index"], 1, result)
         self.assertEqual(result["scroll"], 150, result)
+        self.assertIn(30, result["rates"], result)
+        self.assertLessEqual(max(result["rates"]), 30, result)
 
     def test_blanked_display_is_presented_once_not_every_idle_iteration(self):
         result = self.run_launcher("blank")
         self.assertLessEqual(result["frames"], 2, result)
 
-    def test_controller_deadzone_noise_does_not_keep_idle_rendering_at_60_fps(self):
+    def test_controller_deadzone_noise_does_not_keep_idle_rendering_at_active_fps(self):
         result = self.run_launcher("noise")
-        self.assertLessEqual(result["frames"], result["elapsed"] * 16 + 2, result)
+        self.assertLessEqual(result["frames"], result["elapsed"] * 6 + 2, result)
         self.assertEqual(result["index"], 0, result)
+
+    def test_saved_limits_are_used_for_actual_idle_and_active_clock_ticks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copyfile(ROOT / "src/launcher.py", root / "launcher.py")
+            shutil.copytree(ROOT / "helpers", root / "helpers", ignore=shutil.ignore_patterns("__pycache__"))
+            (root / "config").mkdir()
+            (root / "config/settings_config.json").write_text(
+                json.dumps({"idle_fps": 7, "launcher_fps": 37}))
+            for index in range(2):
+                game = root / "content/Games" / str(index)
+                game.mkdir(parents=True)
+                (game / "app.json").write_text(json.dumps({"name": f"Game {index}", "exec": "example"}))
+            result = self.run_launcher("input", root)
+            self.assertEqual(set(result["rates"]), {7, 37}, result)
+            self.assertEqual(result["scroll"], 150, result)

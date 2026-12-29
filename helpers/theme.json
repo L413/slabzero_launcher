@@ -13,6 +13,8 @@
   "accent_confirm": [102, 240, 194],
   "accent_dim": [19, 138, 138],
   "accent_warning": [29, 181, 166],
+  "temperature_warning": [255, 165, 0],
+  "temperature_critical": [255, 64, 64],
   "border": [126, 245, 208],
   "glass": [200, 255, 244],
   "specular": [240, 255, 252],

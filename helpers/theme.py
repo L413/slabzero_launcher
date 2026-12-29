@@ -7,6 +7,7 @@ REQUIRED = frozenset({
     "gradient_top", "gradient_bottom", "text", "text_muted", "text_on_accent",
     "text_overlay_icon", "surface_dark", "surface", "surface_light", "accent",
     "accent_alt", "accent_confirm", "accent_dim", "accent_warning", "border",
+    "temperature_warning", "temperature_critical",
     "glass", "specular", "charge_bubble", "charge_specular", "charge_glow",
     "night_tint", "warning_shade", "transparent",
 })

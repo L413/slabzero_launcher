@@ -1323,7 +1323,7 @@ except SystemExit as error:
     if error.code not in (0, None):
         raise
 assert state["done"] and state["colors"] == {(255, 0, 0), (0, 0, 255)}, state
-assert 15 in state["rates"] and 60 in state["rates"], state
+assert 5 in state["rates"] and 30 in state["rates"], state
 '''
         from PIL import Image
         with tempfile.TemporaryDirectory() as directory:
@@ -2220,6 +2220,87 @@ controller_support._button_mapping.cache_clear = lambda: None''',
             self.assertNotIn("Storage Manager", items)
             self.assertTrue((root / "content" / "System" / "storage_manager" / "app.json").exists())
 
+    def test_hud_charging_bolt_and_radxa_temperature_warning_boundaries(self):
+        driver = r'''
+import builtins, inspect, io, os, pygame, runpy, sys
+os.environ.update(SLABZERO_DESKTOP="1", SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
+sys.path.insert(0, sys.argv[1])
+from helpers import battery_monitor, cpu_profiles, warp_transition
+from helpers.theme import color
+cpu_profiles.is_radxa = lambda: False
+warp_transition.play_warp = lambda *args, **kwargs: None
+cases = [(69, "Discharging", False), (70, "Charging", False), (79, "Full", True),
+         (80, None, True), (82, "Discharging", False), (None, None, False)]
+state = {"phase": 0, "installed": False, "colors": {}, "bolts": set()}
+def battery():
+    _, status, plugged = cases[state["phase"]]
+    return ({"percent": 50, "status": status, "external_power": plugged, "runtime_seconds": None}
+            if status is not None else None)
+battery_monitor.read_battery = battery
+battery_monitor.read_external_power = lambda: cases[state["phase"]][2]
+original_open = builtins.open
+def open_file(path, *args, **kwargs):
+    if str(path) == "/sys/class/thermal/thermal_zone0/temp":
+        return io.StringIO("unreadable")
+    return original_open(path, *args, **kwargs)
+builtins.open = open_file
+original_polygon = pygame.draw.polygon
+def polygon(surface, shade, points, *args, **kwargs):
+    if shade == color("specular") and len(points) == 6 and all(22 <= y <= 33 for x, y in points):
+        g = inspect.currentframe().f_back.f_globals
+        state["bolts"].add(str(g["cpu_temp_c"]))
+    return original_polygon(surface, shade, points, *args, **kwargs)
+pygame.draw.polygon = polygon
+original_events = pygame.event.get
+def events():
+    result = original_events()
+    frame = inspect.currentframe().f_back
+    g = frame.f_globals
+    if frame.f_code.co_name != "<module>" or not g.get("running"):
+        return result
+    if not state["installed"]:
+        original_update = g["update_hud_stats"]
+        original_draw = g["draw_shadow_text"]
+        def draw(surface, text, *args, **kwargs):
+            if text.endswith("°C"):
+                state["colors"]["None" if text == "--°C" else text[:-2]] = kwargs["color"]
+            return original_draw(surface, text, *args, **kwargs)
+        g["draw_shadow_text"] = draw
+        def update():
+            original_update()
+            g["cpu_temp_c"] = cases[state["phase"]][0]
+        g["update_hud_stats"] = update
+        g["hud_last_update"] = -10000
+        state["installed"] = True
+    elif str(cases[state["phase"]][0]) in state["colors"]:
+        state["phase"] += 1
+        if state["phase"] == len(cases):
+            g["shutdown_sfx"] = None
+            result.append(pygame.event.Event(pygame.QUIT))
+        else:
+            state["colors"].pop(str(cases[state["phase"]][0]), None)
+            g["hud_last_update"] = -10000
+    return result
+pygame.event.get = events
+try:
+    runpy.run_path(os.path.join(sys.argv[1], "launcher.py"), run_name="__main__")
+except SystemExit as error:
+    if error.code not in (0, None):
+        raise
+assert state["phase"] == len(cases), state
+assert state["bolts"] == {"70", "79", "80"}, state
+expected = {"69": color("accent"), "70": (255, 165, 0), "79": (255, 165, 0),
+            "80": (255, 64, 64), "82": (255, 64, 64), "None": color("text_muted")}
+assert state["colors"] == expected, state
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prepare_power_test(root)
+            result = subprocess.run([sys.executable, "-B", "-c", driver, str(root)], cwd=root,
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Cannot read SoC temperature", result.stderr)
+
     def test_low_battery_warning_clears_when_plugged_in(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -2387,7 +2468,7 @@ from helpers import cpu_profiles, battery_monitor, warp_transition
 cpu_profiles.is_radxa = lambda: True
 battery_monitor.read_battery = lambda: None
 from src import setup_wizard
-setup_wizard.service.scan_wifi = lambda: ([], "Offline", "Unavailable", True)
+setup_wizard.service.scan_wifi = lambda: setup_wizard.service.WifiState([], "Offline", "Unavailable", True)
 state = {"step": 0, "ticks": 0, "home_warps": 0}
 original_warp = warp_transition.play_warp
 def warp(screen, entering, **kwargs):

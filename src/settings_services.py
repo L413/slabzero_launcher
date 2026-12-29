@@ -1,4 +1,5 @@
 import json
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import platform
@@ -71,7 +72,8 @@ def set_launcher_autostart(enabled, path=None):
 
 def run(args, timeout=15):
     try:
-        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=True)
+        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=True,
+                                env={**os.environ, "LC_ALL": "C"})
     except FileNotFoundError as error:
         raise RuntimeError(f"{args[0]} is not installed") from error
     except subprocess.TimeoutExpired as error:
@@ -80,7 +82,7 @@ def run(args, timeout=15):
         raise RuntimeError(f"{args[0]} failed: {error.stderr.strip() or 'command failed'}") from error
     except OSError as error:
         raise RuntimeError(f"{args[0]} could not be started: {error}") from error
-    return result.stdout.strip()
+    return result.stdout.rstrip("\r\n") if args[0] == "nmcli" else result.stdout.strip()
 
 
 def split_nmcli(line):
@@ -91,34 +93,135 @@ def unescape(value):
     return value.replace("\\:", ":").replace("\0", "\\")
 
 
-def scan_wifi():
+@dataclass
+class WifiState:
+    networks: list = field(default_factory=list)
+    ssid: str = "Not connected"
+    ip: str = "Unavailable"
+    mock: bool = False
+    enabled: bool = False
+    device: str = ""
+    error: str = ""
+
+
+def scan_wifi(rescan=True):
     if not shutil.which("nmcli") and is_wsl():
-        return ([{"ssid": "WSL Demo Network", "signal": "75", "security": "WPA2", "active": False}],
-                "WSL mock data", "Unavailable", True)
-    output = run(["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list"])
-    networks = []
+        return WifiState([{"ssid": "WSL Demo Network", "signal": "75", "security": "WPA2",
+                           "active": False}], "WSL mock data", mock=True)
+    state = WifiState(enabled=run(["nmcli", "radio", "wifi"]) == "enabled")
+    devices = []
+    for line in run(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device", "status"]).splitlines():
+        fields = [unescape(value) for value in split_nmcli(line)]
+        if len(fields) == 3 and fields[1] == "wifi":
+            devices.append(fields)
+    if not devices:
+        state.error = "No Wi-Fi adapter found"
+        return state
+    device = next((item for item in devices if item[2].startswith("connected")), devices[0])
+    state.device = device[0]
+    current_uuid = ""
+    if device[2].startswith("connected"):
+        current_uuid = run(["nmcli", "-g", "GENERAL.CON-UUID", "device", "show", state.device])
+        state.ssid = run(["nmcli", "--escape", "no", "-g", "802-11-wireless.ssid", "connection", "show",
+                          "uuid", current_uuid])
+        addresses = run(["nmcli", "-g", "IP4.ADDRESS", "device", "show", state.device]).splitlines()
+        state.ip = addresses[0].split("/")[0] if addresses else "Unavailable"
+    if device[2] == "unmanaged":
+        state.error = f"{state.device} is unmanaged; NetworkManager must manage this Wi-Fi adapter"
+        return state
+    if not state.enabled:
+        return state
+    profiles = {}
+    try:
+        for line in run(["nmcli", "-t", "-f", "UUID,TYPE", "connection", "show"]).splitlines():
+            fields = [unescape(value) for value in split_nmcli(line)]
+            if len(fields) == 2 and fields[1] in ("802-11-wireless", "wifi"):
+                ssid = run(["nmcli", "--escape", "no", "-g", "802-11-wireless.ssid", "connection", "show",
+                            "uuid", fields[0]])
+                if ssid not in profiles or fields[0] == current_uuid:
+                    profiles[ssid] = fields[0]
+        output = run(["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list",
+                      "ifname", state.device, "--rescan", "yes" if rescan else "no"], timeout=30)
+    except RuntimeError as error:
+        state.error = str(error)
+        output = ""
+    networks = {}
+    in_use_key = None
     for line in output.splitlines():
         fields = [unescape(value) for value in split_nmcli(line)]
         if len(fields) == 4 and fields[1]:
-            networks.append(dict(active=fields[0] == "*", ssid=fields[1],
-                                 signal=fields[2], security=fields[3]))
-    current = next((net["ssid"] for net in networks if net["active"]), "Not connected")
-    address = "Unavailable"
-    devices = run(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device", "status"])
-    for line in devices.splitlines():
-        fields = [unescape(value) for value in split_nmcli(line)]
-        if len(fields) == 3 and fields[1] == "wifi" and fields[2] == "connected":
-            address = run(["nmcli", "-g", "IP4.ADDRESS", "device", "show", fields[0]]).splitlines()
-            address = address[0].split("/")[0] if address else "Unavailable"
-            break
-    return networks, current, address, False
+            network = dict(active=fields[1] == state.ssid and device[2].startswith("connected"), ssid=fields[1],
+                           signal=fields[2], security=fields[3], device=state.device,
+                           uuid=profiles.get(fields[1], ""))
+            key = (network["ssid"], network["security"])
+            if fields[0] == "*" and network["active"]:
+                in_use_key = key
+            if key not in networks or int(network["signal"]) > int(networks[key]["signal"]):
+                networks[key] = network
+    matches = [item for item in networks.values() if item["active"]]
+    active = next((item for item in matches if (item["ssid"], item["security"]) == in_use_key), None)
+    if active is None and matches:
+        active = max(matches, key=lambda item: int(item["signal"]))
+    for item in networks.values():
+        item["active"] = item is active
+    state.networks = sorted(networks.values(), key=lambda item: (
+        not item["active"], not bool(item["uuid"]), -int(item["signal"]), item["ssid"]))
+    if current_uuid and not any(item["active"] for item in state.networks):
+        state.networks.insert(0, dict(active=True, ssid=state.ssid, signal="--", security="Saved",
+                                     device=state.device, uuid=current_uuid))
+    return state
 
 
 def connect_wifi(network, password):
-    args = ["nmcli", "dev", "wifi", "connect", network["ssid"]]
-    if network["security"] not in ("", "--"):
-        args += ["password", password]
+    secured = network["security"] not in ("", "--")
+    if not (network.get("uuid") and password is None):
+        if "802.1X" in network["security"].upper() or "EAP" in network["security"].upper():
+            raise RuntimeError("Enterprise Wi-Fi needs a configured NetworkManager profile")
+        if secured and not password:
+            raise ValueError("Enter the Wi-Fi password")
+    if network.get("uuid"):
+        if secured and password is not None:
+            secret = "wep-key0" if network["security"] == "WEP" else "psk"
+            run(["nmcli", "connection", "modify", "uuid", network["uuid"],
+                 f"802-11-wireless-security.{secret}", password])
+        args = ["nmcli", "--wait", "40", "connection", "up", "uuid", network["uuid"]]
+    else:
+        args = ["nmcli", "--wait", "40", "dev", "wifi", "connect", network["ssid"]]
+        if secured:
+            args += ["password", password]
+    if network.get("device"):
+        args += ["ifname", network["device"]]
     run(args, timeout=45)
+
+
+def set_wifi_power(enabled):
+    run(["nmcli", "radio", "wifi", "on" if enabled else "off"])
+
+
+def disconnect_wifi(device):
+    if not device:
+        raise ValueError("No Wi-Fi adapter selected")
+    run(["nmcli", "--wait", "15", "device", "disconnect", device], timeout=20)
+
+
+def select_bluetooth_audio(device):
+    address = device["address"].upper()
+    sinks = json.loads(run(["pactl", "-f", "json", "list", "sinks"]))
+    if not isinstance(sinks, list) or any(not isinstance(item, dict) for item in sinks):
+        raise ValueError("Invalid PipeWire audio output list")
+    sink = next((item for item in sinks if (
+        item.get("properties", {}).get("api.bluez5.address", "").upper() == address
+        or item.get("properties", {}).get("device.string", "").upper() == address
+        or item.get("name", "").startswith("bluez_output." + address.replace(":", "_")))), None)
+    if sink is None:
+        raise RuntimeError("No Bluetooth audio output yet; check PipeWire/WirePlumber and the audio profile")
+    streams = json.loads(run(["pactl", "-f", "json", "list", "sink-inputs"]))
+    if not isinstance(streams, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("index"), int) for item in streams):
+        raise ValueError("Invalid PipeWire audio stream list")
+    run(["pactl", "set-default-sink", sink["name"]])
+    for stream in streams:
+        run(["pactl", "move-sink-input", str(stream["index"]), sink["name"]])
 
 
 def query_display():

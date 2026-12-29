@@ -34,10 +34,13 @@ from helpers.app_icons import AppIconLoader, cached_icon_scale, draw_visible_ico
 from helpers.controller_support import button_for_event, refresh_joysticks, reload_button_preferences
 from helpers.aero_theme import AeroBackground, copy_frame_to_display, night_active
 from helpers.cpu_profiles import apply_profile, is_radxa
-from helpers.battery_monitor import DischargeEstimator, format_runtime, is_low_battery, read_battery
+from helpers.battery_monitor import (
+    DischargeEstimator, format_runtime, is_low_battery, read_battery, read_external_power,
+)
 from helpers.library_state import load_library_state, save_library_state
 from helpers.menu_sounds import load_sfx, load_sfx_volumes, sound_paths
 from helpers.render_cache import CachedFont, filled_surface, rounded_panel
+from helpers.settings_store import load_settings
 from helpers.theme import color as theme_color
 from helpers.visual_preview import VisualPreview
 from helpers.warp_transition import play_warp as transition_warp
@@ -50,6 +53,8 @@ IS_EMBEDDED = IS_LINUX and not IS_WSL and not IS_COMPOSITOR and os.environ.get("
 
 SCREEN_WIDTH = 800
 SCREEN_HEIGHT = 480
+TEMP_WARNING_C = 70
+TEMP_CRITICAL_C = 80
 screen_rect = pygame.Rect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT)
 
 CONTENT_DIR = os.path.join(BASE_DIR, "content")
@@ -71,13 +76,10 @@ except (OSError, UnicodeError, ValueError) as error:
     library_notice = f"Library data unavailable: {error}"
     print(library_notice, file=sys.stderr)
 
-system_config = {"brightness": 80, "sleep_timeout": 5, "deadzone": 0.55}
-if os.path.exists(CONFIG_FILE):
-    try:
-        with open(CONFIG_FILE, "r") as f:
-            system_config.update(json.load(f))
-    except Exception:
-        pass
+try:
+    system_config = load_settings(CONFIG_FILE)
+except (OSError, ValueError) as error:
+    raise RuntimeError(f"Cannot load launcher settings: {error}") from error
 
 if "cpu_profile" in system_config:
     def restore_cpu_profile():
@@ -124,13 +126,14 @@ apply_hardware_brightness(SYSTEM_BRIGHTNESS)
 
 hud_last_update = -4000
 battery = None
+external_power = False
 battery_estimator = DischargeEstimator()
 wifi_up = False
-cpu_temp_c = 42
+cpu_temp_c = None
 storage_free_str = "-- GB"
 
 def update_hud_stats():
-    global battery, wifi_up, cpu_temp_c, storage_free_str
+    global battery, external_power, wifi_up, cpu_temp_c, storage_free_str
     
     # Storage Space (Feature 13)
     try:
@@ -149,6 +152,7 @@ def update_hud_stats():
             wifi_up = False
         
         battery = read_battery()
+        external_power = battery["external_power"] if battery is not None else read_external_power()
         estimate = battery_estimator.update(battery)
         if battery is not None and battery["runtime_seconds"] is None:
             battery["runtime_seconds"] = estimate
@@ -157,8 +161,9 @@ def update_hud_stats():
         try:
             with open("/sys/class/thermal/thermal_zone0/temp", "r") as f:
                 cpu_temp_c = int(int(f.read().strip()) / 1000)
-        except Exception:
-            cpu_temp_c = 45
+        except (OSError, ValueError) as error:
+            cpu_temp_c = None
+            print(f"Cannot read SoC temperature: {error}", file=sys.stderr)
     else:
         # Desktop Simulation Values
         wifi_up = True
@@ -248,7 +253,8 @@ def prepare_frame():
 
 def play_warp(screen, entering, center=None, duration_ms=260):
     transition_warp(
-        screen, entering, center=center, duration_ms=duration_ms, presenter=prepare_frame
+        screen, entering, center=center, duration_ms=duration_ms, presenter=prepare_frame,
+        fps=system_config["launcher_fps"]
     )
 
 clock = pygame.time.Clock()
@@ -381,7 +387,7 @@ def show_transition_screen(title, detail, duration_ms=1400, sound=None):
         pygame.display.flip()
         if progress >= 1.0:
             return True
-        clock.tick(60)
+        clock.tick(system_config["launcher_fps"])
 
 updated_boot = os.environ.pop("SLABZERO_UPDATED", "") == "1"
 special_boot = (is_radxa() and not system_config.get("setup_completed", False)
@@ -1320,7 +1326,7 @@ def present_home_frame():
 # ==============================================================================
 running = True
 startup_music_pending = True
-frame_rate = 60
+frame_rate = system_config["launcher_fps"]
 foreground = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
 foreground_key = None
 modal_panel = rounded_panel((350, 290), theme_color("surface_dark", 235),
@@ -1421,8 +1427,7 @@ while running:
     # --- 1. EVENT POLLING & WAKE LOGIC ---
     input_locked = current_time < input_lockout_until
     events = pygame.event.get()
-    # Ambient animation runs slowly; foreground/input animations remain at 60 Hz.
-    frame_rate = 15
+    frame_rate = system_config["idle_fps"]
     active_events = any(
         event.type not in (pygame.JOYAXISMOTION, pygame.MOUSEMOTION)
         or (event.type == pygame.JOYAXISMOTION and event.axis in (0, 1)
@@ -1430,7 +1435,7 @@ while running:
         for event in events
     )
     if active_events or home_warp_pending or startup_music_pending:
-        frame_rate = 60
+        frame_rate = system_config["launcher_fps"]
     joysticks = refresh_joysticks(joysticks, events)
     if input_locked:
         if IS_COMPOSITOR:
@@ -1448,7 +1453,7 @@ while running:
             library_notice_until = current_time + 10000
             print(library_notice, file=sys.stderr)
     if wizard is not None and not critical_warning:
-        frame_rate = 30
+        frame_rate = system_config["launcher_fps"]
         visual_preview.update(None, current_time)
         last_input_time = current_time
         wizard.poll()
@@ -1899,13 +1904,12 @@ while running:
 
                     if os.path.exists(CONFIG_FILE):
                         try:
-                            with open(CONFIG_FILE, "r") as f:
-                                system_config.update(json.load(f))
+                            system_config.update(load_settings(CONFIG_FILE))
                             STICK_DEADZONE = system_config["deadzone"]
                             SYSTEM_BRIGHTNESS = system_config["brightness"]
                             IDLE_BLANK_MS = system_config["sleep_timeout"] * 60000 if system_config["sleep_timeout"] > 0 else float('inf')
-                        except Exception:
-                            pass
+                        except (OSError, ValueError) as error:
+                            print(f"Cannot reload launcher settings: {error}", file=sys.stderr)
 
                     apply_hardware_brightness(SYSTEM_BRIGHTNESS)
                     is_blanked = False
@@ -1968,14 +1972,14 @@ while running:
     # --- SCREENSAVER RENDER BRANCH (Feature 9) ---
     if is_screensaver:
         visual_preview.update(None, current_time)
-        aero.draw(screen, charging=bool(battery and (battery["external_power"] or
-                  battery["status"].lower() == "charging")), night=night_active(system_config))
+        aero.draw(screen, charging=bool(external_power or (battery and (battery["external_power"] or
+                  battery["status"].lower() == "charging"))), night=night_active(system_config))
         clock_panel = rounded_panel((210, 70), theme_color("surface", 120), theme_color("glass", 140), 18)
         screen.blit(clock_panel, (295, 200))
         draw_shadow_text(screen, datetime.datetime.now().strftime("%H:%M"), title_font, 400, 221)
         draw_shadow_text(screen, "Press any button to resume", meta_font, SCREEN_WIDTH // 2, SCREEN_HEIGHT - 35, align="center", color=theme_color("text_muted"))
         if screensaver_snapshot is not None:
-            frame_rate = 60
+            frame_rate = system_config["launcher_fps"]
             alpha = max(0, 255 - int((current_time - screensaver_start) * 255 / 1000))
             if alpha:
                 screensaver_snapshot.set_alpha(alpha)
@@ -1993,24 +1997,27 @@ while running:
 
     prev_scroll_x = row_scroll_x[cat_idx]
     prev_scroll_y = scroll_y
+    # Preserve the original 60 FPS scrolling duration at the chosen frame rate.
+    scroll_step = 1 - (1 - LERP_SPEED) ** (60 / system_config["launcher_fps"])
     for i in range(len(categories)):
         target_scroll_x = item_indices[i] * SPACING_X
         if abs(target_scroll_x - row_scroll_x[i]) <= 0.5:
             row_scroll_x[i] = target_scroll_x
         else:
-            row_scroll_x[i] += (target_scroll_x - row_scroll_x[i]) * LERP_SPEED
-            frame_rate = 60
+            row_scroll_x[i] += (target_scroll_x - row_scroll_x[i]) * scroll_step
+            frame_rate = system_config["launcher_fps"]
     
     target_scroll_y = cat_idx * SPACING_Y
     if abs(target_scroll_y - scroll_y) <= 0.5:
         scroll_y = target_scroll_y
     else:
-        scroll_y += (target_scroll_y - scroll_y) * LERP_SPEED
-        frame_rate = 60
+        scroll_y += (target_scroll_y - scroll_y) * scroll_step
+        frame_rate = system_config["launcher_fps"]
     if raw_direction:
-        frame_rate = 60
+        frame_rate = system_config["launcher_fps"]
 
-    charging = bool(battery and (battery["external_power"] or battery["status"].lower() == "charging"))
+    charging = bool(external_power or (battery and (battery["external_power"] or
+                    battery["status"].lower() == "charging")))
     aero.draw(screen, row_scroll_x[cat_idx] - prev_scroll_x, scroll_y - prev_scroll_y,
               charging=charging, night=night_active(system_config))
 
@@ -2021,7 +2028,7 @@ while running:
     visual_preview.update(preview_dir, current_time)
     visual_preview.draw(screen, (SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2), current_time)
     if visual_preview.animating(current_time):
-        frame_rate = 60
+        frame_rate = system_config["launcher_fps"]
 
     now_str = datetime.datetime.now().strftime("%H:%M")
     notice = library_notice if library_notice_until == 0 or current_time < library_notice_until else ""
@@ -2128,6 +2135,11 @@ while running:
         b_col = theme_color("accent_warning") if is_low_battery(battery) else theme_color("accent")
         if fill_w:
             pygame.draw.rect(screen, b_col, (hud_x - 24, 24, fill_w, 8), border_radius=1)
+    if charging:
+        bolt = [(hud_x - 11, 23), (hud_x - 18, 28), (hud_x - 14, 28),
+                (hud_x - 17, 33), (hud_x - 9, 27), (hud_x - 13, 27)]
+        pygame.draw.polygon(screen, theme_color("specular"), bolt)
+        pygame.draw.polygon(screen, theme_color("text_on_accent"), bolt, width=1)
     hud_x -= 38
     percent_text = f"{battery['percent']}%" if battery is not None else "--%"
     draw_shadow_text(screen, percent_text, meta_font, hud_x, 20, align="right")
@@ -2143,8 +2155,10 @@ while running:
     hud_x -= 22
 
     # 4. Thermal Monitor HUD (Feature 11)
-    temp_str = f"{cpu_temp_c}°C"
-    temp_col = theme_color("accent") if cpu_temp_c < 60 else (theme_color("accent_warning") if cpu_temp_c < 75 else theme_color("accent_dim"))
+    temp_str = f"{cpu_temp_c}°C" if cpu_temp_c is not None else "--°C"
+    temp_col = theme_color("text_muted") if cpu_temp_c is None else (
+        theme_color("temperature_critical") if cpu_temp_c >= TEMP_CRITICAL_C else
+        theme_color("temperature_warning") if cpu_temp_c >= TEMP_WARNING_C else theme_color("accent"))
     draw_shadow_text(screen, temp_str, meta_font, hud_x, 20, align="right", color=temp_col)
     hud_x -= (meta_font.size(temp_str)[0] + 16)
 

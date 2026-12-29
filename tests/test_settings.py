@@ -48,24 +48,28 @@ class SettingsServicesTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "nmcli could not be started"):
                 service.run(["nmcli"])
         with patch.object(bluetooth_audio.shutil, "which", return_value="/usr/bin/bluetoothctl"), \
-             patch.object(bluetooth_audio.subprocess, "run", return_value=Mock(stdout="No default controller available")):
+             patch.object(bluetooth_audio.subprocess, "run", return_value=Mock(
+                 stdout="No default controller available", stderr="")):
             with self.assertRaisesRegex(RuntimeError, "No default controller"):
                 bluetooth_audio.command("devices")
 
     def test_bluetooth_lists_audio_and_connects_or_disconnects(self):
         with patch.object(bluetooth_audio, "command", side_effect=[
-                "", "Device AA:BB:CC:DD:EE:FF Earbuds\nDevice 00:11:22:33:44:55 Mouse",
+                "Powered: yes", "", "Device AA:BB:CC:DD:EE:FF Earbuds\nDevice 00:11:22:33:44:55 Mouse",
                 "Icon: audio-headset\nPaired: yes\nConnected: no", "Icon: input-mouse"]):
-            devices, mock = bluetooth_audio.scan(on_device=True)
-        self.assertFalse(mock)
-        self.assertEqual(len(devices), 1)
-        with patch.object(bluetooth_audio, "command") as command:
-            bluetooth_audio.toggle(devices[0], on_device=True)
+            state = bluetooth_audio.scan(on_device=True)
+        self.assertFalse(state.mock)
+        self.assertEqual(len(state.devices), 2)
+        self.assertTrue(state.devices[0]["audio"])
+        with patch.object(bluetooth_audio, "command") as command, \
+             patch.object(bluetooth_audio, "device_info", side_effect=[
+                 state.devices[0], dict(state.devices[0], connected=True, trusted=True),
+                 dict(state.devices[0], connected=True), state.devices[0]]):
+            bluetooth_audio.toggle(state.devices[0], on_device=True)
             self.assertEqual(command.call_args.args[-2:], ("connect", "AA:BB:CC:DD:EE:FF"))
-            devices[0]["connected"] = True
-            bluetooth_audio.toggle(devices[0], on_device=True)
+            bluetooth_audio.toggle(dict(state.devices[0], connected=True), on_device=True)
             self.assertEqual(command.call_args.args[0], "disconnect")
-        self.assertEqual(bluetooth_audio.scan(on_device=False), ([], True))
+        self.assertTrue(bluetooth_audio.scan(on_device=False).mock)
 
     def test_setup_wizard_saves_deadzone_favorites_and_default(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -73,7 +77,8 @@ class SettingsServicesTests(unittest.TestCase):
             settings = root / "settings.json"
             library = root / "library.json"
             game = {"name": "Game", "dir": str(root / "game"), "exec": "game", "category": "Games"}
-            with patch("src.setup_wizard.service.scan_wifi", return_value=([], "Offline", "Unavailable", True)), \
+            with patch("src.setup_wizard.service.scan_wifi", return_value=service.WifiState(
+                    [], "Offline", "Unavailable", True)), \
                  patch("src.setup_wizard.MenuSounds") as sounds:
                 wizard = SetupWizard([{"id": "games", "items": [game]}], settings, library)
                 try:
@@ -202,22 +207,30 @@ class SettingsServicesTests(unittest.TestCase):
 
     def test_nmcli_escaped_networks_and_arguments(self):
         def fake_run(args, timeout=15):
-            if "wifi" in args:
+            if args[1:3] == ["radio", "wifi"]:
+                return "enabled"
+            if "list" in args:
                 return r"*:Cafe\: Guest:89:WPA2" + "\n:Open:40:--"
             if "status" in args:
                 return "wlan0:wifi:connected"
-            return "192.168.1.4/24"
+            if "GENERAL.CON-UUID" in args:
+                return "uuid1"
+            if "802-11-wireless.ssid" in args:
+                return "Cafe: Guest"
+            if "IP4.ADDRESS" in args:
+                return "192.168.1.4/24"
+            return "uuid1:802-11-wireless"
         with patch.object(service, "run", side_effect=fake_run), patch.object(service, "is_wsl", return_value=False):
-            networks, current, address, mock = service.scan_wifi()
-        self.assertEqual((current, address, mock), ("Cafe: Guest", "192.168.1.4", False))
+            state = service.scan_wifi()
+        self.assertEqual((state.ssid, state.ip, state.mock), ("Cafe: Guest", "192.168.1.4", False))
         with patch.object(service, "run") as run:
-            service.connect_wifi(networks[0], "p'; $word")
-        run.assert_called_once_with(["nmcli", "dev", "wifi", "connect", "Cafe: Guest",
-                                     "password", "p'; $word"], timeout=45)
+            service.connect_wifi(dict(state.networks[0], uuid=""), "p'; $word")
+        run.assert_called_once_with(["nmcli", "--wait", "40", "dev", "wifi", "connect", "Cafe: Guest",
+                                     "password", "p'; $word", "ifname", "wlan0"], timeout=45)
 
     def test_wsl_missing_tools_and_audio_fallback(self):
         with patch.object(service.shutil, "which", return_value=None), patch.object(service, "is_wsl", return_value=True):
-            self.assertTrue(service.scan_wifi()[3])
+            self.assertTrue(service.scan_wifi().mock)
             self.assertTrue(service.query_display()[1])
         with patch.object(service, "run", side_effect=[RuntimeError("no amixer"), ""]) as run:
             service.set_audio(volume=40)
@@ -258,6 +271,22 @@ class SettingsServicesTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 save_settings(data, path)
             self.assertEqual(load_settings(path)["moonlight"]["host"], "192.168.0.5")
+
+    def test_launcher_frame_limits_have_defaults_and_reject_out_of_range_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            path.write_text('{"brightness": 75}')
+            values = load_settings(path)
+            self.assertEqual((values["idle_fps"], values["launcher_fps"]), (5, 30))
+            values.update(idle_fps=15, launcher_fps=60)
+            save_settings(values, path)
+            for key, invalid in (("idle_fps", 16), ("launcher_fps", 61),
+                                 ("idle_fps", 0), ("launcher_fps", -1),
+                                 ("idle_fps", True), ("launcher_fps", 30.5)):
+                with self.subTest(key=key, invalid=invalid), self.assertRaises(ValueError):
+                    save_settings(dict(values, **{key: invalid}), path)
+            saved = load_settings(path)
+            self.assertEqual((saved["idle_fps"], saved["launcher_fps"]), (15, 60))
 
     def test_global_swap_reverses_events_and_held_buttons(self):
         with patch.object(controller_support, "_swap_ab", False), \
@@ -412,7 +441,261 @@ class SettingsServicesTests(unittest.TestCase):
         self.assertEqual(keyboard.action("select"), "done")
 
 
+class ConnectivityServicesTests(unittest.TestCase):
+    def test_wifi_reads_active_ssid_not_profile_name_or_scan_marker(self):
+        with patch.object(service, "is_wsl", return_value=False), \
+             patch.object(service, "run", side_effect=[
+                 "enabled", "eth0:ethernet:connected\nwlan0:wifi:connected (externally)",
+                 "home-uuid", "Actual SSID", "192.168.1.8/24", "home-uuid:wifi",
+                 "Actual SSID", ":Actual SSID:30:WPA2\n:Other:90:--\n:Actual SSID:80:WPA2"]):
+            state = service.scan_wifi()
+        self.assertEqual((state.ssid, state.ip, state.device), ("Actual SSID", "192.168.1.8", "wlan0"))
+        self.assertEqual(len(state.networks), 2)
+        self.assertEqual(state.networks[0]["signal"], "80")
+        self.assertTrue(state.networks[0]["active"])
+        self.assertEqual(state.networks[0]["uuid"], "home-uuid")
+
+    def test_wifi_failed_scan_preserves_connected_status_and_reports_error(self):
+        with patch.object(service, "is_wsl", return_value=False), \
+             patch.object(service, "run", side_effect=[
+                 "enabled", "wlan0:wifi:connected", "home-uuid", "Hidden SSID",
+                 "192.168.1.8/24", "", RuntimeError("Scan denied")]):
+            state = service.scan_wifi()
+        self.assertEqual((state.ssid, state.ip, state.error), ("Hidden SSID", "192.168.1.8", "Scan denied"))
+        self.assertTrue(state.networks[0]["active"])
+        self.assertEqual(state.networks[0]["uuid"], "home-uuid")
+
+    def test_wifi_off_missing_and_unmanaged_adapters_do_not_scan(self):
+        for radio, devices, message in (
+                ("disabled", "wlan0:wifi:unavailable", ""),
+                ("enabled", "", "No Wi-Fi adapter"),
+                ("enabled", "wlan0:wifi:unmanaged", "NetworkManager must manage")):
+            with self.subTest(devices=devices), patch.object(service, "is_wsl", return_value=False), \
+                 patch.object(service, "run", side_effect=[radio, devices]) as run:
+                state = service.scan_wifi()
+                self.assertIn(message, state.error)
+                self.assertEqual(run.call_count, 2)
+
+    def test_saved_wifi_reuses_credentials_and_radio_actions_are_scoped(self):
+        network = dict(ssid="Home", security="WPA2", uuid="saved-uuid", device="wlan0")
+        with patch.object(service, "run") as run:
+            service.connect_wifi(network, None)
+            service.set_wifi_power(False)
+            service.disconnect_wifi("wlan0")
+        self.assertEqual(run.call_args_list, [
+            call(["nmcli", "--wait", "40", "connection", "up", "uuid", "saved-uuid",
+                  "ifname", "wlan0"], timeout=45),
+            call(["nmcli", "radio", "wifi", "off"]),
+            call(["nmcli", "--wait", "15", "device", "disconnect", "wlan0"], timeout=20)])
+        with patch.object(service, "run") as run:
+            service.connect_wifi(network, "new secret")
+        self.assertEqual(run.call_args_list, [
+            call(["nmcli", "connection", "modify", "uuid", "saved-uuid",
+                  "802-11-wireless-security.psk", "new secret"]),
+            call(["nmcli", "--wait", "40", "connection", "up", "uuid", "saved-uuid",
+                  "ifname", "wlan0"], timeout=45)])
+        with patch.object(service, "run") as run:
+            with self.assertRaisesRegex(ValueError, "password"):
+                service.connect_wifi(network, "")
+            with self.assertRaisesRegex(RuntimeError, "Enterprise"):
+                service.connect_wifi(dict(network, uuid="", security="WPA2 802.1X"), "secret")
+            run.assert_not_called()
+
+    def test_nmcli_parsing_uses_a_stable_locale(self):
+        with patch.object(service.subprocess, "run", return_value=Mock(stdout=" Cafe: Guest \n")) as run:
+            self.assertEqual(service.run(["nmcli", "--escape", "no", "-g", "802-11-wireless.ssid",
+                                          "connection", "show", "uuid", "home"]), " Cafe: Guest ")
+        self.assertEqual(run.call_args.kwargs["env"]["LC_ALL"], "C")
+
+    def test_same_ssid_with_different_security_has_only_one_connected_row(self):
+        with patch.object(service, "is_wsl", return_value=False), \
+             patch.object(service, "run", side_effect=[
+                 "enabled", "wlan0:wifi:connected", "home-uuid", "Home",
+                 "192.168.1.8/24", "", ":Home:90:--\n*:Home:20:WPA2"]):
+            state = service.scan_wifi()
+        self.assertEqual([item["security"] for item in state.networks if item["active"]], ["WPA2"])
+
+    def test_bluetooth_pairing_registers_agent_and_trusts_before_connect(self):
+        device = dict(address="AA:BB:CC:DD:EE:FF", name="Controller", paired=False, connected=False)
+        with patch.object(bluetooth_audio, "command") as command, \
+             patch.object(bluetooth_audio, "device_info", side_effect=[
+                 device, dict(device, paired=True), dict(device, paired=True, connected=True, trusted=True)]):
+            self.assertEqual(bluetooth_audio.toggle(device, on_device=True), "Connected to Controller")
+        self.assertEqual(command.call_args_list, [
+            call("power", "on"),
+            call("--agent", "NoInputNoOutput", "--timeout", "30", "pair", device["address"], timeout=35),
+            call("trust", device["address"]),
+            call("--timeout", "20", "connect", device["address"], timeout=25)])
+        with patch.object(bluetooth_audio, "command") as command, \
+             patch.object(bluetooth_audio, "device_info", return_value=device):
+            with self.assertRaisesRegex(RuntimeError, "Pairing did not complete"):
+                bluetooth_audio.toggle(device, on_device=True)
+        self.assertFalse(any("connect" in args.args for args in command.call_args_list))
+
+    def test_bluetooth_refresh_does_not_scan_and_stale_pairing_is_not_removed(self):
+        device = dict(address="AA:BB:CC:DD:EE:FF", name="Controller", paired=False, connected=False)
+        with patch.object(bluetooth_audio, "command", side_effect=[
+                "Powered: yes", f'Device {device["address"]} Controller',
+                "Alias: Controller\nIcon: input-gaming\nPaired: yes\nConnected: yes\nTrusted: yes"]) as command:
+            state = bluetooth_audio.scan(on_device=True, discover=False)
+        self.assertTrue(state.devices[0]["connected"])
+        self.assertFalse(state.devices[0]["audio"])
+        self.assertFalse(any("scan" in args.args for args in command.call_args_list))
+        with patch.object(bluetooth_audio, "command") as command, \
+             patch.object(bluetooth_audio, "device_info", side_effect=[
+                 dict(device, paired=True), dict(device, paired=True, connected=True, trusted=True)]):
+            bluetooth_audio.toggle(device, on_device=True)
+        self.assertFalse(any("pair" in args.args for args in command.call_args_list))
+
+    def test_bluetooth_zero_exit_errors_and_unconfirmed_connection_are_reported(self):
+        with patch.object(bluetooth_audio.shutil, "which", return_value="/usr/bin/bluetoothctl"), \
+             patch.object(bluetooth_audio.subprocess, "run", return_value=Mock(
+                 stdout="\x1b[0;31mFailed to connect: org.bluez.Error.Failed\x1b[0m", stderr="")):
+            with self.assertRaisesRegex(RuntimeError, "Failed to connect"):
+                bluetooth_audio.command("connect", "AA:BB:CC:DD:EE:FF")
+        device = dict(address="AA:BB:CC:DD:EE:FF", name="Headset", paired=True, connected=False)
+        with patch.object(bluetooth_audio, "command"), \
+             patch.object(bluetooth_audio, "device_info", return_value=device):
+            with self.assertRaisesRegex(RuntimeError, "did not connect"):
+                bluetooth_audio.toggle(device, on_device=True)
+        with patch.object(bluetooth_audio, "command", side_effect=["", "Powered: no"]):
+            with self.assertRaisesRegex(RuntimeError, "power did not change"):
+                bluetooth_audio.set_power(True)
+
+    def test_bluetooth_audio_routes_existing_streams_and_reports_missing_output(self):
+        device = {"address": "AA:BB:CC:DD:EE:FF"}
+        sink = "bluez_output.AA_BB_CC_DD_EE_FF.1"
+        with patch.object(service, "run", side_effect=[
+                '[{"name":"wired"},{"name":"' + sink + '","properties":{}}]',
+                '[{"index":7}]', "", ""]) as run:
+            service.select_bluetooth_audio(device)
+        self.assertEqual(run.call_args_list[-2:], [
+            call(["pactl", "set-default-sink", sink]), call(["pactl", "move-sink-input", "7", sink])])
+        with patch.object(service, "run", return_value="[]"):
+            with self.assertRaisesRegex(RuntimeError, "No Bluetooth audio output"):
+                service.select_bluetooth_audio(device)
+
+
 class SettingsUiTests(unittest.TestCase):
+    def test_controller_adjusts_and_saves_launcher_frame_limits_with_caps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            with patch.object(service, "scan_wifi", return_value=service.WifiState()), \
+                 patch.object(settings_app, "load_settings", side_effect=lambda: load_settings(path)), \
+                 patch.object(settings_app, "save_settings",
+                              side_effect=lambda values: save_settings(values, path)):
+                app = settings_app.SettingsApp()
+                try:
+                    app.future.result(timeout=3)
+                    app.poll()
+                    app.category, app.panel = 5, True
+                    for key, default, maximum in (("idle_fps", 5, 15), ("launcher_fps", 30, 60)):
+                        app.selected = next(i for i, row in enumerate(app.rows()) if row[1] == key)
+                        app.action(app.event_action(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RIGHT)))
+                        self.assertEqual(load_settings(path)[key], default + 1)
+                        app.settings[key] = maximum
+                        app.action("right")
+                        self.assertEqual(load_settings(path)[key], maximum)
+                        app.settings[key] = 1
+                        app.action("left")
+                        self.assertEqual(load_settings(path)[key], 1)
+                finally:
+                    app.worker.shutdown(wait=True, cancel_futures=True)
+                    pygame.quit()
+
+    def test_wifi_controller_menu_displays_connection_and_reuses_saved_password(self):
+        active = dict(ssid="Home", signal="80", security="WPA2", active=True, uuid="home", device="wlan0")
+        saved = dict(active, ssid="Guest", active=False, uuid="guest")
+        state = service.WifiState([active, saved], "Home", "192.168.1.8", enabled=True, device="wlan0")
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(service, "scan_wifi", return_value=state), \
+             patch.object(service, "connect_wifi") as connect, \
+             patch.object(settings_app, "load_settings",
+                          side_effect=lambda: load_settings(Path(directory) / "settings.json")):
+            app = settings_app.SettingsApp()
+            try:
+                app.future.result(timeout=3)
+                app.poll()
+                app.panel = True
+                app.action("select")
+                self.assertIsNone(app.osk)
+                self.assertIn("Already connected to Home", app.toast)
+                with patch.object(app, "text", wraps=app.text) as text:
+                    app.draw()
+                self.assertIn("SSID: Home   IP: 192.168.1.8", [item.args[0] for item in text.call_args_list])
+                self.assertIn("Saved: Guest", app.rows()[1][0])
+                app.action("down")
+                app.action("select")
+                app.future.result(timeout=3)
+                app.poll()
+                connect.assert_called_once_with(saved, None)
+                app.future.result(timeout=3)
+                app.poll()
+                app.activate("wifi_password", saved)
+                self.assertTrue(app.osk.secret)
+                app.next_connectivity = 0
+                app.poll()
+                self.assertIsNone(app.future)
+            finally:
+                app.worker.shutdown(wait=True, cancel_futures=True)
+                pygame.quit()
+
+    def test_bluetooth_controller_menu_routes_audio_disconnects_and_confirms_forgetting(self):
+        device = dict(name="Headset", address="AA:BB:CC:DD:EE:FF", paired=True,
+                      connected=True, audio=True, trusted=True)
+        states = [bluetooth_audio.BluetoothState([device], powered=True),
+                  bluetooth_audio.BluetoothState([dict(device, connected=False)], powered=True),
+                  bluetooth_audio.BluetoothState(powered=True)]
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(service, "scan_wifi", return_value=service.WifiState()), \
+             patch.object(settings_app, "load_settings",
+                          side_effect=lambda: load_settings(Path(directory) / "settings.json")), \
+             patch.object(bluetooth_audio, "read_state", side_effect=states) as refresh, \
+             patch.object(bluetooth_audio, "scan") as scan, \
+             patch.object(bluetooth_audio, "toggle", return_value="Disconnected") as toggle, \
+             patch.object(bluetooth_audio, "forget", return_value=None) as forget, \
+             patch.object(service, "select_bluetooth_audio") as audio:
+            app = settings_app.SettingsApp()
+            try:
+                app.future.result(timeout=3)
+                app.poll()
+                app.category = 6
+                app.enter_category()
+                app.future.result(timeout=3)
+                app.poll()
+                self.assertTrue(app.bluetooth_powered)
+                app.selected = next(i for i, row in enumerate(app.rows()) if row[1] == "bluetooth_audio")
+                app.action("select")
+                app.future.result(timeout=3)
+                app.poll()
+                audio.assert_called_once_with(device)
+                app.selected = next(i for i, row in enumerate(app.rows()) if row[1] == "bluetooth_device")
+                app.action("select")
+                app.future.result(timeout=3)
+                app.poll()
+                app.future.result(timeout=3)
+                app.poll()
+                toggle.assert_called_once_with(device)
+                self.assertEqual(refresh.call_count, 2)
+                scan.assert_not_called()
+                self.assertFalse(app.bluetooth_devices[0]["connected"])
+                self.assertFalse(any(row[1] == "bluetooth_audio" for row in app.rows()))
+                app.selected = next(i for i, row in enumerate(app.rows()) if row[1] == "bluetooth_forget")
+                app.action("select")
+                self.assertEqual(app.confirm, "forget Bluetooth device")
+                forget.assert_not_called()
+                app.draw()
+                app.action("select")
+                app.future.result(timeout=3)
+                app.poll()
+                forget.assert_called_once_with(dict(device, connected=False))
+                app.future.result(timeout=3)
+                app.poll()
+                self.assertEqual(app.bluetooth_devices, [])
+            finally:
+                app.worker.shutdown(wait=True, cancel_futures=True)
+                pygame.quit()
+
     def test_protected_update_restarts_without_opening_a_terminal_installer(self):
         app = settings_app.SettingsApp.__new__(settings_app.SettingsApp)
         app.future = Mock()
@@ -444,7 +727,7 @@ class SettingsUiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
             with patch.object(service, "scan_wifi",
-                              return_value=([], "none", "none", False)), \
+                              return_value=service.WifiState([], "none", "none")), \
                  patch.object(service, "set_launcher_autostart") as autostart, \
                  patch.object(settings_app, "load_settings",
                               side_effect=lambda: load_settings(path)), \
@@ -467,7 +750,7 @@ class SettingsUiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
             with patch.dict(os.environ, {"SLABZERO_LAUNCHER_PARENT": "1"}), \
-                 patch.object(service, "scan_wifi", return_value=([], "none", "none", False)), \
+                 patch.object(service, "scan_wifi", return_value=service.WifiState([], "none", "none")), \
                  patch.object(settings_app, "load_settings", side_effect=lambda: load_settings(path)), \
                  patch("helpers.warp_transition.play_warp") as warp:
                 app = settings_app.SettingsApp()
@@ -482,7 +765,7 @@ class SettingsUiTests(unittest.TestCase):
     def test_long_lists_show_more_rows_and_indicate_scroll_position(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
-            with patch.object(service, "scan_wifi", return_value=([], "none", "none", False)), \
+            with patch.object(service, "scan_wifi", return_value=service.WifiState([], "none", "none")), \
                  patch.object(settings_app, "load_settings", side_effect=lambda: load_settings(path)):
                 app = settings_app.SettingsApp()
                 try:
@@ -541,7 +824,7 @@ class SettingsUiTests(unittest.TestCase):
                     self.assertIn("Refresh networks", labels)
                     app.networks = []
                     labels, arrows, _ = draw_and_capture()
-                    self.assertEqual((app.selected, app.scroll), (0, 0))
+                    self.assertEqual((app.selected, app.scroll), (1, 0))
                     self.assertIn("Refresh networks", labels)
                     self.assertFalse(arrows)
 
@@ -573,7 +856,7 @@ class SettingsUiTests(unittest.TestCase):
         network = {"ssid": "Network", "signal": "80", "security": "WPA2", "active": False}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
-            with patch.object(service, "scan_wifi", return_value=([network], "none", "none", False)), \
+            with patch.object(service, "scan_wifi", return_value=service.WifiState([network], "none", "none")), \
                  patch.object(service, "connect_wifi") as connect, \
                  patch.object(settings_app, "load_settings", side_effect=lambda: load_settings(path)):
                 app = settings_app.SettingsApp()

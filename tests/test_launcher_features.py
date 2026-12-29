@@ -16,7 +16,9 @@ import pygame
 
 from helpers.app_icons import AppIconLoader, cached_icon_scale, draw_visible_icon
 from helpers.aero_theme import AeroBackground, copy_frame_to_display, draw_glass_row, night_active
-from helpers.battery_monitor import DischargeEstimator, format_runtime, is_low_battery, read_battery
+from helpers.battery_monitor import (
+    DischargeEstimator, format_runtime, is_low_battery, read_battery, read_external_power,
+)
 from helpers.library_state import load_library_state, save_library_state
 from helpers.storage_stats import scan_storage
 from helpers.theme import color, load_theme
@@ -171,17 +173,19 @@ class WarpTransitionTests(unittest.TestCase):
         self.assertEqual(pygame.image.tobytes(screen, "RGB"), first)
 
     def test_warp_duration_and_clean_final_frame(self):
-        for entering in (False, True):
-            with self.subTest(entering=entering):
+        for entering, fps in ((False, 30), (True, 60)):
+            with self.subTest(entering=entering, fps=fps):
                 screen = pygame.Surface((80, 48))
                 screen.fill((30, 80, 120))
                 original = pygame.image.tobytes(screen, "RGB")
                 with patch("helpers.warp_transition.pygame.time.get_ticks", side_effect=[0, 0, 130, 260]), \
-                     patch("helpers.warp_transition.pygame.time.Clock"), \
+                     patch("helpers.warp_transition.pygame.time.Clock") as clock, \
                      patch("helpers.warp_transition.pygame.display.flip") as flip, \
                      patch("helpers.warp_transition.pygame.event.pump"):
-                    play_warp(screen, entering)
+                    play_warp(screen, entering, fps=fps)
                 self.assertEqual(flip.call_count, 3)
+                self.assertEqual([args.args for args in clock.return_value.tick.call_args_list],
+                                 [(fps,), (fps,)])
                 expected = original if entering else bytes(len(original))
                 self.assertEqual(pygame.image.tobytes(screen, "RGB"), expected)
 
@@ -619,6 +623,21 @@ class ImagePreviewTests(unittest.TestCase):
 
 
 class BatteryTests(unittest.TestCase):
+    def test_external_power_is_detected_without_a_battery_gauge(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertFalse(read_external_power(root / "missing"))
+            adapter = root / "usb"
+            adapter.mkdir()
+            for kind in ("Mains", "USB", "USB_PD"):
+                with self.subTest(kind=kind):
+                    (adapter / "type").write_text(kind)
+                    (adapter / "online").write_text("1")
+                    self.assertTrue(read_external_power(root))
+                    self.assertIsNone(read_battery(root))
+                    (adapter / "online").write_text("0")
+                    self.assertFalse(read_external_power(root))
+
     def test_missing_gauge_and_max17048_supply(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

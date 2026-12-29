@@ -85,7 +85,7 @@ def draw_warp(screen, frame, progress, entering, center=None):
     _RadialWarp(frame).draw(screen, progress, entering, center)
 
 
-def play_warp(screen, entering, center=None, duration_ms=260, presenter=None):
+def play_warp(screen, entering, center=None, duration_ms=260, presenter=None, fps=60):
     renderer = _RadialWarp(screen.copy())
     clock = pygame.time.Clock()
     start = pygame.time.get_ticks()
@@ -98,7 +98,7 @@ def play_warp(screen, entering, center=None, duration_ms=260, presenter=None):
         pygame.event.pump()
         if progress >= 1.0:
             break
-        clock.tick(60)
+        clock.tick(fps)
 
 
 class WarpPresenter:

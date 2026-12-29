@@ -47,14 +47,17 @@ directly between their frames.
 
 ### Idle performance
 
-The menu keeps its animated Aero background at 15 FPS while idle, and uses
-60 FPS for scrolling, held navigation, slideshow crossfades and transitions.
+The menu keeps its animated Aero background at 5 FPS while idle, and uses
+30 FPS for scrolling, held navigation, slideshow crossfades and transitions.
+Change **System & Power > Idle FPS** (1-15) and **Launcher FPS** (1-60) with
+left/right in Settings. Changes are saved and applied when returning to the
+launcher; older configurations automatically receive the 5/30 FPS defaults.
 Bubble movement follows elapsed time, so lowering the render rate does not
 slow the animation. Foreground text, icons and panels are reused until their
 displayed state changes; the clock/FPS readout refreshes at most once a second.
 A blanked screen is presented once, and static game overlays redraw only on
 input or a status change. Controller deadzone noise does not keep the menu at
-60 FPS. All launcher/transition loops use sleeping
+the active frame rate. All launcher/transition loops use sleeping
 `Clock.tick`, not a busy-loop tick.
 
 The mixer uses a 2048-sample buffer: 48 kHz in Sway (the usual PipeWire graph
@@ -64,6 +67,14 @@ are 44.1 kHz; SDL converts them for the 48 kHz output. Game audio-stream
 polling runs only when games exist. Image slideshows do not play
 audio or change the music volume. Images are cover-fitted off the UI thread,
 not while drawing, with at most 24 scaled surfaces cached for the selected app.
+
+The HUD battery icon shows a lightning bolt while charging or connected to
+external power, including when no battery gauge is available. The SoC temperature
+is orange from 70°C and red from 80°C. These are advisory Radxa Zero 3W/3E UI
+warnings, not changes to the kernel's thermal protection. Thresholds are
+`TEMP_WARNING_C` / `TEMP_CRITICAL_C` in `src/launcher.py`; the colors are
+`temperature_warning` / `temperature_critical` in `helpers/theme.json`.
+An unreadable temperature sensor displays `--°C`, not a simulated cool value.
 
 A four-second, warmed-up idle profile with dummy SDL video/audio on the
 development host measured about 29% CPU before optimization and 7% afterward,
@@ -266,10 +277,23 @@ Open the **Settings** tile under System. Use the D-pad or arrow keys to select a
 category, A/Enter to enter or select, left/right to adjust a value, and B/Esc
 to return to the sidebar or launcher. Long lists show a scrollbar and arrows;
 move up or down to reveal more options. The on-screen keyboard also accepts
-physical keyboard input; its password field is masked. Wi-Fi connections use
-NetworkManager (`nmcli`); WSL without `nmcli` shows clearly labeled sample
-networks that cannot be connected. NetworkManager must manage the Wi-Fi device
-and the logged-in user must have permission to change network settings.
+physical keyboard input; its password field is masked. **Wi-Fi** shows the
+active connection's actual SSID and IP, even when the network is missing from
+scan results. Connected and saved networks appear first; duplicate access
+points are collapsed. Selecting a saved network reuses NetworkManager's saved
+credentials, while new secured networks open the controller-operated password
+keyboard. **Change password** lets you replace a saved password. Selecting an
+already connected network does not reconnect or ask for its password.
+The panel includes Wi-Fi power, a confirmed disconnect action, and manual
+refresh. Status refreshes every 10 seconds while the panel is open; background
+refresh does not request a new radio scan.
+
+Wi-Fi uses NetworkManager (`nmcli`); WSL without `nmcli` shows labeled sample
+networks that cannot be connected. NetworkManager must manage the Wi-Fi
+adapter, and the logged-in user must have permission to change connections.
+An unmanaged adapter or failed scan is reported rather than silently showing
+an offline device. Enterprise/EAP networks require a preconfigured
+NetworkManager profile; the password keyboard configures personal networks.
 
 Display changes are applied to all Sway outputs and written to
 `~/.config/sway/config.d/display.conf` only after Sway accepts them. Restart
@@ -287,10 +311,22 @@ It can also be reopened through **System & Power > Run Setup Wizard**. Connect
 or skip Wi-Fi, check the stick and adjust its deadzone, then select favorites
 and optionally set a default focused app. Changes are saved on completion.
 
-**Audio > Scan Bluetooth audio** lists detected audio devices; select a device
-to pair/connect or disconnect it. BlueZ, `bluetoothctl`, an enabled adapter,
-and any required pairing authorization must be available. Non-Radxa desktops
-show an unavailable stub.
+**Bluetooth** is a dedicated panel with adapter power, **Scan for new devices**,
+and **Refresh paired devices**. It lists controllers and other devices as well
+as headphones, with explicit **Pair & connect**, **Connect**, **Disconnect**,
+and confirmed **Forget** actions. Put a new device in pairing mode before
+scanning. Existing devices/status are refreshed without repeatedly starting
+discovery, and connect/disconnect success is checked against BlueZ device state.
+Pairing registers a `NoInputNoOutput` agent for controller-friendly Just Works
+devices; devices requiring a PIN/passkey need pairing through the system's
+Bluetooth tools first.
+
+For connected headphones, choose **Use for audio** to set the PipeWire/PulseAudio
+output and move current playback streams to it. **Audio > Scan Bluetooth audio**
+remains a shortcut for audio devices. BlueZ, `bluetoothctl`, PipeWire/WirePlumber
+and the Bluetooth audio plugin must be available (included by the installer).
+Missing adapters, blocked power, pairing failures, and missing audio outputs
+are reported in the menu. Non-Radxa desktops retain the unavailable stub.
 
 **System & Power > Performance** selects Battery Saver (`powersave`), Balanced
 (`schedutil`, or `ondemand` if unavailable), or Turbo (`performance`). The
