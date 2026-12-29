@@ -184,7 +184,7 @@ PROFILE
     cat > "$WORK_DIR/autologin.conf" <<EOF
 [Service]
 ExecStart=
-ExecStart=-/sbin/agetty --autologin $USER_NAME --noclear %I \$TERM
+ExecStart=-/sbin/agetty --noissue --autologin $USER_NAME --noclear %I \$TERM
 EOF
     local override=/etc/systemd/system/getty@tty1.service.d/autologin.conf
     if ! sudo cmp -s "$WORK_DIR/autologin.conf" "$override"; then
@@ -212,6 +212,78 @@ EOF
     sudo install -d -m 755 /etc/sudoers.d
     sudo install -m 440 -o root -g root \
         "$WORK_DIR/slabzero-power" /etc/sudoers.d/slabzero-power
+}
+
+configure_boot_splash() {
+    local boot="${1:-/boot}" etc="${2:-/etc}" target kind
+    local theme=/usr/share/plymouth/themes/slabzero
+    if [[ -f "$boot/armbianEnv.txt" ]]; then
+        kind=armbian
+        target="$boot/armbianEnv.txt"
+        python3 - "$target" > "$WORK_DIR/boot-splash-config" <<'PY'
+import pathlib
+import re
+import sys
+
+lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+values = {}
+kept = []
+for line in lines:
+    match = re.match(r"^(verbosity|bootlogo|extraargs)=(.*)$", line)
+    if not match:
+        kept.append(line)
+        continue
+    key, value = match.groups()
+    if key in values:
+        sys.exit(f"Duplicate {key} in armbianEnv.txt; resolve it before enabling the splash.")
+    if "'" in value or '"' in value or "\\" in value:
+        sys.exit(f"Unsupported quoted/escaped {key} in armbianEnv.txt; configure the splash manually.")
+    values[key] = value
+args = values.get("extraargs", "").split()
+options = ["quiet", "splash", "loglevel=3", "systemd.show_status=false",
+           "vt.global_cursor_default=0", "logo.nologo", "plymouth.ignore-serial-consoles"]
+keys = {option.split("=")[0] for option in options}
+args = [arg for arg in args if arg.split("=")[0] not in keys]
+kept.extend(["verbosity=1", "bootlogo=false", "extraargs=" + " ".join(args + options)])
+print("\n".join(kept))
+PY
+    elif [[ -f "$etc/default/grub" ]] && command -v update-grub >/dev/null; then
+        kind=grub
+        target="$etc/default/grub.d/99-slabzero-splash.cfg"
+        printf '%s\n' \
+            'GRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX_DEFAULT:-} quiet splash loglevel=3 systemd.show_status=false vt.global_cursor_default=0 logo.nologo plymouth.ignore-serial-consoles"' \
+            > "$WORK_DIR/boot-splash-config"
+    else
+        echo "Boot splash requires /boot/armbianEnv.txt or GRUB with update-grub; no boot configuration was changed." >&2
+        return 1
+    fi
+
+    status "Installing the SlabZero Plymouth boot splash"
+    sudo apt-get install -y plymouth plymouth-themes initramfs-tools
+    sudo install -d "$theme" "$(dirname "$target")"
+    sudo install -m 644 "$ROOT/config/plymouth/slabzero.plymouth" "$ROOT/config/plymouth/slabzero.script" "$theme/"
+    python3 - "$ROOT/assets/branding/slab-zero-logo.png" "$WORK_DIR/boot-logo.png" <<'PY'
+from PIL import Image
+import sys
+
+with Image.open(sys.argv[1]) as image:
+    image.thumbnail((256, 256), Image.Resampling.LANCZOS)
+    image.save(sys.argv[2])
+PY
+    sudo install -m 644 "$WORK_DIR/boot-logo.png" "$theme/logo.png"
+    if ! sudo cmp -s "$WORK_DIR/boot-splash-config" "$target"; then
+        if sudo test -e "$target"; then
+            sudo cp -a "$target" "${target}.slabzero-backup-$(date +%Y%m%d%H%M%S)"
+        fi
+        sudo install -m 644 "$WORK_DIR/boot-splash-config" "$target"
+    fi
+    sudo plymouth-set-default-theme slabzero
+    sudo update-initramfs -u -k all
+    if [[ "$kind" == grub ]]; then
+        sudo update-grub
+    fi
+    touch "$HOME/.hushlogin"
+    echo "Boot splash configured for the next reboot. Firmware output and early driver messages may still appear."
 }
 
 configure_boot_optimization() {
@@ -249,12 +321,13 @@ restore_boot_services() {
 }
 
 main() {
-    local optimize_boot=false restore_boot=false
+    local optimize_boot=false restore_boot=false boot_splash=false
     case "${1:-}" in
         "") ;;
         --optimize-boot) optimize_boot=true ;;
         --restore-boot-services) restore_boot=true ;;
-        *) echo "Usage: $0 [--optimize-boot|--restore-boot-services]" >&2; exit 1 ;;
+        --boot-splash) boot_splash=true ;;
+        *) echo "Usage: $0 [--optimize-boot|--restore-boot-services|--boot-splash]" >&2; exit 1 ;;
     esac
     if (($# > 1)); then
         echo "Only one option may be supplied." >&2
@@ -291,6 +364,9 @@ main() {
     install_moonlight
     configure_zram
     configure_session
+    if [[ "$boot_splash" == true ]]; then
+        configure_boot_splash
+    fi
     if [[ "$optimize_boot" == true ]]; then
         configure_boot_optimization
     fi

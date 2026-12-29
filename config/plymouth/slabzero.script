@@ -1,0 +1,38 @@
+Window.SetBackgroundTopColor(0, 0, 0);
+Window.SetBackgroundBottomColor(0, 0, 0);
+
+logo_image = Image("logo.png");
+scale = Math.Min(1, Math.Min(Window.GetWidth() * 0.5 / logo_image.GetWidth(),
+                           Window.GetHeight() * 0.55 / logo_image.GetHeight()));
+logo_image = logo_image.Scale(logo_image.GetWidth() * scale, logo_image.GetHeight() * scale);
+logo = Sprite(logo_image);
+logo.SetX((Window.GetWidth() - logo_image.GetWidth()) / 2);
+logo.SetY((Window.GetHeight() - logo_image.GetHeight()) / 2);
+
+dialog = Sprite();
+dialog.SetZ(10);
+
+fun show_prompt(prompt, entry)
+{
+    dialog.SetImage(Image.Text(prompt + "\n" + entry, 1, 1, 1));
+    dialog.SetX((Window.GetWidth() - dialog.GetImage().GetWidth()) / 2);
+    dialog.SetY(Window.GetHeight() * 0.8);
+    dialog.SetOpacity(1);
+}
+
+fun password_prompt(prompt, bullets)
+{
+    entry = "";
+    for (i = 0; i < bullets; i++)
+        entry += "*";
+    show_prompt(prompt, entry);
+}
+
+fun normal_display()
+{
+    dialog.SetOpacity(0);
+}
+
+Plymouth.SetDisplayPasswordFunction(password_prompt);
+Plymouth.SetDisplayQuestionFunction(show_prompt);
+Plymouth.SetDisplayNormalFunction(normal_display);

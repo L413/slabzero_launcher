@@ -72,6 +72,37 @@ or cellular modems. The script records which services it disabled; restore
 them with `./install.sh --restore-boot-services`. Neither option stops a
 service immediately. These steps do not guarantee a particular boot time.
 
+### Graphical Linux boot screen
+
+Run `./install.sh --boot-splash` on the device, then reboot. This opts into a
+Plymouth splash with the SlabZero logo on black during Linux startup, rather
+than changing the launcher's own "Starting up" screen. It installs Plymouth,
+selects the included theme, and rebuilds all installed initramfs images.
+Run the same option after updating to refresh the installed boot theme.
+
+Automatic configuration supports Armbian's `/boot/armbianEnv.txt` and Debian
+GRUB installations with `update-grub`. It preserves unrelated boot arguments,
+backs up changed boot configuration, and adds quiet/splash options without
+removing serial-console access. Other bootloaders are rejected with an error
+instead of guessing how to edit them. Do not interrupt the initramfs rebuild.
+The installer also suppresses the TTY1 issue banner; splash setup creates
+`~/.hushlogin` to suppress the login MOTD for this user.
+
+A graphical splash requires a working early framebuffer/DRM driver. Firmware,
+U-Boot and messages printed before that driver loads cannot be hidden by
+Plymouth; a brief black transition to Sway may remain. Disk-unlock prompts
+still appear; press Esc to view boot messages and errors.
+Keep physical or serial recovery access for the first reboot.
+To undo the splash, restore the backed-up Armbian environment file or remove
+`/etc/default/grub.d/99-slabzero-splash.cfg` and run `sudo update-grub` for GRUB.
+Then run `sudo plymouth-set-default-theme -r` and
+`sudo update-initramfs -u -k all`. Remove `~/.hushlogin` if you want the MOTD back
+(only if it was created by this setup).
+
+The cursor is hidden in the launcher and bundled system menus, including
+Sway sessions. Games retain control of their own cursor; no compositor-wide
+cursor hiding is applied.
+
 ### Games
 
 The launcher reads per-app `app.json` manifests under `content/Games/` and

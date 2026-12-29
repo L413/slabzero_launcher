@@ -24,6 +24,7 @@ def get_local_ip():
 pygame.init()
 sounds = MenuSounds()
 screen = pygame.display.set_mode((800, 480))
+pygame.mouse.set_visible(False)
 warp_presenter = WarpPresenter(screen)
 pygame.display.set_caption("Web File Manager")
 font_large = pygame.font.Font(None, 36)

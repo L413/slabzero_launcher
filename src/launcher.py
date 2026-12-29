@@ -226,12 +226,12 @@ if pygame.mixer.get_init():
 
 if IS_EMBEDDED:
     display_surface = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.FULLSCREEN)
-    pygame.mouse.set_visible(False)
 else:
     display_surface = pygame.display.set_mode(
         (SCREEN_WIDTH, SCREEN_HEIGHT), pygame.RESIZABLE if IS_COMPOSITOR else 0
     )
     pygame.display.set_caption("Slab Zero - OS Environment")
+pygame.mouse.set_visible(False)
 screen = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
 
 
@@ -1835,11 +1835,11 @@ while running:
                             display_surface = pygame.display.set_mode(
                                 (SCREEN_WIDTH, SCREEN_HEIGHT), pygame.FULLSCREEN
                             )
-                            pygame.mouse.set_visible(False)
                         else:
                             display_surface = pygame.display.set_mode(
                                 (SCREEN_WIDTH, SCREEN_HEIGHT), pygame.RESIZABLE if IS_COMPOSITOR else 0
                             )
+                        pygame.mouse.set_visible(False)
                         pygame.display.set_caption("Slab Zero - OS Environment")
                     screen.fill((0, 0, 0))
                     prepare_frame()

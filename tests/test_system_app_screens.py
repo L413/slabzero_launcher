@@ -74,6 +74,8 @@ subprocess.Popen = lambda *args, **kwargs: FakeProcess()
 original_events = pygame.event.get
 def events(*args, **kwargs):
     result = original_events(*args, **kwargs)
+    if "file_manager" in sys.argv[2] or "web_manager" in sys.argv[2]:
+        assert not pygame.mouse.get_visible()
     state["frame"] += 1
     state["key"] = None
     if sys.argv[3] == "sounds":
@@ -389,6 +391,11 @@ pygame.mixer.quit()
             with self.subTest(app=folder):
                 result = self.run_app(Path("content") / "System" / folder / filename)
                 self.assertIn(title, result["seen"])
+
+    def test_file_and_web_managers_hide_the_cursor(self):
+        for folder in ("file_manager", "web_manager"):
+            with self.subTest(app=folder):
+                self.run_app(Path("content") / "System" / folder / "run.py")
 
     def test_system_screens_play_menu_sounds(self):
         apps = (

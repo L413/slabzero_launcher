@@ -335,6 +335,7 @@ class SettingsUiTests(unittest.TestCase):
                               side_effect=lambda values: save_settings(values, path)):
                 app = settings_app.SettingsApp()
                 try:
+                    self.assertFalse(pygame.mouse.get_visible())
                     app.category, app.panel = 5, True
                     app.change("auto_start_launcher", 1)
                     self.assertFalse(load_settings(path)["auto_start_launcher"])

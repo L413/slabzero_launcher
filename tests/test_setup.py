@@ -13,6 +13,103 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SetupTests(unittest.TestCase):
+    def test_boot_splash_preserves_boot_arguments_and_is_idempotent(self):
+        script = r'''
+source "$1"
+WORK_DIR="$2/work"
+mkdir -p "$WORK_DIR"
+update-grub() { return 0; }
+sudo() {
+    printf '%s\n' "$*" >> "$HOME/commands"
+    case "$1" in
+        apt-get|plymouth-set-default-theme|update-initramfs|update-grub) return 0 ;;
+        install)
+            if [[ "$2" == -d ]]; then
+                mkdir -p "$HOME/etc/default/grub.d"
+                return 0
+            fi
+            if [[ "${@: -1}" == /usr/share/plymouth/themes/slabzero/* ]]; then
+                return 0
+            fi
+            ;;
+    esac
+    command "$@"
+}
+configure_boot_splash "$HOME/boot" "$HOME/etc"
+configure_boot_splash "$HOME/boot" "$HOME/etc"
+'''
+        for kind in ("armbian", "grub"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                (home / "boot").mkdir()
+                (home / "etc/default").mkdir(parents=True)
+                if kind == "armbian":
+                    target = home / "boot/armbianEnv.txt"
+                    original = (
+                        "# board settings\nrootdev=UUID=keep-me\nconsole=both\n"
+                        "verbosity=7\nbootlogo=true\n"
+                        "extraargs=cma=128M loglevel=7 splash vt.global_cursor_default=1\n"
+                    )
+                else:
+                    target = home / "etc/default/grub"
+                    original = 'GRUB_CMDLINE_LINUX_DEFAULT="cma=128M"\n'
+                target.write_text(original)
+                result = subprocess.run(
+                    ["bash", "-c", script, "test", str(ROOT / "install.sh"), directory],
+                    env=dict(os.environ, HOME=directory), capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue((home / ".hushlogin").exists())
+                commands = (home / "commands").read_text()
+                self.assertEqual(commands.count("update-initramfs -u -k all"), 2)
+                self.assertEqual(commands.count("plymouth-set-default-theme slabzero"), 2)
+                if kind == "armbian":
+                    configured = target.read_text()
+                    self.assertIn("# board settings\nrootdev=UUID=keep-me\nconsole=both\n", configured)
+                    self.assertIn("verbosity=1\nbootlogo=false\n", configured)
+                    self.assertIn("cma=128M", configured)
+                    args = configured.split("extraargs=")[1].split()
+                    self.assertEqual(args.count("splash"), 1)
+                    self.assertIn("loglevel=3", args)
+                    self.assertIn("vt.global_cursor_default=0", args)
+                    self.assertNotIn("loglevel=7", args)
+                    self.assertIn("plymouth.ignore-serial-consoles", args)
+                    self.assertEqual(len(list(target.parent.glob(target.name + ".slabzero-backup-*"))), 1)
+                else:
+                    self.assertEqual(target.read_text(), original)
+                    configured = home / "etc/default/grub.d/99-slabzero-splash.cfg"
+                    sourced = subprocess.run(
+                        ["bash", "-c", 'source "$1"; source "$2"; printf "%s" "$GRUB_CMDLINE_LINUX_DEFAULT"',
+                         "test", str(target), str(configured)],
+                        capture_output=True, text=True, check=True,
+                    )
+                    self.assertTrue(sourced.stdout.startswith("cma=128M quiet splash "))
+                    self.assertEqual(commands.count("update-grub"), 2)
+
+    def test_boot_splash_rejects_unknown_or_ambiguous_boot_configuration(self):
+        script = r'''
+source "$1"
+WORK_DIR="$HOME/work"
+mkdir -p "$WORK_DIR"
+sudo() { echo "Unexpected privileged command" >&2; exit 99; }
+configure_boot_splash "$HOME/boot" "$HOME/etc"
+'''
+        for content in (None, "extraargs=first\nextraargs=second\n", 'extraargs="cma=128M"\n'):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                (home / "boot").mkdir()
+                if content is not None:
+                    (home / "boot/armbianEnv.txt").write_text(content)
+                result = subprocess.run(
+                    ["bash", "-c", script, "test", str(ROOT / "install.sh")],
+                    env=dict(os.environ, HOME=directory), capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertNotIn("Unexpected privileged command", result.stderr)
+                self.assertFalse((home / ".hushlogin").exists())
+                if content is not None:
+                    self.assertEqual((home / "boot/armbianEnv.txt").read_text(), content)
+
     def test_supported_debian_and_armbian_releases(self):
         cases = [
             ('ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n', True),
@@ -163,6 +260,7 @@ cat "$WORK_DIR/slabzero-power"
             self.assertEqual((home / ".local/bin/slabzero-compositor").resolve(),
                              ROOT / "scripts/compositor.sh")
             self.assertIn(f"--autologin {pwd.getpwuid(os.getuid()).pw_name}", result.stdout)
+            self.assertIn("--noissue", result.stdout)
             self.assertIn(
                 "/usr/bin/systemctl poweroff, /usr/bin/systemctl reboot",
                 result.stdout,
@@ -185,6 +283,7 @@ def events():
     result = original_get()
     caller = inspect.currentframe().f_back.f_globals
     if not checked and "categories" in caller:
+        assert not pygame.mouse.get_visible()
         names = {item["name"] for category in caller["categories"] for item in category["items"]}
         assert {"PokeMMO", "Moonlight"} <= names, names
         assert caller["startup_sfx"] is not None

@@ -1616,6 +1616,7 @@ def events(*args, **kwargs):
         return result
     g = frame.f_globals
     g["start_bgm"] = lambda: None
+    assert not pygame.mouse.get_visible()
     first = {"name": "First", "dir": os.path.join(sys.argv[1], "first")}
     second = {"name": "Second", "dir": os.path.join(sys.argv[1], "second")}
     broken = {"name": "Broken", "dir": os.path.join(sys.argv[1], "broken")}

@@ -275,6 +275,7 @@ warp_transition.play_warp = warp
 events = pygame.event.get
 def get_events():
     result = events()
+    assert not pygame.mouse.get_visible()
     if warps:
         result.append(pygame.event.Event(pygame.QUIT))
     return result

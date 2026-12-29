@@ -34,6 +34,7 @@ class SettingsApp:
         pygame.init()
         pygame.joystick.init()
         self.screen = pygame.display.set_mode((800, 480))
+        pygame.mouse.set_visible(False)
         self.warp_presenter = WarpPresenter(self.screen)
         pygame.display.set_caption("Slab Zero - Settings")
         self.font = pygame.font.Font(None, 25)

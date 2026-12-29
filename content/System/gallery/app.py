@@ -202,6 +202,7 @@ def main():
     pygame.font.init()
     sounds = MenuSounds()
     screen = pygame.display.set_mode((WIDTH, HEIGHT))
+    pygame.mouse.set_visible(False)
     warp_presenter = WarpPresenter(screen)
     pygame.display.set_caption("Slab Zero - Gallery")
     clock = pygame.time.Clock()

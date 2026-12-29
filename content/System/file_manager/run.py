@@ -22,6 +22,7 @@ sounds = MenuSounds()
 SCREEN_WIDTH = 800
 SCREEN_HEIGHT = 480
 screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+pygame.mouse.set_visible(False)
 warp_presenter = WarpPresenter(screen)
 pygame.display.set_caption("Slab Zero - Protected File Manager")
 clock = pygame.time.Clock()
