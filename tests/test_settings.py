@@ -50,7 +50,7 @@ class SettingsServicesTests(unittest.TestCase):
             self.assertTrue(service.set_launcher_autostart(True, profile))
             enabled = profile.read_text(encoding="utf-8")
             self.assertIn(service.AUTOSTART_BEGIN, enabled)
-            self.assertIn("exec sway", enabled)
+            self.assertIn("exec systemd-cat -t slabzero-sway sway", enabled)
             self.assertFalse(service.set_launcher_autostart(True, profile))
             self.assertTrue(service.set_launcher_autostart(False, profile))
             self.assertEqual(profile.read_text(encoding="utf-8"), "export EXAMPLE=1\n")
@@ -327,11 +327,26 @@ class SettingsServicesTests(unittest.TestCase):
 
     def test_update_check_fetches_and_compares_upstream_without_pulling(self):
         with patch.object(service, "device_updates_enabled", return_value=False), \
-             patch.object(service, "run", side_effect=["", "old", "new"]) as run:
-            self.assertTrue(service.check_for_updates())
+             patch.object(service, "run", side_effect=["", "old", "new", "v9.1.0"]) as run:
+            result = service.check_for_updates()
+        self.assertTrue(result)
+        self.assertEqual(result.target, "v9.1.0")
+        self.assertEqual(run.call_args_list[-1].args[0][-2:], ["show", "new:VERSION"])
         self.assertEqual(run.call_args_list[0].args[0],
                          ["git", "-C", str(ROOT), "fetch", "--quiet", "origin"])
         self.assertNotIn("pull", [call.args[0][3] for call in run.call_args_list if len(call.args[0]) > 3])
+
+    def test_update_check_tolerates_missing_target_version_and_offline(self):
+        with patch.object(service, "device_updates_enabled", return_value=False):
+            with patch.object(service, "run",
+                              side_effect=["", "old", "new", RuntimeError("no VERSION")]):
+                result = service.check_for_updates()
+            self.assertTrue(result)
+            self.assertIsNone(result.target)
+            self.assertIn("version unknown", result.message)
+            with patch.object(service, "run", side_effect=RuntimeError("could not resolve host")):
+                with self.assertRaisesRegex(RuntimeError, "offline"):
+                    service.check_for_updates()
 
     def test_protected_update_uses_service_then_exact_installed_revision(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -369,18 +384,20 @@ class SettingsServicesTests(unittest.TestCase):
 
     def test_protected_update_check_uses_fixed_main_not_local_remote_configuration(self):
         with patch.object(service, "device_updates_enabled", return_value=True), \
-             patch.object(service, "run", side_effect=["", "old", "new"]) as run:
-            self.assertTrue(service.check_for_updates())
+             patch.object(service, "run", side_effect=["", "old", "new", "1.1.0"]) as run:
+            result = service.check_for_updates()
+        self.assertTrue(result)
+        self.assertEqual(result.target, "v1.1.0")
         self.assertEqual(run.call_args_list[0].args[0][-2:],
                          ["https://github.com/L413/slabzero_launcher.git", "refs/heads/main"])
-        self.assertEqual(run.call_args_list[-1].args[0][-1], "FETCH_HEAD")
+        self.assertEqual(run.call_args_list[-2].args[0][-1], "FETCH_HEAD")
 
     def test_protected_update_reoffers_same_revision_after_failed_user_setup(self):
         with tempfile.TemporaryDirectory() as directory:
             applied = Path(directory) / "user-applied"
             with patch.object(service, "device_updates_enabled", return_value=True), \
                  patch.object(service, "DEVICE_USER_REVISION", applied), \
-                 patch.object(service, "run", side_effect=["", "same", "same"]):
+                 patch.object(service, "run", side_effect=["", "same", "same", "v1.0.0"]):
                 self.assertTrue(service.check_for_updates())
             applied.write_text("same\n")
             with patch.object(service, "device_updates_enabled", return_value=True), \
@@ -809,9 +826,11 @@ class SettingsUiTests(unittest.TestCase):
                 app.future = Mock()
                 app.future_kind = "update"
                 app.update_progress = "Linking launcher components"
+                app.update_target = "v1.1.0"
                 with patch.object(app, "text", wraps=app.text) as text:
                     app.draw()
-                text.assert_any_call("Linking launcher components", 20, 447, 760, app.small)
+                text.assert_any_call("Updating to v1.1.0...  Linking launcher components",
+                                     20, 447, 760, app.small)
                 self.assertFalse(any(call.args[0] == "Working..." for call in text.call_args_list))
             finally:
                 app.worker.shutdown(wait=True, cancel_futures=True)

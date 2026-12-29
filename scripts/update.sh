@@ -92,7 +92,7 @@ except Exception as exc:
 selected = False
 deadline = time.monotonic() + 10
 clock = pygame.time.Clock()
-message = f"Update {sys.argv[1]} available (current: {sys.argv[2]})."
+message = f"Update available: {sys.argv[2]} → {sys.argv[1]}"
 while time.monotonic() < deadline:
     events = pygame.event.get()
     if any(event.type in (pygame.JOYDEVICEADDED, pygame.JOYDEVICEREMOVED) for event in events):
@@ -140,14 +140,14 @@ PY
 
     if [[ -t 0 && -t 1 ]] && command -v dialog >/dev/null 2>&1; then
         dialog --clear --timeout 10 --defaultno --yesno \
-            "Update $remote available (current: $local_version). Install now?" 8 70
+            "Update available: $local_version -> $remote. Install now?" 8 70
         return $?
     elif [[ -t 0 && -t 1 ]] && command -v whiptail >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
         timeout 10s whiptail --defaultno --yesno \
-            "Update $remote available (current: $local_version). Install now?" 8 70
+            "Update available: $local_version -> $remote. Install now?" 8 70
         return $?
     elif [[ -t 0 ]]; then
-        printf 'Update %s available (current: %s). Install now? [y/N] ' "$remote" "$local_version" >&2
+        printf 'Update available: %s -> %s. Install now? [y/N] ' "$local_version" "$remote" >&2
         local answer=""
         read -r -t 10 answer || return 1
         [[ "$answer" == [yY] || "$answer" == [yY][eE][sS] ]]
@@ -214,6 +214,7 @@ install_update() {
         return 1
     fi
     ZIP_OWNED=true
+    log "Updating to $version..."
     log "Downloading $version..."
     if ! curl --fail --location --progress-bar --connect-timeout 3 --max-time 300 \
         "${AUTH[@]}" -H "Accept: application/octet-stream" \
@@ -244,11 +245,11 @@ install_update() {
         log "Update was not installed; the original installation is unchanged."
         return 1
     fi
-    if [[ -L "$STAGE/version.txt" || ! -f "$STAGE/scripts/start.sh" || -L "$STAGE/scripts/start.sh" ]]; then
+    if [[ -L "$STAGE/VERSION" || -d "$STAGE/VERSION" || ! -f "$STAGE/scripts/start.sh" || -L "$STAGE/scripts/start.sh" ]]; then
         log "Update has an unsafe version file or no regular scripts/start.sh."
         return 1
     fi
-    if ! printf '%s' "$version" > "$STAGE/version.txt" ||
+    if ! printf '%s\n' "$version" > "$STAGE/VERSION" ||
         ! find "$STAGE" -type f -name '*.sh' -exec chmod +x -- {} + ||
         { [[ -f "$STAGE/launcher.py" && ! -L "$STAGE/launcher.py" ]] && ! chmod +x -- "$STAGE/launcher.py"; }; then
         log "Could not finalize the staged update."
@@ -278,7 +279,7 @@ install_update() {
 }
 
 main() {
-    local local_version="v0.0.0" release_data remote_version asset_id
+    local local_version="v0.0.0" release_data remote_version asset_id version_file
     AUTH=()
     if [[ -n "${GITHUB_TOKEN:-}" ]]; then
         AUTH=(-H "Authorization: Bearer $GITHUB_TOKEN")
@@ -296,8 +297,11 @@ main() {
         log "Set REPO in update.sh before checking for updates."
         launch
     fi
-    if [[ -f "$APP_DIR/version.txt" ]]; then
-        local_version=$(cat -- "$APP_DIR/version.txt") || {
+    # version.txt is only read for installations made before VERSION existed.
+    version_file="$APP_DIR/VERSION"
+    [[ -f "$version_file" ]] || version_file="$APP_DIR/version.txt"
+    if [[ -f "$version_file" ]]; then
+        local_version=$(cat -- "$version_file") || {
             log "Cannot read the local version."
             launch
         }

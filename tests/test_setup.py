@@ -77,6 +77,27 @@ configure_user_session
             profile = (home / ".bash_profile").read_text()
             self.assertEqual(profile.count("# BEGIN SLABZERO SWAY AUTOSTART"), 1)
 
+    def test_user_session_replaces_an_older_autostart_block(self):
+        script = r'''
+source "$1"
+configure_user_session
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / ".bash_profile"
+            profile.write_text(
+                "export KEEP=1\n# BEGIN SLABZERO SWAY AUTOSTART\n"
+                "    exec sway\n# END SLABZERO SWAY AUTOSTART\n")
+            result = subprocess.run(
+                ["bash", "-c", script, "test", str(ROOT / "install.sh")],
+                env=dict(os.environ, HOME=directory), capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            contents = profile.read_text()
+            self.assertTrue(contents.startswith("export KEEP=1\n"))
+            self.assertEqual(contents.count("# BEGIN SLABZERO SWAY AUTOSTART"), 1)
+            self.assertNotIn("    exec sway\n", contents)
+            self.assertIn("exec systemd-cat -t slabzero-sway sway", contents)
+
     def test_system_session_configuration_does_not_touch_the_user_home(self):
         script = r'''
 source "$1"
@@ -104,10 +125,10 @@ update-grub() { return 0; }
 sudo() {
     printf '%s\n' "$*" >> "$HOME/commands"
     case "$1" in
-        apt-get|plymouth-set-default-theme|update-initramfs|update-grub) return 0 ;;
+        apt-get|plymouth-set-default-theme|update-initramfs|update-grub|systemctl) return 0 ;;
         install)
             if [[ "$2" == -d ]]; then
-                mkdir -p "$HOME/etc/default/grub.d"
+                mkdir -p "$HOME/etc/default/grub.d" "$HOME/etc/systemd/system/plymouth-quit.service.d"
                 return 0
             fi
             if [[ "${@: -1}" == /usr/share/plymouth/themes/slabzero/* ]]; then
@@ -130,7 +151,7 @@ configure_boot_splash "$HOME/boot" "$HOME/etc"
                     original = (
                         "# board settings\nrootdev=UUID=keep-me\nconsole=both\n"
                         "verbosity=7\nbootlogo=true\n"
-                        "extraargs=cma=128M loglevel=7 splash vt.global_cursor_default=1\n"
+                        "extraargs=cma=128M loglevel=7 splash=verbose console=tty1 vt.global_cursor_default=1\n"
                     )
                 else:
                     target = home / "etc/default/grub"
@@ -147,12 +168,16 @@ configure_boot_splash "$HOME/boot" "$HOME/etc"
                 self.assertEqual(commands.count("plymouth-set-default-theme slabzero"), 2)
                 if kind == "armbian":
                     configured = target.read_text()
-                    self.assertIn("# board settings\nrootdev=UUID=keep-me\nconsole=both\n", configured)
-                    self.assertIn("verbosity=1\nbootlogo=false\n", configured)
+                    self.assertIn("# board settings\nrootdev=UUID=keep-me\n", configured)
+                    # bootlogo=false would make Armbian add splash=verbose.
+                    self.assertIn("console=serial\nverbosity=0\nbootlogo=true\n", configured)
+                    self.assertNotIn("console=both", configured)
                     self.assertIn("cma=128M", configured)
                     args = configured.split("extraargs=")[1].split()
                     self.assertEqual(args.count("splash"), 1)
-                    self.assertIn("loglevel=3", args)
+                    self.assertNotIn("splash=verbose", args)
+                    self.assertNotIn("console=tty1", args)
+                    self.assertIn("loglevel=0", args)
                     self.assertIn("vt.global_cursor_default=0", args)
                     self.assertNotIn("loglevel=7", args)
                     self.assertIn("plymouth.ignore-serial-consoles", args)

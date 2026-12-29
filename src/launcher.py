@@ -44,6 +44,7 @@ from helpers.frame_pacing import activity_frame_rate, meaningful_input
 from helpers.render_cache import CachedFont, filled_surface, rounded_panel
 from helpers.settings_store import load_settings
 from helpers.theme import color as theme_color
+from helpers.version import read_version
 from helpers.visual_preview import VisualPreview
 from helpers.warp_transition import play_warp as transition_warp
 from helpers.wifi_status import draw_wifi_icon, read_wifi_status
@@ -263,6 +264,19 @@ title_font = CachedFont(pygame.font.Font(None, 32))
 meta_font = CachedFont(pygame.font.Font(None, 20))
 stats_font = CachedFont(pygame.font.Font(None, 18))
 cat_font = CachedFont(pygame.font.Font(None, 28))
+
+def create_version_badge():
+    version = read_version()
+    if version is None:
+        return None
+    font = pygame.font.SysFont("dejavusansmono,liberationmono,freemono,monospace", 12)
+    text = font.render(version, True, theme_color("text_muted"))
+    badge = pygame.Surface((text.get_width() + 10, text.get_height() + 4), pygame.SRCALPHA)
+    pygame.draw.rect(badge, theme_color("border"), badge.get_rect(), width=1, border_radius=4)
+    badge.blit(text, (5, 2))
+    return badge
+
+version_badge = create_version_badge()
 
 sfx_volumes = load_sfx_volumes("launcher")
 bgm_started = False
@@ -2044,6 +2058,8 @@ while running:
     screen.blit(header, (0, 0))
     pygame.draw.line(screen, theme_color("border"), (20, 62), (780, 62))
     draw_shadow_text(screen, "SLAB ZERO", meta_font, 24, 16, align="left", color=theme_color("text"))
+    if version_badge is not None:
+        screen.blit(version_badge, (24 + meta_font.size("SLAB ZERO")[0] + 8, 15))
     draw_shadow_text(screen, f"{clock.get_fps():.0f} FPS", stats_font, 24, 37, align="left", color=theme_color("text_muted"))
     draw_shadow_text(screen, "YOUR LIBRARY", stats_font, 24, 82, align="left", color=theme_color("text_muted"))
     icon_hitboxes = []

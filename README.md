@@ -131,6 +131,15 @@ or cellular modems. The script records which services it disabled; restore
 them with `./install.sh --restore-boot-services`. Neither option stops a
 service immediately. These steps do not guarantee a particular boot time.
 
+### Launcher version
+
+The root [VERSION](VERSION) file (for example `v1.0.0`) is the only place the
+version is defined. It is shown in the main menu's top bar and in Settings.
+Update checks read `VERSION` from the target commit and show
+`Update available: v1.0.0 → v1.1.0` before asking to install; if it cannot be
+read, the target is reported as unknown. Offline checks report an error and
+change nothing. Change `VERSION` when publishing a release.
+
 ### Passwordless controller-only updates
 
 Fresh full installations automatically provision the protected updater.
@@ -212,31 +221,52 @@ unchanged. Ordinary installs then use normal sudo authorization again.
 
 ### Graphical Linux boot screen
 
-Run `./install.sh --boot-splash` on the device, then reboot. This opts into a
-Plymouth splash with the SlabZero logo on black during Linux startup, rather
-than changing the launcher's own "Starting up" screen. It installs Plymouth,
-selects the included theme, and rebuilds all installed initramfs images.
-Run the same option after updating to refresh the installed boot theme, unless
-protected device updates are enabled (those refresh it automatically).
+A full installation on Armbian enables silent boot and the SlabZero splash
+(`assets/branding/splash.png`, 800×480) by default; pass `--no-boot-splash` to
+skip it.
+On an existing device, run `./install.sh --boot-splash` once, then reboot. A
+plain `./install.sh` or over-the-air update on a device with protected updates
+does not newly enable it, but does refresh an already-installed SlabZero theme.
+Other devices with the theme should rerun `--boot-splash` after updating.
 
 Automatic configuration supports Armbian's `/boot/armbianEnv.txt` and Debian
-GRUB installations with `update-grub`. It preserves unrelated boot arguments,
-backs up changed boot configuration, and adds quiet/splash options without
-removing serial-console access. Other bootloaders are rejected with an error
-instead of guessing how to edit them. Do not interrupt the initramfs rebuild.
-The installer also suppresses the TTY1 issue banner; splash setup creates
-`~/.hushlogin` to suppress the login MOTD for this user.
+GRUB installations with `update-grub`; other bootloaders are rejected. On
+Armbian it sets:
+
+- `console=serial`, so kernel and systemd messages stay off the display
+- `verbosity=0` and `bootlogo=true` (`bootlogo=false` makes Armbian add
+  `splash=verbose`, which hides the Plymouth splash)
+- in `extraargs`: `quiet splash loglevel=0`, hidden systemd/udev status, no
+  cursor or kernel logo, and no `console=ttyN`; unrelated arguments are kept
+
+`loglevel=0` also reduces kernel messages on the serial console. Serial login,
+SSH, `dmesg` and the journal are unaffected. Sway's own output is in
+`journalctl -t slabzero-sway`. Splash setup rebuilds all initramfs images (do
+not interrupt it) and creates `~/.hushlogin` to suppress the login MOTD.
 
 A graphical splash requires a working early framebuffer/DRM driver. Firmware,
 U-Boot and messages printed before that driver loads cannot be hidden by
-Plymouth; a brief black transition to Sway may remain. Disk-unlock prompts
-still appear; press Esc to view boot messages and errors.
+Plymouth; the last splash frame is retained and Sway shows the same image, but
+a brief black moment may remain. Disk-unlock prompts still appear.
 Keep physical or serial recovery access for the first reboot.
-To undo the splash, restore the backed-up Armbian environment file or remove
-`/etc/default/grub.d/99-slabzero-splash.cfg` and run `sudo update-grub` for GRUB.
-Then run `sudo plymouth-set-default-theme -r` and
-`sudo update-initramfs -u -k all`. Remove `~/.hushlogin` if you want the MOTD back
-(only if it was created by this setup).
+
+**Rollback:** the installer saves
+`/boot/armbianEnv.txt.slabzero-backup-<timestamp>` before changing the file and
+prints the restore command. The oldest backup holds the original settings:
+
+```sh
+ls /boot/armbianEnv.txt.slabzero-backup-*
+sudo cp /boot/armbianEnv.txt.slabzero-backup-<timestamp> /boot/armbianEnv.txt
+sudo rm /etc/systemd/system/plymouth-quit.service.d/slabzero.conf
+sudo plymouth-set-default-theme -r
+sudo update-initramfs -u -k all
+```
+
+If the device will not boot, restore the backup by editing the SD card on
+another computer. For GRUB, remove
+`/etc/default/grub.d/99-slabzero-splash.cfg` and run `sudo update-grub` instead
+of restoring the Armbian file. Remove `~/.hushlogin` to show the MOTD again
+(only if this setup created it).
 
 The handheld Sway session is controller/touch-only: physical mouse, touchpad and tablet
 pointer devices are not attached to its input seat, so applications and games

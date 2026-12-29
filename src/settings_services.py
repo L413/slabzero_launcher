@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 from helpers.settings_store import load_settings, save_settings
+from helpers.version import parse_version, read_version
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,7 +28,7 @@ DEVICE_UPDATE_REPOSITORY = "https://github.com/L413/slabzero_launcher.git"
 AUTOSTART_BLOCK = f"""\
 {AUTOSTART_BEGIN}
 if [ -z "${{WAYLAND_DISPLAY:-}}" ] && [ "$(tty)" = "/dev/tty1" ]; then
-    exec sway
+    exec systemd-cat -t slabzero-sway sway
 fi
 {AUTOSTART_END}
 """
@@ -476,21 +477,56 @@ def update_repository(require_managed=False):
     return managed or before != after
 
 
+@dataclass(frozen=True)
+class UpdateCheck:
+    available: bool
+    installed: str = None
+    target: str = None
+
+    def __bool__(self):
+        return self.available
+
+    @property
+    def message(self):
+        installed = self.installed or "unknown version"
+        if self.target is None:
+            return f"Update available: {installed} → version unknown"
+        if self.target == self.installed:
+            return f"Update available: {installed} (new build)"
+        return f"Update available: {installed} → {self.target}"
+
+
+def _update_check(available, revision):
+    target = None
+    if available:
+        try:
+            target = parse_version(run(["git", "-C", str(ROOT), "show", f"{revision}:VERSION"]))
+        except RuntimeError as error:
+            print(f"Target version unavailable: {error}", file=sys.stderr)
+    return UpdateCheck(available, read_version(ROOT / "VERSION"), target)
+
+
+def _fetch_for_check(source):
+    try:
+        run(["git", "-C", str(ROOT), "fetch", "--quiet", *source], timeout=120)
+    except RuntimeError as error:
+        raise RuntimeError(f"Cannot check for updates (offline?): {error}") from error
+
+
 def check_for_updates():
     if device_updates_enabled():
-        run(["git", "-C", str(ROOT), "fetch", "--quiet",
-             DEVICE_UPDATE_REPOSITORY, "refs/heads/main"], timeout=120)
+        _fetch_for_check([DEVICE_UPDATE_REPOSITORY, "refs/heads/main"])
         local = run(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
         upstream = run(["git", "-C", str(ROOT), "rev-parse", "FETCH_HEAD"])
         try:
             applied = DEVICE_USER_REVISION.read_text(encoding="ascii").strip()
         except FileNotFoundError:
             applied = None
-        return local != upstream or applied != upstream
-    run(["git", "-C", str(ROOT), "fetch", "--quiet", "origin"], timeout=120)
+        return _update_check(local != upstream or applied != upstream, upstream)
+    _fetch_for_check(["origin"])
     local = run(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
     upstream = run(["git", "-C", str(ROOT), "rev-parse", "@{upstream}"])
-    return local != upstream
+    return _update_check(local != upstream, upstream)
 
 
 def hide_terminal_console():

@@ -21,6 +21,7 @@ from helpers.frame_pacing import MenuFramePacer
 from helpers.render_cache import CachedFont, filled_surface
 from helpers.settings_store import FPS_LIMITS, load_settings, save_settings
 from helpers.theme import color as theme_color
+from helpers.version import read_version
 from helpers.warp_transition import WarpPresenter
 from osk import OnScreenKeyboard
 import settings_services as service
@@ -53,6 +54,9 @@ class SettingsApp:
         self.font = CachedFont(pygame.font.Font(None, 25))
         self.small = CachedFont(pygame.font.Font(None, 20))
         self.title_font = CachedFont(pygame.font.Font(None, 32))
+        self.version = read_version()
+        self.update_target = None
+        self.update_message = ""
         self.aero = AeroBackground()
         self.sounds = MenuSounds()
         self.clock = pygame.time.Clock()
@@ -191,9 +195,11 @@ class SettingsApp:
             elif kind == "update_check":
                 if result:
                     self.confirm = "install update"
-                    self.notify("Update available; confirm installation")
+                    self.update_target = result.target
+                    self.update_message = result.message
+                    self.notify(result.message)
                 else:
-                    self.notify("Already up to date")
+                    self.notify(f"Already up to date ({result.installed or 'version unknown'})")
             elif kind == "update":
                 if result:
                     self.notify("Device update installed; restarting")
@@ -671,6 +677,9 @@ class SettingsApp:
         self.aero.draw(self.screen, night=night_active(self.settings or {}))
         draw_header(self.screen, "Settings", self.title_font,
                     "D-pad: navigate   A: select   B: back", self.small)
+        version = self.small.render(f"Launcher Version: {self.version or 'unknown'}",
+                                    True, theme_color("text_muted"))
+        self.screen.blit(version, (24 + self.title_font.size("Settings")[0] + 16, 22))
         for i, category_index in enumerate(CATEGORY_ORDER):
             rect = pygame.Rect(15, 75 + i * SIDEBAR_SPACING, 220, 34)
             if i in (2, 5):
@@ -738,11 +747,13 @@ class SettingsApp:
             self.text("Test mode: press any buttons or move sticks; Start/Esc exits", 20, 447, 760, self.small)
         elif self.future:
             progress = {"wifi": "Reading Wi-Fi...", "connect": "Connecting to Wi-Fi...",
+                        "update_check": "Checking for updates...",
                         "bluetooth_scan": "Discovering Bluetooth devices (8 seconds)...",
                         "bluetooth_toggle": "Pairing / connecting Bluetooth device...",
                         "bluetooth_read": "Reading Bluetooth devices..."}
-            label = (self.update_progress if self.future_kind == "update"
-                     else progress.get(self.future_kind, "Working..."))
+            label = progress.get(self.future_kind, "Working...")
+            if self.future_kind == "update":
+                label = f"Updating to {self.update_target or 'latest version'}...  {self.update_progress}"
             self.text(label, 20, 447, 760, self.small)
         elif self.toast and time.monotonic() < self.toast_until:
             self.text(self.toast, 20, 447, 760, self.small)
@@ -763,6 +774,8 @@ class SettingsApp:
                 title = "Restart launcher?" if self.confirm == "restart_launcher" else "Close launcher?"
                 self.text("Only the launcher closes; the device stays on.", 180, 223, 440, self.small)
             self.text(title, 180, 193, 440, self.title_font)
+            if self.confirm == "install update":
+                self.text(self.update_message, 180, 223, 440, self.font)
             self.text("A: confirm     B: cancel", 180, 250, 440, self.font)
         self.warp_presenter.present(self.screen)
 

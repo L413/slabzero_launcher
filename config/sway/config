@@ -9,6 +9,9 @@ exec_always swaymsg -t send_tick slabzero-controller-seat
 set $mod Mod4
 
 for_window [title="^Slab Zero - Gallery$"] fullscreen enable, focus
+output * bg #000000 solid_color
+# Keep the boot splash on screen until the launcher draws; a missing image must not be a config error.
+exec sh -c 'test -f ~/.local/share/slabzero/splash.png && swaymsg "output * bg ~/.local/share/slabzero/splash.png fit #000000"'
 bindsym $mod+Return exec foot
 bindsym --no-repeat F12 exec ~/.local/bin/slabzero-compositor --toggle-overlay
 exec env SLABZERO_COMPOSITOR=1 SDL_VIDEODRIVER=wayland SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 ~/.local/bin/slabzero-compositor --run-launcher

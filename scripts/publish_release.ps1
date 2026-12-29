@@ -67,7 +67,7 @@ try {
         throw "Tag $Version already exists on GitHub; refusing to publish a release for a different commit."
     }
 
-    $changes = @( & git status --porcelain=v1 --untracked-files=all -- . ':(exclude)version.txt' )
+    $changes = @( & git status --porcelain=v1 --untracked-files=all -- . ':(exclude)VERSION' )
     if ($LASTEXITCODE -ne 0) { throw "Could not check the working tree." }
     if ($changes.Count -gt 0) {
         Write-Host "The working tree contains other changes; they will be included in the archive if not excluded:" -ForegroundColor Yellow
@@ -77,8 +77,8 @@ try {
         }
     }
 
-    Write-Host "[2/6] Writing version.txt..." -ForegroundColor Cyan
-    [System.IO.File]::WriteAllText((Join-Path $root "version.txt"), $Version, $utf8)
+    Write-Host "[2/6] Writing VERSION..." -ForegroundColor Cyan
+    [System.IO.File]::WriteAllText((Join-Path $root "VERSION"), "$Version`n", $utf8)
 
     Write-Host "[3/6] Preparing staging directory..." -ForegroundColor Cyan
     if (Test-Path -LiteralPath $dist) {
@@ -110,10 +110,13 @@ try {
     Compress-Archive -LiteralPath $stageItems -DestinationPath $archive -Force
 
     Write-Host "[5/6] Committing and pushing $Version on $branch..." -ForegroundColor Cyan
-    & git add -- version.txt
-    if ($LASTEXITCODE -ne 0) { throw "Failed to stage version.txt." }
-    & git commit --only -m "chore(release): $Version" -- version.txt
-    if ($LASTEXITCODE -ne 0) { throw "Failed to commit version.txt; no release was created." }
+    & git add -- VERSION
+    if ($LASTEXITCODE -ne 0) { throw "Failed to stage VERSION." }
+    & git diff --cached --quiet -- VERSION
+    if ($LASTEXITCODE -ne 0) {
+        & git commit --only -m "chore(release): $Version" -- VERSION
+        if ($LASTEXITCODE -ne 0) { throw "Failed to commit VERSION; no release was created." }
+    }
     $commit = & git rev-parse HEAD
     if ($LASTEXITCODE -ne 0) { throw "Failed to determine the release commit." }
     $remote = & git config --get "branch.$branch.remote"

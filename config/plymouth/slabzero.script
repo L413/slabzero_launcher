@@ -1,13 +1,13 @@
 Window.SetBackgroundTopColor(0, 0, 0);
 Window.SetBackgroundBottomColor(0, 0, 0);
 
-logo_image = Image("logo.png");
-scale = Math.Min(1, Math.Min(Window.GetWidth() * 0.5 / logo_image.GetWidth(),
-                           Window.GetHeight() * 0.55 / logo_image.GetHeight()));
-logo_image = logo_image.Scale(logo_image.GetWidth() * scale, logo_image.GetHeight() * scale);
-logo = Sprite(logo_image);
-logo.SetX((Window.GetWidth() - logo_image.GetWidth()) / 2);
-logo.SetY((Window.GetHeight() - logo_image.GetHeight()) / 2);
+splash_image = Image("splash.png");
+scale = Math.Min(Window.GetWidth() / splash_image.GetWidth(),
+                 Window.GetHeight() / splash_image.GetHeight());
+splash_image = splash_image.Scale(splash_image.GetWidth() * scale, splash_image.GetHeight() * scale);
+splash = Sprite(splash_image);
+splash.SetX((Window.GetWidth() - splash_image.GetWidth()) / 2);
+splash.SetY((Window.GetHeight() - splash_image.GetHeight()) / 2);
 
 dialog = Sprite();
 dialog.SetZ(10);

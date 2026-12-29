@@ -150,6 +150,9 @@ configure_user_session() {
         backup_file "$HOME/.local/bin/slabzero-compositor"
         ln -sfnT -- "$ROOT/scripts/compositor.sh" "$HOME/.local/bin/slabzero-compositor"
     fi
+    # Sway shows the boot splash as its wallpaper while the launcher starts.
+    mkdir -p "$HOME/.local/share/slabzero"
+    ln -sfnT -- "$ROOT/assets/branding/splash.png" "$HOME/.local/share/slabzero/splash.png"
     if [[ ! -e "$HOME/.bash_profile" ]]; then
         printf '%s\n' '[ ! -r "$HOME/.profile" ] || . "$HOME/.profile"' > "$HOME/.bash_profile"
     fi
@@ -166,12 +169,19 @@ except (OSError, ValueError):
 print("true" if settings.get("auto_start_launcher", True) else "false")
 PY
 )"
-    if [[ "$auto_start" == true ]] && ! grep -Fxq '# BEGIN SLABZERO SWAY AUTOSTART' "$HOME/.bash_profile" 2>/dev/null; then
-        cat >> "$HOME/.bash_profile" <<'PROFILE'
+    # Sway's output goes to the journal (journalctl -t slabzero-sway), not the screen.
+    local launch='    exec systemd-cat -t slabzero-sway sway'
+    if [[ "$auto_start" == true ]] && ! grep -Fxq "$launch" "$HOME/.bash_profile" 2>/dev/null; then
+        if grep -Fxq '# END SLABZERO SWAY AUTOSTART' "$HOME/.bash_profile" 2>/dev/null; then
+            sed -i \
+                '/^# BEGIN SLABZERO SWAY AUTOSTART$/,/^# END SLABZERO SWAY AUTOSTART$/d' \
+                "$HOME/.bash_profile"
+        fi
+        cat >> "$HOME/.bash_profile" <<PROFILE
 
 # BEGIN SLABZERO SWAY AUTOSTART
-if [ -z "${WAYLAND_DISPLAY:-}" ] && [ "$(tty)" = "/dev/tty1" ]; then
-    exec sway
+if [ -z "\${WAYLAND_DISPLAY:-}" ] && [ "\$(tty)" = "/dev/tty1" ]; then
+$launch
 fi
 # END SLABZERO SWAY AUTOSTART
 PROFILE
@@ -186,10 +196,11 @@ configure_system_session() {
     local group
     local -a groups=()
     status "Configuring passwordless TTY1 autologin for $USER_NAME"
+    # --skip-login/--nonewline/--noissue keep the autologin from printing on TTY1.
     cat > "$WORK_DIR/autologin.conf" <<EOF
 [Service]
 ExecStart=
-ExecStart=-/sbin/agetty --noissue --autologin $USER_NAME --noclear %I \$TERM
+ExecStart=-/sbin/agetty --skip-login --nonewline --noissue --autologin $USER_NAME --noclear %I \$TERM
 EOF
     local override=/etc/systemd/system/getty@tty1.service.d/autologin.conf
     if ! sudo cmp -s "$WORK_DIR/autologin.conf" "$override"; then
@@ -245,11 +256,15 @@ configure_device_updates() {
 }
 
 configure_boot_splash() {
-    local boot="${1:-/boot}" etc="${2:-/etc}" target kind
+    local boot="${1:-/boot}" etc="${2:-/etc}" target kind backup
     local theme=/usr/share/plymouth/themes/slabzero
     if [[ -f "$boot/armbianEnv.txt" ]]; then
         kind=armbian
         target="$boot/armbianEnv.txt"
+        # console=serial   keeps kernel and systemd messages off the display
+        # bootlogo=true    stops Armbian's boot script adding splash=verbose,
+        #                  which would make Plymouth show text instead
+        # Serial login and SSH are not changed.
         python3 - "$target" > "$WORK_DIR/boot-splash-config" <<'PY'
 import pathlib
 import re
@@ -259,7 +274,7 @@ lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
 values = {}
 kept = []
 for line in lines:
-    match = re.match(r"^(verbosity|bootlogo|extraargs)=(.*)$", line)
+    match = re.match(r"^(console|verbosity|bootlogo|extraargs)=(.*)$", line)
     if not match:
         kept.append(line)
         continue
@@ -270,18 +285,21 @@ for line in lines:
         sys.exit(f"Unsupported quoted/escaped {key} in armbianEnv.txt; configure the splash manually.")
     values[key] = value
 args = values.get("extraargs", "").split()
-options = ["quiet", "splash", "loglevel=3", "systemd.show_status=false",
+options = ["quiet", "splash", "loglevel=0", "systemd.show_status=false",
+           "rd.systemd.show_status=false", "udev.log_level=3", "rd.udev.log_level=3",
            "vt.global_cursor_default=0", "logo.nologo", "plymouth.ignore-serial-consoles"]
 keys = {option.split("=")[0] for option in options}
-args = [arg for arg in args if arg.split("=")[0] not in keys]
-kept.extend(["verbosity=1", "bootlogo=false", "extraargs=" + " ".join(args + options)])
+args = [arg for arg in args
+        if arg.split("=")[0] not in keys and not re.match(r"console=tty[0-9]", arg)]
+kept.extend(["console=serial", "verbosity=0", "bootlogo=true",
+             "extraargs=" + " ".join(args + options)])
 print("\n".join(kept))
 PY
     elif [[ -f "$etc/default/grub" ]] && command -v update-grub >/dev/null; then
         kind=grub
         target="$etc/default/grub.d/99-slabzero-splash.cfg"
         printf '%s\n' \
-            'GRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX_DEFAULT:-} quiet splash loglevel=3 systemd.show_status=false vt.global_cursor_default=0 logo.nologo plymouth.ignore-serial-consoles"' \
+            'GRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX_DEFAULT:-} quiet splash loglevel=0 systemd.show_status=false vt.global_cursor_default=0 logo.nologo plymouth.ignore-serial-consoles"' \
             > "$WORK_DIR/boot-splash-config"
     else
         echo "Boot splash requires /boot/armbianEnv.txt or GRUB with update-grub; no boot configuration was changed." >&2
@@ -291,19 +309,22 @@ PY
     status "Installing the SlabZero Plymouth boot splash"
     sudo apt-get install -y plymouth plymouth-themes initramfs-tools
     sudo install -d "$theme" "$(dirname "$target")"
-    sudo install -m 644 "$ROOT/config/plymouth/slabzero.plymouth" "$ROOT/config/plymouth/slabzero.script" "$theme/"
-    python3 - "$ROOT/assets/branding/slab-zero-logo.png" "$WORK_DIR/boot-logo.png" <<'PY'
-from PIL import Image
-import sys
+    sudo install -m 644 "$ROOT/config/plymouth/slabzero.plymouth" "$ROOT/config/plymouth/slabzero.script" \
+        "$ROOT/assets/branding/splash.png" "$theme/"
 
-with Image.open(sys.argv[1]) as image:
-    image.thumbnail((256, 256), Image.Resampling.LANCZOS)
-    image.save(sys.argv[2])
-PY
-    sudo install -m 644 "$WORK_DIR/boot-logo.png" "$theme/logo.png"
+    # Leave the last splash frame on screen until Sway takes over the display.
+    sudo install -d "$etc/systemd/system/plymouth-quit.service.d"
+    sudo install -m 644 "$ROOT/config/systemd/plymouth-quit-retain-splash.conf" \
+        "$etc/systemd/system/plymouth-quit.service.d/slabzero.conf"
+    sudo systemctl daemon-reload
+
     if ! sudo cmp -s "$WORK_DIR/boot-splash-config" "$target"; then
         if sudo test -e "$target"; then
-            sudo cp -a "$target" "${target}.slabzero-backup-$(date +%Y%m%d%H%M%S)"
+            backup="${target}.slabzero-backup-$(date +%Y%m%d%H%M%S)"
+            sudo cp -a "$target" "$backup"
+            # Rollback: restores the previous boot parameters (also possible
+            # from another computer by editing the SD card).
+            printf 'Backed up %s. To roll back: sudo cp %s %s\n' "$target" "$backup" "$target"
         fi
         sudo install -m 644 "$WORK_DIR/boot-splash-config" "$target"
     fi
@@ -355,7 +376,7 @@ restore_boot_services() {
 install_system() {
     status "Installing Debian packages"
     sudo apt-get update
-    sudo apt-get install -y sway xwayland seatd foot git python3 python3-pygame python3-pil python3-numpy python3-pip python3-venv python3-flask network-manager bluez iw \
+    sudo apt-get install -y sway swaybg xwayland seatd foot git python3 python3-pygame python3-pil python3-numpy python3-pip python3-venv python3-flask network-manager bluez iw \
         default-jre alsa-utils grim pipewire pipewire-pulse wireplumber libspa-0.2-bluetooth pulseaudio-utils \
         build-essential cmake pkg-config libopus-dev libevdev-dev libudev-dev libasound2-dev \
         libavahi-client-dev uuid-dev libcurl4-openssl-dev libssl-dev libexpat1-dev \
@@ -365,12 +386,13 @@ install_system() {
 }
 
 main() {
-    local optimize_boot=false restore_boot=false boot_splash=false enable_updates=false user_session=false
+    local optimize_boot=false restore_boot=false boot_splash=false skip_splash=false enable_updates=false user_session=false
     case "${1:-}" in
         "") ;;
         --optimize-boot) optimize_boot=true ;;
         --restore-boot-services) restore_boot=true ;;
         --boot-splash) boot_splash=true ;;
+        --no-boot-splash) skip_splash=true ;;
         --enable-device-updates) enable_updates=true ;;
         --user-session) user_session=true ;;
         --system-update)
@@ -381,7 +403,7 @@ main() {
             SYSTEM_UPDATE=true
             USER_NAME="$2"
             ;;
-        *) echo "Usage: $0 [--optimize-boot|--restore-boot-services|--boot-splash|--enable-device-updates]" >&2; exit 1 ;;
+        *) echo "Usage: $0 [--optimize-boot|--restore-boot-services|--boot-splash|--no-boot-splash|--enable-device-updates]" >&2; exit 1 ;;
     esac
     if (($# > 1)) && [[ "$SYSTEM_UPDATE" == false ]]; then
         echo "Only one option may be supplied." >&2
@@ -442,7 +464,9 @@ main() {
     fi
     install_system
     configure_session
-    if [[ "$boot_splash" == true ]]; then
+    # Silent boot is the default on Armbian; other bootloaders need --boot-splash.
+    if [[ "$boot_splash" == true ]] ||
+       { [[ "$skip_splash" == false && -f /boot/armbianEnv.txt ]]; }; then
         configure_boot_splash
     fi
     if [[ "$optimize_boot" == true ]]; then
