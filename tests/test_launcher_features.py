@@ -489,24 +489,30 @@ class ImagePreviewTests(unittest.TestCase):
         self.image("01.png", "red")
         self.image("02.png", "blue")
         self.settle(0)
-        self.preview.update(str(self.root), 1499)
+        self.preview.update(str(self.root), 4999)
         self.assertIsNone(self.preview.current)
-        self.preview.update(str(self.root), 1500)
-        self.assertEqual(self.pixel(1500), (255, 0, 0))
-        self.assertFalse(self.preview.animating(3999))
-        self.preview.update(str(self.root), 4000)
-        self.assertEqual(self.pixel(4000), (255, 0, 0))
-        self.assertTrue(self.preview.animating(4000))
-        self.preview.update(str(self.root), 4300)
-        middle = self.pixel(4300)
+        self.preview.update(str(self.root), 5000)
+        self.assertEqual(self.pixel(5000), (20, 30, 40))
+        self.assertTrue(self.preview.animating(5000))
+        middle = self.pixel(5300)
+        self.assertTrue(136 <= middle[0] <= 139 and 14 <= middle[1] <= 16
+                        and 19 <= middle[2] <= 21, middle)
+        self.preview.update(str(self.root), 5600)
+        self.assertEqual(self.pixel(5600), (255, 0, 0))
+        self.assertFalse(self.preview.animating(8099))
+        self.preview.update(str(self.root), 8100)
+        self.assertEqual(self.pixel(8100), (255, 0, 0))
+        self.assertTrue(self.preview.animating(8100))
+        self.preview.update(str(self.root), 8400)
+        middle = self.pixel(8400)
         self.assertTrue(126 <= middle[0] <= 129 and 126 <= middle[2] <= 129, middle)
-        self.preview.update(str(self.root), 4600)
-        self.assertEqual(self.pixel(4600), (0, 0, 255))
-        self.assertFalse(self.preview.animating(4600))
-        self.preview.update(str(self.root), 4700)
-        self.preview.update(str(self.root), 7100)
-        self.preview.update(str(self.root), 7700)
-        self.assertEqual(self.pixel(7700), (255, 0, 0))
+        self.preview.update(str(self.root), 8700)
+        self.assertEqual(self.pixel(8700), (0, 0, 255))
+        self.assertFalse(self.preview.animating(8700))
+        self.preview.update(str(self.root), 8800)
+        self.preview.update(str(self.root), 11200)
+        self.preview.update(str(self.root), 11800)
+        self.assertEqual(self.pixel(11800), (255, 0, 0))
 
     def test_missing_and_single_image_are_static_without_reloading_during_draw(self):
         self.settle(2000)
@@ -514,7 +520,7 @@ class ImagePreviewTests(unittest.TestCase):
         self.preview.update(None, 2000)
         self.image("only.png", "lime")
         self.settle(2000)
-        self.settle(3500)
+        self.settle(7000)
         with patch.object(pygame.image, "load", side_effect=AssertionError("Loaded during draw")), \
              patch.object(pygame.transform, "smoothscale", side_effect=AssertionError("Scaled during draw")), \
              patch.object(self.preview.worker, "submit", side_effect=AssertionError("Reloaded cached image")):
@@ -522,23 +528,39 @@ class ImagePreviewTests(unittest.TestCase):
             self.assertEqual(self.pixel(20000), (0, 255, 0))
             self.assertFalse(self.preview.animating(20000))
 
+    def test_initial_fade_starts_when_a_late_image_finishes_loading(self):
+        image = self.image("01.png", "red")
+        self.preview.focus = str(self.root)
+        self.preview.paths = [image]
+        pending = Future()
+        with patch.object(self.preview.worker, "submit", return_value=pending):
+            self.preview.update(str(self.root), 0)
+            self.preview.update(str(self.root), 6000)
+            self.assertIsNone(self.preview.current)
+            pending.set_result(load_preview_image(image, (8, 8)))
+            self.preview.update(str(self.root), 8000)
+            self.assertEqual(self.pixel(8000), (20, 30, 40))
+            self.assertTrue(self.preview.animating(8000))
+            self.preview.update(str(self.root), 8600)
+            self.assertEqual(self.pixel(8600), (255, 0, 0))
+
     def test_bad_images_are_reported_once_and_valid_images_continue(self):
         (self.images / "00.png").write_bytes(b"invalid image")
         self.image("01.png", "red")
         errors = io.StringIO()
         with redirect_stderr(errors):
             self.settle(0)
-            self.settle(1500)
-            self.preview.update(str(self.root), 5000)
-        self.assertEqual(self.pixel(5000), (255, 0, 0))
+            self.settle(5000)
+            self.preview.update(str(self.root), 5600)
+        self.assertEqual(self.pixel(5600), (255, 0, 0))
         self.assertEqual(errors.getvalue().count("Preview unavailable:"), 1)
         self.assertEqual([path.name for path in self.preview.paths], ["01.png"])
 
     def test_focus_change_and_stop_reset_without_accepting_stale_worker_results(self):
         self.image("01.png", "red")
         self.settle(0)
-        self.settle(1500)
-        self.preview.update(None, 2000)
+        self.settle(5000)
+        self.preview.update(None, 5500)
         self.assertIsNone(self.preview.current)
         self.assertEqual(len(self.preview.cache), 0)
         stale = Future()
@@ -546,24 +568,25 @@ class ImagePreviewTests(unittest.TestCase):
         fresh = Future()
         fresh.set_result([])
         with patch.object(self.preview.worker, "submit", side_effect=[stale, fresh]):
-            self.preview.update("old", 2000)
-            self.preview.update("new", 2001)
+            self.preview.update("old", 5500)
+            self.preview.update("new", 5501)
             stale.set_result([self.images / "01.png"])
-            self.preview.update("new", 2002)
+            self.preview.update("new", 5502)
         self.assertEqual(self.preview.paths, [])
         self.assertIsNone(self.preview.current)
-        self.settle(3000)
-        self.settle(4500)
+        self.settle(6500)
+        self.settle(11500)
+        self.preview.update(str(self.root), 12100)
         self.assertEqual(self.preview.index, 0)
-        self.assertEqual(self.pixel(4500), (255, 0, 0))
+        self.assertEqual(self.pixel(12100), (255, 0, 0))
 
     def test_cache_is_bounded_at_24_and_evicted_images_reload_when_looping(self):
         for index in range(26):
             self.image(f"{index:02}.png", (index, 0, 0))
         with patch("helpers.visual_preview.load_preview_image", wraps=load_preview_image) as load:
             self.settle(0)
-            self.settle(1500)
-            start = 1500
+            self.settle(5000)
+            start = 5600
             for _ in range(26):
                 self.settle(start + 100)
                 self.preview.update(str(self.root), start + 2500)
@@ -582,15 +605,15 @@ class ImagePreviewTests(unittest.TestCase):
         self.preview.cache[first] = pygame.image.frombytes(load_preview_image(first, (8, 8)), (8, 8), "RGB")
         pending = Future()
         with patch.object(self.preview.worker, "submit", return_value=pending):
-            self.preview.update(str(self.root), 1500)
             self.preview.update(str(self.root), 5000)
-            self.assertEqual(self.pixel(5000), (255, 0, 0))
+            self.preview.update(str(self.root), 8100)
+            self.assertEqual(self.pixel(8100), (255, 0, 0))
             pending.set_result(load_preview_image(second, (8, 8)))
-            self.preview.update(str(self.root), 6000)
-            self.assertEqual(self.pixel(6000), (255, 0, 0))
-            self.assertTrue(self.preview.animating(6000))
-            self.preview.update(str(self.root), 6300)
-            self.assertTrue(126 <= self.pixel(6300)[2] <= 129)
+            self.preview.update(str(self.root), 9000)
+            self.assertEqual(self.pixel(9000), (255, 0, 0))
+            self.assertTrue(self.preview.animating(9000))
+            self.preview.update(str(self.root), 9300)
+            self.assertTrue(126 <= self.pixel(9300)[2] <= 129)
 
     def test_supported_formats_decode_and_transparency_is_composited(self):
         for extension in (".png", ".jpg", ".jpeg", ".webp"):
@@ -610,14 +633,14 @@ class ImagePreviewTests(unittest.TestCase):
         self.addCleanup(preview.close)
         first, second = self.image("01.png", "red"), self.image("02.png", "blue")
         preview.focus = str(self.root)
-        preview.focus_since = -1500
+        preview.focus_since = -5000
         preview.paths = [first, second]
         for path in preview.paths:
             preview.cache[path] = pygame.image.frombytes(load_preview_image(path, (8, 8)), (8, 8), "RGB")
         preview.update(str(self.root), 0)
-        preview.update(str(self.root), 500)
-        self.assertTrue(preview.animating(500))
         preview.update(str(self.root), 700)
+        self.assertTrue(preview.animating(700))
+        preview.update(str(self.root), 900)
         self.assertEqual(preview.index, 1)
         for hold, fade in ((0, 0.6), (2.5, 0), (float("inf"), 0.6)):
             with self.subTest(hold=hold, fade=fade), self.assertRaises(ValueError):

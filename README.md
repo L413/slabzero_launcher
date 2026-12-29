@@ -334,8 +334,8 @@ but empty `previews/` directory does not use the fallback. With no valid images,
 the normal background/art stays visible. Videos, GIF animation and the former
 single `preview.png` convention are no longer used.
 
-After 1.5 seconds of focus, the first image appears fully visible as soon as
-it is loaded. Each image holds for 2.5 seconds, crossfades to the next over
+After five seconds of focus, the first image fades in over 0.6 seconds once
+loaded. Each image then holds for 2.5 seconds, crossfades to the next over
 0.6 seconds, and loops back to the first. Selection changes, opening an app
 menu, leaving the launcher, dimming or blanking the screen reset the slideshow.
 Changing `HOLD_SEC`, `FADE_SEC`, and `START_DELAY_SEC` at the top of

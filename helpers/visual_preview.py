@@ -9,7 +9,7 @@ import pygame
 
 HOLD_SEC = 2.5
 FADE_SEC = 0.6
-START_DELAY_SEC = 1.5
+START_DELAY_SEC = 5.0
 MAX_CACHED_SURFACES = 24
 MAX_IMAGE_BYTES = 16 * 1024 * 1024
 MAX_IMAGE_PIXELS = 16 * 1024 * 1024
@@ -65,6 +65,7 @@ class VisualPreview:
         self.cache = OrderedDict()
         self.index = 0
         self.started_at = None
+        self.initial_fade_start = None
         self.fade_start = None
         self.current = None
         self.next_image = None
@@ -79,6 +80,7 @@ class VisualPreview:
         self.cache.clear()
         self.index = 0
         self.started_at = None
+        self.initial_fade_start = None
         self.fade_start = None
         self.current = None
         self.next_image = None
@@ -133,7 +135,10 @@ class VisualPreview:
                 if len(self.paths) > 1:
                     self.queue_image(self.paths[1])
                 return
-            self.started_at = now
+            self.initial_fade_start = now
+            self.started_at = now + self.fade_ms
+        elif self.initial_fade_start is not None and now >= self.started_at:
+            self.initial_fade_start = None
         self.current = image
         if len(self.paths) == 1:
             self.next_image = None
@@ -164,7 +169,9 @@ class VisualPreview:
         if self.current is None:
             return
         rect = self.current.get_rect(center=center)
-        self.current.set_alpha(255)
+        alpha = (255 if self.initial_fade_start is None else
+                 round(255 * min(1, max(0, (now - self.initial_fade_start) / self.fade_ms))))
+        self.current.set_alpha(alpha)
         surface.blit(self.current, rect)
         if self.next_image is not None and self.fade_start is not None:
             alpha = round(255 * min(1, max(0, (now - self.fade_start) / self.fade_ms)))
@@ -172,7 +179,8 @@ class VisualPreview:
             surface.blit(self.next_image, rect)
 
     def animating(self, now):
-        return self.fade_start is not None and now < self.fade_start + self.fade_ms
+        return ((self.initial_fade_start is not None and now < self.started_at) or
+                (self.fade_start is not None and now < self.fade_start + self.fade_ms))
 
     def close(self):
         self.reset()
