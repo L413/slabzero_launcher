@@ -21,6 +21,7 @@ AUTOSTART_BEGIN = "# BEGIN SLABZERO SWAY AUTOSTART"
 AUTOSTART_END = "# END SLABZERO SWAY AUTOSTART"
 DEVICE_UPDATE_UNIT = Path("/etc/systemd/system/slabzero-update.service")
 DEVICE_UPDATE_REVISION = Path("/var/lib/slabzero-updater/revision")
+DEVICE_UPDATE_PROGRESS = Path("/var/lib/slabzero-updater/progress.json")
 DEVICE_USER_REVISION = Path.home() / ".local/state/slabzero/device-update-revision"
 DEVICE_UPDATE_REPOSITORY = "https://github.com/L413/slabzero_launcher.git"
 AUTOSTART_BLOCK = f"""\
@@ -419,6 +420,26 @@ def _preserve_device_settings():
             except RuntimeError as error:
                 raise RuntimeError(f"Settings restored, but stash cleanup failed; backup: {backup}: {error}") from error
         print(f"Device settings preserved; backup: {backup}", file=sys.stderr)
+
+
+def read_update_progress():
+    try:
+        with DEVICE_UPDATE_PROGRESS.open(encoding="utf-8") as file:
+            content = file.read(32769)
+        if len(content) > 32768:
+            raise ValueError("Progress snapshot is too large")
+        progress = json.loads(content)
+        if (not isinstance(progress, dict)
+                or not isinstance(progress.get("invocation"), str)
+                or not re.fullmatch(r"[0-9a-f]{32}", progress["invocation"])
+                or not isinstance(progress.get("line"), str)
+                or not progress["line"] or len(progress["line"]) > 4096):
+            raise ValueError("Invalid progress snapshot")
+        return progress["invocation"], progress["line"]
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, ValueError) as error:
+        raise RuntimeError(f"Cannot read installer output: {error}") from error
 
 
 def update_repository(require_managed=False):

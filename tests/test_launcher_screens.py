@@ -434,21 +434,25 @@ print("RESULT:" + json.dumps(state["items"]))
 
 
 class LauncherScreenTests(unittest.TestCase):
-    def test_legacy_settings_update_exit_never_opens_interactive_installer(self):
+    def test_settings_close_restart_and_legacy_exit_are_handled_without_installer(self):
         driver = r'''
 import inspect, os, pygame, runpy, subprocess, sys
 os.environ.update(SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy",
                   SLABZERO_DESKTOP="1", SLABZERO_COMPOSITOR=sys.argv[2])
 sys.path.insert(0, sys.argv[1])
-state = {"step": 0, "calls": 0}
+requested_exit = int(sys.argv[3])
+state = {"step": 0, "calls": 0, "restarted": False}
 original_events = pygame.event.get
 original_run = subprocess.run
 def legacy_settings(args, **kwargs):
     assert args == "settings-test", args
     state["calls"] += 1
-    return subprocess.CompletedProcess(args, 77)
+    return subprocess.CompletedProcess(args, requested_exit)
 def no_restart(*args):
-    raise AssertionError("Legacy update must not restart into an installer")
+    assert requested_exit == 79, requested_exit
+    assert args[1] == [sys.executable, os.path.join(sys.argv[1], "launcher.py")], args
+    state["restarted"] = True
+    raise SystemExit(0)
 def events(*args, **kwargs):
     result = original_events(*args, **kwargs)
     frame = inspect.currentframe().f_back
@@ -472,7 +476,7 @@ def events(*args, **kwargs):
         g["play_launch_transition"] = lambda *args: None
         result.append(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
         state["step"] = 1
-    elif state["step"] == 1 and state["calls"]:
+    elif state["step"] == 1 and state["calls"] and requested_exit == 77:
         assert "--enable-device-updates" in g["library_notice"], g["library_notice"]
         assert state["calls"] == 1
         subprocess.run = original_run
@@ -485,8 +489,11 @@ pygame.event.get = events
 try:
     runpy.run_path(os.path.join(sys.argv[1], "launcher.py"), run_name="__main__")
 except SystemExit as error:
-    assert error.code in (0, None), error
-assert state["step"] == 3, state
+    assert error.code in ((78,) if requested_exit == 78 else (0, None)), error
+assert state["calls"] == 1, state
+assert state["restarted"] == (requested_exit == 79), state
+if requested_exit == 77:
+    assert state["step"] == 3, state
 '''
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -496,12 +503,13 @@ assert state["step"] == 3, state
             (settings / "app.json").write_text(
                 json.dumps({"name": "Settings", "exec": "settings-test"}))
             for compositor in ("0", "1"):
-                with self.subTest(compositor=compositor):
-                    result = subprocess.run(
-                        [sys.executable, "-B", "-c", driver, str(root), compositor],
-                        cwd=root, capture_output=True, text=True, timeout=15,
-                    )
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                for requested_exit in (77, 78, 79):
+                    with self.subTest(compositor=compositor, requested_exit=requested_exit):
+                        result = subprocess.run(
+                            [sys.executable, "-B", "-c", driver, str(root), compositor, str(requested_exit)],
+                            cwd=root, capture_output=True, text=True, timeout=15,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_returning_from_app_plays_resume(self):
         driver = r"""
@@ -2294,13 +2302,23 @@ controller_support._button_mapping.cache_clear = lambda: None''',
 import builtins, inspect, io, os, pygame, runpy, sys
 os.environ.update(SLABZERO_DESKTOP="1", SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
 sys.path.insert(0, sys.argv[1])
-from helpers import battery_monitor, cpu_profiles, warp_transition
+from helpers import battery_monitor, cpu_profiles, warp_transition, wifi_status
 from helpers.theme import color
 cpu_profiles.is_radxa = lambda: False
 warp_transition.play_warp = lambda *args, **kwargs: None
+wifi_status.read_wifi_status = lambda: (False, None)
 cases = [(69, "Discharging", False), (70, "Charging", False), (79, "Full", True),
-         (80, None, True), (82, "Discharging", False), (None, None, False)]
-state = {"phase": 0, "installed": False, "colors": {}, "bolts": set()}
+         (80, None, True), (82, "Discharging", False), (None, None, False), (55, None, None)]
+state = {"phase": 0, "installed": False, "colors": {}, "bolts": set(), "questions": set()}
+original_font = pygame.font.Font
+class Font:
+    def __init__(self, *args, **kwargs): self.font = original_font(*args, **kwargs)
+    def render(self, text, *args, **kwargs):
+        if text == "?":
+            state["questions"].add(cases[state["phase"]][0])
+        return self.font.render(text, *args, **kwargs)
+    def __getattr__(self, name): return getattr(self.font, name)
+pygame.font.Font = Font
 def battery():
     _, status, plugged = cases[state["phase"]]
     return ({"percent": 50, "status": status, "external_power": plugged, "runtime_seconds": None}
@@ -2358,8 +2376,10 @@ except SystemExit as error:
         raise
 assert state["phase"] == len(cases), state
 assert state["bolts"] == {"70", "79", "80"}, state
+assert state["questions"] == {55}, state
 expected = {"69": color("accent"), "70": (255, 165, 0), "79": (255, 165, 0),
-            "80": (255, 64, 64), "82": (255, 64, 64), "None": color("text_muted")}
+            "80": (255, 64, 64), "82": (255, 64, 64), "None": color("text_muted"),
+            "55": color("accent")}
 assert state["colors"] == expected, state
 '''
         with tempfile.TemporaryDirectory() as directory:

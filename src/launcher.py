@@ -38,6 +38,7 @@ from helpers.battery_monitor import (
     DischargeEstimator, format_runtime, is_low_battery, read_battery, read_external_power,
 )
 from helpers.library_state import load_library_state, save_library_state
+from helpers.launcher_control import CLOSE_LAUNCHER_EXIT, RESTART_LAUNCHER_EXIT
 from helpers.menu_sounds import load_sfx, load_sfx_volumes, sound_paths
 from helpers.frame_pacing import activity_frame_rate, meaningful_input
 from helpers.render_cache import CachedFont, filled_surface, rounded_panel
@@ -45,6 +46,7 @@ from helpers.settings_store import load_settings
 from helpers.theme import color as theme_color
 from helpers.visual_preview import VisualPreview
 from helpers.warp_transition import play_warp as transition_warp
+from helpers.wifi_status import draw_wifi_icon, read_wifi_status
 
 # ==============================================================================
 # CONFIGURATION & STATE
@@ -127,14 +129,15 @@ apply_hardware_brightness(SYSTEM_BRIGHTNESS)
 
 hud_last_update = -4000
 battery = None
-external_power = False
+external_power = None
 battery_estimator = DischargeEstimator()
 wifi_up = False
+wifi_signal = None
 cpu_temp_c = None
 storage_free_str = "-- GB"
 
 def update_hud_stats():
-    global battery, external_power, wifi_up, cpu_temp_c, storage_free_str
+    global battery, external_power, wifi_up, wifi_signal, cpu_temp_c, storage_free_str
     
     # Storage Space (Feature 13)
     try:
@@ -145,12 +148,7 @@ def update_hud_stats():
         storage_free_str = "--"
 
     if IS_LINUX:
-        # Wi-Fi State
-        try:
-            with open("/sys/class/net/wlan0/operstate", "r") as f:
-                wifi_up = (f.read().strip() == "up")
-        except Exception:
-            wifi_up = False
+        wifi_up, wifi_signal = read_wifi_status()
         
         battery = read_battery()
         external_power = battery["external_power"] if battery is not None else read_external_power()
@@ -168,6 +166,7 @@ def update_hud_stats():
     else:
         # Desktop Simulation Values
         wifi_up = True
+        wifi_signal = 100
         cpu_temp_c = 44
 
 # ==============================================================================
@@ -1851,6 +1850,9 @@ while running:
                     if is_system and target_name == "settings" and result.returncode == 75:
                         os.environ["SLABZERO_UPDATED"] = "1"
                         os.execv(sys.executable, [sys.executable, os.path.join(BASE_DIR, "launcher.py")])
+                    if is_system and target_name == "settings" and result.returncode == RESTART_LAUNCHER_EXIT:
+                        os.environ.pop("SLABZERO_UPDATED", None)
+                        os.execv(sys.executable, [sys.executable, os.path.join(BASE_DIR, "launcher.py")])
                     if is_system and target_name == "settings" and result.returncode == 76:
                         wizard_requested = True
                     if is_system and target_name == "settings" and result.returncode == 77:
@@ -1923,6 +1925,9 @@ while running:
                     raw_direction = None
                     action = None
                     input_lockout_until = pygame.time.get_ticks() + 500
+                if is_system and target_name == "settings" and result.returncode == CLOSE_LAUNCHER_EXIT:
+                    pygame.quit()
+                    sys.exit(CLOSE_LAUNCHER_EXIT)
 
     # Audio Preview Trigger
     if preview_channel and not modal_view and not is_blanked and not is_dimmed and not is_screensaver and not preview_tried:
@@ -2021,7 +2026,8 @@ while running:
     key = (tuple(id(category) for category in categories), cat_idx, tuple(item_indices),
            tuple(round(value) for value in row_scroll_x), round(scroll_y), modal_view, modal_selection,
            modal_confirm_close, tuple((key, session.closing) for key, session in compositor_games.items()),
-           now_str, hud_last_update, critical_warning, critical_selection, notice, is_dimmed,
+           now_str, hud_last_update, wifi_up, wifi_signal, external_power,
+           critical_warning, critical_selection, notice, is_dimmed,
            current_time // 1000,
            int(35 + 20 * (1 + math.sin(current_time / 500))) if charging else None)
     background_screen = screen
@@ -2126,19 +2132,17 @@ while running:
                 (hud_x - 17, 33), (hud_x - 9, 27), (hud_x - 13, 27)]
         pygame.draw.polygon(screen, theme_color("specular"), bolt)
         pygame.draw.polygon(screen, theme_color("text_on_accent"), bolt, width=1)
+    elif external_power is None:
+        unknown_power = stats_font.render("?", True, theme_color("text_muted"))
+        screen.blit(unknown_power, unknown_power.get_rect(center=(hud_x - 13, 28)))
     hud_x -= 38
     percent_text = f"{battery['percent']}%" if battery is not None else "--%"
     draw_shadow_text(screen, percent_text, meta_font, hud_x, 20, align="right")
     hud_x -= meta_font.size(percent_text)[0] + 12
 
     # 3. Wi-Fi
-    if wifi_up:
-        pygame.draw.arc(screen, theme_color("accent"), (hud_x - 12, 19, 16, 16), math.pi/4, 3*math.pi/4, 2)
-        pygame.draw.circle(screen, theme_color("accent"), (hud_x - 4, 30), 2)
-    else:
-        pygame.draw.circle(screen, theme_color("surface_light"), (hud_x - 4, 30), 2)
-        pygame.draw.line(screen, theme_color("border"), (hud_x - 10, 32), (hud_x + 2, 20), 2)
-    hud_x -= 22
+    draw_wifi_icon(screen, hud_x - 4, 30, wifi_up, wifi_signal, stats_font)
+    hud_x -= 30
 
     # 4. Thermal Monitor HUD (Feature 11)
     temp_str = f"{cpu_temp_c}°C" if cpu_temp_c is not None else "--°C"

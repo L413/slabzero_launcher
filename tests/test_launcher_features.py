@@ -623,6 +623,39 @@ class ImagePreviewTests(unittest.TestCase):
 
 
 class BatteryTests(unittest.TestCase):
+    def test_tcpm_offline_is_unknown_until_a_connected_sink_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            supplies = root / "power_supply"
+            supply = supplies / "tcpm-source-psy-3-0022"
+            supply.mkdir(parents=True)
+            (supply / "type").write_text("USB")
+            (supply / "online").write_text("0")
+            port = root / "typec/port0"
+            port.mkdir(parents=True)
+            (port / "power_role").write_text("source [sink]")
+            self.assertIsNone(read_external_power(supplies))
+            (root / "typec/port0-partner").mkdir()
+            self.assertTrue(read_external_power(supplies))
+            (port / "power_role").write_text("[source] sink")
+            self.assertIsNone(read_external_power(supplies))
+            (supply / "online").write_text("2")
+            self.assertTrue(read_external_power(supplies))
+
+    def test_charging_without_capacity_and_peripheral_batteries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gauge = root / "battery"
+            gauge.mkdir()
+            (gauge / "type").write_text("Battery")
+            (gauge / "status").write_text("Charging")
+            self.assertTrue(read_external_power(root))
+            self.assertIsNone(read_battery(root))
+            (gauge / "scope").write_text("Device")
+            (gauge / "capacity").write_text("60")
+            self.assertIsNone(read_external_power(root))
+            self.assertIsNone(read_battery(root))
+
     def test_external_power_is_detected_without_a_battery_gauge(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

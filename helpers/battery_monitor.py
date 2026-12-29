@@ -25,13 +25,30 @@ def read_external_power(power_supply_dir="/sys/class/power_supply"):
     try:
         supplies = sorted(root.iterdir())
     except OSError:
-        return False
-    return any(
-        (supply_type == "Mains" or supply_type.startswith("USB"))
-        and _read_number(supply / "online") == 1
-        for supply in supplies
-        for supply_type in [_read_text(supply / "type") or ""]
-    )
+        return None
+    disconnected = False
+    for supply in supplies:
+        if _read_text(supply / "scope") == "Device":
+            continue
+        supply_type = _read_text(supply / "type") or ""
+        if supply_type == "Battery":
+            status = (_read_text(supply / "status") or "").lower()
+            if status in ("charging", "full", "not charging"):
+                return True
+            disconnected |= status == "discharging"
+        elif supply_type in ("Mains", "Wireless") or supply_type.startswith("USB"):
+            online = _read_number(supply / "online")
+            if online is not None and online > 0:
+                return True
+            # TCPM can report offline while an unmonitored USB power input is in use.
+            if not supply.name.startswith("tcpm-source-psy-"):
+                disconnected |= online == 0
+    for role in (root.parent / "typec").glob("port*/power_role"):
+        partner = role.parent.with_name(role.parent.name + "-partner")
+        value = _read_text(role) or ""
+        if partner.exists() and (value == "sink" or "[sink]" in value.split()):
+            return True
+    return False if disconnected else None
 
 
 def read_battery(power_supply_dir="/sys/class/power_supply"):
@@ -43,6 +60,8 @@ def read_battery(power_supply_dir="/sys/class/power_supply"):
     external_power = read_external_power(root)
     for supply in supplies:
         if _read_text(supply / "type") != "Battery":
+            continue
+        if _read_text(supply / "scope") == "Device":
             continue
         if _read_number(supply / "present") == 0:
             continue

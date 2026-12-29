@@ -31,6 +31,18 @@ from osk import OnScreenKeyboard
 
 
 class SettingsServicesTests(unittest.TestCase):
+    def test_installer_progress_snapshot_is_bounded_and_errors_are_explicit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "progress.json"
+            with patch.object(service, "DEVICE_UPDATE_PROGRESS", path):
+                self.assertIsNone(service.read_update_progress())
+                path.write_text(json.dumps({"invocation": "a" * 32, "line": "Building package"}))
+                self.assertEqual(service.read_update_progress(), ("a" * 32, "Building package"))
+                for data in ('{"line":"missing invocation"}', 'invalid json', "x" * 32769):
+                    path.write_text(data)
+                    with self.assertRaisesRegex(RuntimeError, "Cannot read installer output"):
+                        service.read_update_progress()
+
     def test_launcher_autostart_block_is_enabled_and_removed_safely(self):
         with tempfile.TemporaryDirectory() as directory:
             profile = Path(directory) / ".bash_profile"
@@ -547,6 +559,49 @@ git diff --quiet -- config/settings_config.json || (
 
 
 class ConnectivityServicesTests(unittest.TestCase):
+    def test_hud_reads_live_signal_and_does_not_treat_interface_up_as_full_signal(self):
+        from helpers.wifi_status import read_wifi_status
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = root / "net/wlx123"
+            (adapter / "wireless").mkdir(parents=True)
+            (adapter / "operstate").write_text("up")
+            (adapter / "carrier").write_text("1")
+            wireless = root / "wireless"
+            with patch("helpers.wifi_status.shutil.which", return_value=None):
+                for dbm, strength in ((-95, 10), (-75, 50), (-60, 80), (-40, 100)):
+                    wireless.write_text(f"header\nheader\nwlx123: 0000 70. {dbm}. -256.\n")
+                    self.assertEqual(read_wifi_status(root / "net", wireless), (True, strength))
+                (adapter / "carrier").write_text("0")
+                self.assertEqual(read_wifi_status(root / "net", wireless), (False, None))
+                (adapter / "carrier").write_text("1")
+                wireless.write_text("header\nheader\nwlx123: 0000 0. 0. 0.\n")
+                self.assertEqual(read_wifi_status(root / "net", wireless), (True, None))
+                (adapter / "operstate").write_text("down")
+                self.assertEqual(read_wifi_status(root / "net", wireless), (False, None))
+            (adapter / "operstate").write_text("up")
+            with patch("helpers.wifi_status.shutil.which", return_value="/usr/sbin/iw"), \
+                 patch("helpers.wifi_status.subprocess.run", return_value=Mock(
+                     stdout="Connected to aa:bb:cc:dd:ee:ff\nsignal: -82.00 dBm\n")) as run:
+                self.assertEqual(read_wifi_status(root / "net", wireless), (True, 36))
+            self.assertEqual(run.call_args.args[0], ["iw", "dev", "wlx123", "link"])
+
+    def test_wifi_icon_signal_thresholds_and_unknown_marker(self):
+        from helpers.wifi_status import draw_wifi_icon
+        from helpers.theme import color
+        pygame.font.init()
+        screen = pygame.Surface((80, 60))
+        font = pygame.font.Font(None, 18)
+        for strength, active in ((0, 0), (24, 0), (25, 1), (49, 1),
+                                 (50, 2), (74, 2), (75, 3), (100, 3), (None, 0)):
+            with self.subTest(strength=strength), \
+                 patch("pygame.draw.arc", wraps=pygame.draw.arc) as arc:
+                draw_wifi_icon(screen, 30, 30, True, strength, font)
+            self.assertEqual(sum(call.args[1] == color("accent") for call in arc.call_args_list), active)
+        with patch("pygame.draw.arc") as arc:
+            draw_wifi_icon(screen, 30, 30, False, None, font)
+        arc.assert_not_called()
+
     def test_wifi_reads_active_ssid_not_profile_name_or_scan_marker(self):
         with patch.object(service, "is_wsl", return_value=False), \
              patch.object(service, "run", side_effect=[
@@ -697,6 +752,124 @@ class ConnectivityServicesTests(unittest.TestCase):
 
 
 class SettingsUiTests(unittest.TestCase):
+    def test_submitting_update_resets_progress_before_starting_the_worker(self):
+        app = settings_app.SettingsApp.__new__(settings_app.SettingsApp)
+        app.future = None
+        app.worker = Mock()
+        app.update_progress = "An earlier installation"
+        baseline = ("a" * 32, "Old installer line")
+        with patch.object(service, "read_update_progress", return_value=baseline):
+            self.assertTrue(app.submit("update", service.update_repository, True))
+        self.assertEqual(app.update_progress, "Waiting for installer output...")
+        self.assertEqual(app.update_progress_baseline, baseline)
+        app.worker.submit.assert_called_once_with(service.update_repository, True)
+
+    def test_update_status_uses_latest_line_not_previous_run_and_polls_at_most_twice_per_second(self):
+        app = settings_app.SettingsApp.__new__(settings_app.SettingsApp)
+        app.future = Mock()
+        app.future.done.return_value = False
+        app.future_kind = "update"
+        app.next_update_progress = 0
+        app.update_progress_baseline = ("a" * 32, "Old installer line")
+        app.update_progress = "Waiting for installer output..."
+        app.notify = Mock()
+        with patch.object(settings_app.time, "monotonic", return_value=10), \
+             patch.object(service, "read_update_progress", return_value=app.update_progress_baseline) as read:
+            app.poll()
+            app.poll()
+        read.assert_called_once()
+        self.assertEqual(app.update_progress, "Waiting for installer output...")
+        with patch.object(settings_app.time, "monotonic", return_value=11), \
+             patch.object(service, "read_update_progress",
+                          return_value=("a" * 32, "New line from already-running installer")):
+            app.poll()
+        self.assertEqual(app.update_progress, "New line from already-running installer")
+        with patch.object(settings_app.time, "monotonic", return_value=12), \
+             patch.object(service, "read_update_progress", return_value=("b" * 32, "Building package A")):
+            app.poll()
+        self.assertEqual(app.update_progress, "Building package A")
+        with patch.object(settings_app.time, "monotonic", return_value=13), \
+             patch.object(service, "read_update_progress", return_value=("b" * 32, "Configuring package B")):
+            app.poll()
+        self.assertEqual(app.update_progress, "Configuring package B")
+        for now in (14, 15):
+            with patch.object(settings_app.time, "monotonic", return_value=now), \
+                 patch.object(service, "read_update_progress",
+                              side_effect=RuntimeError("Cannot read installer output: denied")):
+                app.poll()
+        self.assertEqual(app.update_progress, "Cannot read installer output: denied")
+        app.notify.assert_called_once_with("Cannot read installer output: denied")
+
+    def test_installer_latest_line_is_drawn_in_the_working_status_position(self):
+        with patch.object(service, "scan_wifi", return_value=service.WifiState()):
+            app = settings_app.SettingsApp()
+            try:
+                app.future.result(timeout=3)
+                app.poll()
+                app.future = Mock()
+                app.future_kind = "update"
+                app.update_progress = "Linking launcher components"
+                with patch.object(app, "text", wraps=app.text) as text:
+                    app.draw()
+                text.assert_any_call("Linking launcher components", 20, 447, 760, app.small)
+                self.assertFalse(any(call.args[0] == "Working..." for call in text.call_args_list))
+            finally:
+                app.worker.shutdown(wait=True, cancel_futures=True)
+                pygame.quit()
+
+    def test_long_installer_line_is_clipped_with_bounded_font_work(self):
+        pygame.font.init()
+        app = settings_app.SettingsApp.__new__(settings_app.SettingsApp)
+        app.screen = pygame.Surface((800, 480))
+        font = Mock(wraps=pygame.font.Font(None, 20))
+        value = "Building a very long command " * 200
+        app.text(value, 20, 447, 760, font)
+        self.assertLessEqual(font.size.call_count, 16)
+        rendered = font.render.call_args.args[0]
+        self.assertLessEqual(font.size(rendered)[0], 760)
+        self.assertGreater(font.size(value[:len(rendered) + 1])[0], 760)
+
+    def test_organized_categories_and_confirmed_launcher_controls(self):
+        from helpers.launcher_control import CLOSE_LAUNCHER_EXIT, RESTART_LAUNCHER_EXIT
+        app = settings_app.SettingsApp.__new__(settings_app.SettingsApp)
+        app.settings = load_settings(Path("/nonexistent/slabzero-test-settings.json"))
+        app.file_drop_state, app.ip = None, "Unavailable"
+        app.sounds, app.notify = Mock(), Mock()
+        app.future, app.confirm, app.osk = None, None, None
+        app.testing_controller, app.panel, app.running = False, False, True
+        app.category = 0
+        app.action("down")
+        self.assertEqual(app.category, 6)
+        app.action("down")
+        self.assertEqual(app.category, 1)
+        app.category = 5
+        self.assertEqual({row[1] for row in app.rows()}, {
+            "critical_battery", "cpu_profile", "idle_fps", "launcher_fps", "reboot", "shutdown"})
+        app.category = 8
+        self.assertIn("update", {row[1] for row in app.rows()})
+        self.assertNotIn("shutdown", {row[1] for row in app.rows()})
+        app.category = 7
+        self.assertEqual({row[1] for row in app.rows()}, {
+            "auto_start_launcher", "relaunch_on_close", "restart_launcher", "close_launcher"})
+        for action, code in (("restart_launcher", RESTART_LAUNCHER_EXIT),
+                             ("close_launcher", CLOSE_LAUNCHER_EXIT)):
+            app.running, app.exit_code = True, 0
+            app.activate(action, None)
+            self.assertEqual(app.confirm, action)
+            self.assertTrue(app.running)
+            app.action("back")
+            self.assertIsNone(app.confirm)
+            self.assertTrue(app.running)
+            app.activate(action, None)
+            app.action("select")
+            self.assertFalse(app.running)
+            self.assertEqual(app.exit_code, code)
+        app.running, app.exit_code, app.future = True, 0, Mock()
+        app.activate("close_launcher", None)
+        self.assertIsNone(app.confirm)
+        self.assertTrue(app.running)
+        app.notify.assert_called_with("Please wait for the current operation")
+
     def test_settings_are_not_saved_during_an_update(self):
         app = settings_app.SettingsApp.__new__(settings_app.SettingsApp)
         app.future_kind = "update"
@@ -927,32 +1100,33 @@ class SettingsUiTests(unittest.TestCase):
                         return labels, colors, text.call_args_list
 
                     labels, arrows, calls = draw_and_capture()
-                    self.assertTrue(all(row[0] in labels for row in rows[:6]))
-                    self.assertNotIn(rows[6][0], labels)
+                    self.assertTrue(all(row[0] in labels for row in rows[:5]))
+                    self.assertNotIn(rows[5][0], labels)
                     self.assertEqual(arrows, [settings_app.theme_color("accent_dim"),
                                               settings_app.theme_color("accent")])
                     row_calls = [call for call in calls if call.args[0] in [row[0] for row in rows]]
                     self.assertLessEqual(max(call.args[2] + 32 for call in row_calls), 429)
 
-                    for _ in range(6):
+                    for _ in range(5):
                         app.action("down")
                     labels, arrows, _ = draw_and_capture()
                     self.assertEqual(app.scroll, 1)
-                    self.assertEqual(round(app.highlight_y), 143 + 5 * 48)
+                    self.assertEqual(round(app.highlight_y), 173 + 4 * 48)
                     self.assertNotIn(rows[0][0], labels)
-                    self.assertIn(rows[6][0], labels)
-                    self.assertEqual(arrows, [settings_app.theme_color("accent")] * 2)
+                    self.assertIn(rows[5][0], labels)
+                    self.assertEqual(arrows, [settings_app.theme_color("accent"),
+                                              settings_app.theme_color("accent_dim")])
 
                     app.selected = len(rows) - 1
                     labels, arrows, _ = draw_and_capture()
                     self.assertIn(rows[-1][0], labels)
-                    self.assertEqual(round(app.highlight_y), 143 + 5 * 48)
+                    self.assertEqual(round(app.highlight_y), 173 + 4 * 48)
                     self.assertEqual(arrows, [settings_app.theme_color("accent"),
                                               settings_app.theme_color("accent_dim")])
                     app.action("down")
                     labels, _, _ = draw_and_capture()
                     self.assertEqual(app.scroll, 0)
-                    self.assertEqual(round(app.highlight_y), 143)
+                    self.assertEqual(round(app.highlight_y), 173)
                     self.assertIn(rows[0][0], labels)
 
                     app.networks = [{"ssid": f"Network {i}", "signal": "80",
@@ -960,8 +1134,8 @@ class SettingsUiTests(unittest.TestCase):
                     app.category, app.selected, app.scroll = 0, 0, 0
                     wifi_rows = app.rows()
                     labels, arrows, _ = draw_and_capture()
-                    self.assertTrue(all(row[0] in labels for row in wifi_rows[:6]))
-                    self.assertNotIn(wifi_rows[6][0], labels)
+                    self.assertTrue(all(row[0] in labels for row in wifi_rows[:5]))
+                    self.assertNotIn(wifi_rows[5][0], labels)
                     self.assertEqual(len(arrows), 2)
                     app.selected = len(wifi_rows) - 1
                     labels, _, _ = draw_and_capture()
@@ -977,8 +1151,8 @@ class SettingsUiTests(unittest.TestCase):
                     app.category, app.selected, app.scroll = 2, 0, 0
                     audio_rows = app.rows()
                     labels, arrows, _ = draw_and_capture()
-                    self.assertTrue(all(row[0] in labels for row in audio_rows[:7]))
-                    self.assertNotIn(audio_rows[7][0], labels)
+                    self.assertTrue(all(row[0] in labels for row in audio_rows[:6]))
+                    self.assertNotIn(audio_rows[6][0], labels)
                     self.assertEqual(len(arrows), 2)
                     app.selected = len(audio_rows) - 1
                     labels, _, _ = draw_and_capture()
@@ -1075,6 +1249,7 @@ assert all(state.values()), state
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
             events = [
+                pygame.event.Event(pygame.JOYHATMOTION, value=(0, -1)),
                 pygame.event.Event(pygame.JOYHATMOTION, value=(0, -1)),
                 pygame.event.Event(pygame.JOYHATMOTION, value=(0, -1)),
                 pygame.event.Event(pygame.JOYHATMOTION, value=(0, -1)),

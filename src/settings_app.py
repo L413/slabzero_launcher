@@ -16,6 +16,7 @@ from helpers import bluetooth_audio, file_drop
 from helpers.controller_support import button_for_event, refresh_joysticks, reload_button_preferences
 from helpers.cpu_profiles import PROFILES, apply_profile
 from helpers.menu_sounds import MenuSounds, keyboard_sound
+from helpers.launcher_control import CLOSE_LAUNCHER_EXIT, RESTART_LAUNCHER_EXIT
 from helpers.frame_pacing import MenuFramePacer
 from helpers.render_cache import CachedFont, filled_surface
 from helpers.settings_store import FPS_LIMITS, load_settings, save_settings
@@ -25,8 +26,18 @@ from osk import OnScreenKeyboard
 import settings_services as service
 
 
-CATEGORIES = ("Wi-Fi", "Display", "Audio", "Moonlight", "Controller Test", "System & Power", "Bluetooth")
-SIDEBAR_SPACING = 50
+CATEGORIES = ("Wi-Fi", "Display", "Audio", "Moonlight", "Controller Test",
+              "Power & Performance", "Bluetooth", "Launcher", "Maintenance")
+CATEGORY_ORDER = (0, 6, 1, 2, 3, 4, 5, 7, 8)
+SIDEBAR_SPACING = 38
+ROW_HINTS = {
+    "restart_launcher": "Reload the menu; the device stays on",
+    "close_launcher": "Return to the desktop; the device stays on",
+    "reboot": "Restart the entire device",
+    "shutdown": "Power off the entire device",
+    "update": "Install trusted repository updates",
+    "backup": "Save a copy of device configuration",
+}
 RESTART_EXIT = 75
 SETUP_EXIT = 76
 
@@ -68,6 +79,9 @@ class SettingsApp:
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.future = None
         self.future_kind = None
+        self.update_progress = ""
+        self.update_progress_baseline = None
+        self.next_update_progress = 0
         self.pending_query = None
         self.networks = []
         self.ssid = "Loading..."
@@ -112,6 +126,15 @@ class SettingsApp:
             self.notify("Please wait for the current operation")
             return False
         self.future_kind = kind
+        if kind == "update":
+            self.update_progress = "Waiting for installer output..."
+            self.next_update_progress = 0
+            self.update_progress_baseline = None
+            try:
+                self.update_progress_baseline = service.read_update_progress()
+            except RuntimeError as error:
+                self.update_progress = str(error)
+                self.notify(str(error))
         self.future = self.worker.submit(function, *args)
         return True
 
@@ -126,6 +149,16 @@ class SettingsApp:
                 self.next_connectivity = time.monotonic() + 10
             return
         if not self.future.done():
+            if self.future_kind == "update" and time.monotonic() >= self.next_update_progress:
+                self.next_update_progress = time.monotonic() + 0.5
+                try:
+                    progress = service.read_update_progress()
+                    if progress is not None and progress != self.update_progress_baseline:
+                        self.update_progress = progress[1]
+                except RuntimeError as error:
+                    if self.update_progress != str(error):
+                        self.update_progress = str(error)
+                        self.notify(str(error))
             return
         kind, future = self.future_kind, self.future
         self.future = None
@@ -232,7 +265,7 @@ class SettingsApp:
             0: ("wifi", service.scan_wifi),
             1: ("display", service.query_display),
             2: ("audio_read", service.read_audio),
-            5: ("file_drop_status", file_drop.status),
+            8: ("file_drop_status", file_drop.status),
             6: ("bluetooth_read", bluetooth_audio.read_state),
         }
         query = queries.get(self.category)
@@ -291,24 +324,28 @@ class SettingsApp:
             return [(f'Bluetooth: {"On" if self.bluetooth_powered else "Off"}', "bluetooth_power", None),
                     ("Scan for new devices", "bluetooth_scan", None),
                     ("Refresh paired devices", "bluetooth_read", None)] + self.bluetooth_rows()
+        if self.category == 7:
+            return [(f'Auto-start launcher: {"On" if s and s["auto_start_launcher"] else "Off"}',
+                     "auto_start_launcher", None),
+                    (f'Return to launcher when closed: {"On" if s and s["relaunch_on_close"] else "Off"}',
+                     "relaunch_on_close", None),
+                    ("Restart launcher", "restart_launcher", None),
+                    ("Close launcher", "close_launcher", None)]
+        if self.category == 8:
+            return [(f'File Drop: {"On" if self.file_drop_state else "Off"}', "file_drop", None),
+                    (f'Code: {self.file_drop_state["code"]}' if self.file_drop_state else "File Drop disabled",
+                     "file_drop_info", None),
+                    (f'Portal: http://{self.ip if self.ip != "Unavailable" else "slabzero.local"}:8080',
+                     "file_drop_info", None),
+                    ("Run Setup Wizard", "setup_wizard", None),
+                    ("Check for Updates", "update", None), ("Backup Config", "backup", None)]
         return [(f'Critical battery: {s["critical_battery"]}%' if s else "Critical battery: unavailable",
                  "critical_battery", None),
                 (f'Performance: {s["cpu_profile"]}' if s else "Performance: unavailable", "cpu_profile", None),
                 (f'Idle FPS: {s["idle_fps"]} (max 15)' if s else "Idle FPS: unavailable", "idle_fps", None),
                 (f'Launcher FPS: {s["launcher_fps"]} (max 60)' if s else "Launcher FPS: unavailable",
                  "launcher_fps", None),
-                (f'Auto-start launcher: {"On" if s and s["auto_start_launcher"] else "Off"}',
-                 "auto_start_launcher", None),
-                (f'Return to launcher when closed: {"On" if s and s["relaunch_on_close"] else "Off"}',
-                 "relaunch_on_close", None),
-                (f'File Drop: {"On" if self.file_drop_state else "Off"}', "file_drop", None),
-                (f'Code: {self.file_drop_state["code"]}' if self.file_drop_state else "File Drop disabled",
-                 "file_drop_info", None),
-                (f'Portal: http://{self.ip if self.ip != "Unavailable" else "slabzero.local"}:8080',
-                 "file_drop_info", None),
-                ("Run Setup Wizard", "setup_wizard", None),
-                ("Check for Updates", "update", None), ("Backup Config", "backup", None), ("Reboot", "reboot", None),
-                ("Safe Shutdown", "shutdown", None)]
+                ("Restart device", "reboot", None), ("Power off device", "shutdown", None)]
 
     def bluetooth_rows(self, audio_only=False):
         rows = []
@@ -496,6 +533,11 @@ class SettingsApp:
             self.change(key, 1)
         elif key == "backup":
             self.submit("backup", backup_config, ROOT)
+        elif key in ("restart_launcher", "close_launcher"):
+            if self.future is not None:
+                self.notify("Please wait for the current operation")
+            else:
+                self.confirm = key
         elif key in ("update", "reboot", "shutdown"):
             self.confirm = key
 
@@ -506,6 +548,13 @@ class SettingsApp:
             self.submit("update_check", service.check_for_updates)
         elif action == "install update":
             self.submit("update", service.update_repository, True)
+        elif action in ("restart_launcher", "close_launcher"):
+            if self.future is not None:
+                self.notify("Please wait for the current operation")
+            else:
+                self.exit_code = (RESTART_LAUNCHER_EXIT if action == "restart_launcher"
+                                  else CLOSE_LAUNCHER_EXIT)
+                self.running = False
         elif action == "disconnect Wi-Fi":
             self.submit("wifi_disconnect", service.disconnect_wifi, self.confirm_data)
         elif action == "forget Bluetooth device":
@@ -562,7 +611,8 @@ class SettingsApp:
                 self.sounds.play("back")
         elif not self.panel:
             if action in ("up", "down"):
-                self.category = (self.category + (-1 if action == "up" else 1)) % len(CATEGORIES)
+                index = (CATEGORY_ORDER.index(self.category) + (-1 if action == "up" else 1)) % len(CATEGORY_ORDER)
+                self.category = CATEGORY_ORDER[index]
                 self.sounds.play("move")
             elif action in ("select", "right"):
                 self.enter_category()
@@ -621,13 +671,18 @@ class SettingsApp:
         self.aero.draw(self.screen, night=night_active(self.settings or {}))
         draw_header(self.screen, "Settings", self.title_font,
                     "D-pad: navigate   A: select   B: back", self.small)
-        for i, category in enumerate(CATEGORIES):
-            rect = pygame.Rect(15, 75 + i * SIDEBAR_SPACING, 220, 45)
+        for i, category_index in enumerate(CATEGORY_ORDER):
+            rect = pygame.Rect(15, 75 + i * SIDEBAR_SPACING, 220, 34)
+            if i in (2, 5):
+                pygame.draw.line(self.screen, theme_color("border"),
+                                 (24, rect.y - 2), (225, rect.y - 2))
             draw_glass_row(self.screen, rect)
-            color = theme_color("text") if self.category == i else theme_color("text_muted")
-            self.screen.blit(self.font.render(category, True, color), (28, rect.y + 14))
+            color = theme_color("text") if self.category == category_index else theme_color("text_muted")
+            self.screen.blit(self.font.render(CATEGORIES[category_index], True, color), (28, rect.y + 9))
         draw_glass_row(self.screen, (247, 75, 538, 354))
         y = 88
+        self.text(CATEGORIES[self.category], 263, y, 505, self.title_font)
+        y += 30
         if self.category == 0:
             label = f"SSID: {self.ssid}   IP: {self.ip}" + (" [MOCK]" if self.wifi_mock else "")
             self.text(label, 263, y, 505, self.small)
@@ -655,7 +710,7 @@ class SettingsApp:
         overflow = len(rows) > visible
         row_width = 490 if overflow else 510
         target_y = (y + (self.selected - self.scroll) * 48 if self.panel
-                    else 75 + self.category * SIDEBAR_SPACING)
+                    else 75 + CATEGORY_ORDER.index(self.category) * SIDEBAR_SPACING)
         if self.highlight_panel != self.panel or self.scroll != previous_scroll:
             self.highlight_y = float(target_y)
             self.highlight_panel = self.panel
@@ -664,13 +719,17 @@ class SettingsApp:
         if not self.highlight_animating:
             self.highlight_y = float(target_y)
         highlight = pygame.Rect(260 if self.panel else 15, round(self.highlight_y),
-                                row_width if self.panel else 220, 43 if self.panel else 45)
+                                row_width if self.panel else 220, 43 if self.panel else 34)
         draw_glass_row(self.screen, highlight, True)
-        for i, (label, _, _) in enumerate(rows[self.scroll:self.scroll + visible]):
+        for i, (label, key, _) in enumerate(rows[self.scroll:self.scroll + visible]):
             rect = pygame.Rect(260, y + i * 48, row_width, 43)
             if not self.panel or self.scroll + i != self.selected:
                 draw_glass_row(self.screen, rect)
-            self.text(label, rect.x + 14, rect.y + 11, row_width - 30, self.font)
+            hint = ROW_HINTS.get(key)
+            self.text(label, rect.x + 14, rect.y + (5 if hint else 11), row_width - 30, self.font)
+            if hint:
+                text = self.small.render(hint, True, theme_color("text_muted"))
+                self.screen.blit(text, (rect.x + 14, rect.y + 26))
         if overflow:
             self.draw_scrollbar(y, visible, len(rows))
         if self.category == 4:
@@ -682,7 +741,9 @@ class SettingsApp:
                         "bluetooth_scan": "Discovering Bluetooth devices (8 seconds)...",
                         "bluetooth_toggle": "Pairing / connecting Bluetooth device...",
                         "bluetooth_read": "Reading Bluetooth devices..."}
-            self.text(progress.get(self.future_kind, "Working..."), 20, 447, 760, self.small)
+            label = (self.update_progress if self.future_kind == "update"
+                     else progress.get(self.future_kind, "Working..."))
+            self.text(label, 20, 447, 760, self.small)
         elif self.toast and time.monotonic() < self.toast_until:
             self.text(self.toast, 20, 447, 760, self.small)
         elif self.category == 0 and self.wifi_error:
@@ -698,6 +759,9 @@ class SettingsApp:
             title = "Install update now?" if self.confirm == "install update" else f"Confirm {self.confirm}?"
             if self.confirm == "forget Bluetooth device":
                 title = f'Forget {self.confirm_data["name"]}?'
+            elif self.confirm in ("restart_launcher", "close_launcher"):
+                title = "Restart launcher?" if self.confirm == "restart_launcher" else "Close launcher?"
+                self.text("Only the launcher closes; the device stays on.", 180, 223, 440, self.small)
             self.text(title, 180, 193, 440, self.title_font)
             self.text("A: confirm     B: cancel", 180, 250, 440, self.font)
         self.warp_presenter.present(self.screen)
@@ -719,8 +783,15 @@ class SettingsApp:
 
     def text(self, value, x, y, width, font):
         value = str(value)
-        while value and font.size(value)[0] > width:
-            value = value[:-1]
+        if font.size(value)[0] > width:
+            low, high = 0, len(value)
+            while low < high:
+                middle = (low + high + 1) // 2
+                if font.size(value[:middle])[0] <= width:
+                    low = middle
+                else:
+                    high = middle - 1
+            value = value[:low]
         self.screen.blit(font.render(value, True, theme_color("text")), (x, y))
 
     def draw_controller(self, y):

@@ -17,6 +17,18 @@ from helpers.compositor import (
 
 
 class CompositorTests(unittest.TestCase):
+    def test_explicit_launcher_close_bypasses_relaunch_and_keeps_desktop(self):
+        from helpers.launcher_control import CLOSE_LAUNCHER_EXIT
+        with patch("compositor_launcher.subprocess.run", return_value=Mock(
+                returncode=CLOSE_LAUNCHER_EXIT)) as run, \
+             patch("compositor_launcher.load_settings", return_value={"relaunch_on_close": True}), \
+             patch("compositor_launcher.time.sleep") as sleep, \
+             patch("compositor_launcher.socket.socket") as make_socket:
+            self.assertEqual(run_launcher(), 0)
+        run.assert_called_once()
+        sleep.assert_not_called()
+        make_socket.assert_not_called()
+
     def test_watchdog_relaunches_clean_exit_when_enabled(self):
         with patch("compositor_launcher.subprocess.run", side_effect=[
                 Mock(returncode=0), Mock(returncode=0)]) as run, \

@@ -51,7 +51,7 @@ The launcher and bundled Settings, File Manager, Gallery and Web Manager
 stay at the normal rate for five seconds after input, then drop to 5 FPS
 while idle. Scrolling, held navigation, slideshow crossfades and transitions
 use the normal rate (30 FPS by default).
-Change **System & Power > Idle FPS** (1-15) and **Launcher FPS** (1-60) with
+Change **Power & Performance > Idle FPS** (1-15) and **Launcher FPS** (1-60) with
 left/right in Settings. Changes are saved and applied when returning to the
 launcher; older configurations automatically receive the 5/30 FPS defaults.
 System apps use the same saved limits, cached fonts and glass panels.
@@ -80,6 +80,17 @@ warnings, not changes to the kernel's thermal protection. Thresholds are
 `TEMP_WARNING_C` / `TEMP_CRITICAL_C` in `src/launcher.py`; the colors are
 `temperature_warning` / `temperature_critical` in `helpers/theme.json`.
 An unreadable temperature sensor displays `--°C`, not a simulated cool value.
+The Wi-Fi symbol uses three signal arcs based on live kernel RSSI (25/50/75%
+thresholds); `iw link` is used only when the kernel metric is unavailable.
+There are no HUD radio scans. A connected adapter with unreadable strength
+shows `?`, not full signal.
+
+Power detection accepts system charger readings, charging status even without
+capacity, and a connected USB-C sink. Peripheral batteries are ignored.
+A TCPM `online=0` with no confirmed connected sink can leave incoming power
+undetectable even while the board is USB-powered. In that case the battery
+icon shows `?`; it never invents charging status. Unknown battery percentage
+remains `--%`. PD/PPS online values greater than zero are accepted.
 
 A four-second, warmed-up idle profile with dummy SDL video/audio on the
 development host measured about 29% CPU before optimization and 7% afterward,
@@ -137,12 +148,22 @@ This initial setup still requires your sudo password. It cannot safely grant
 itself administrator access without that authorization. No password is saved.
 `--enable-device-updates` installs only the protected updater and its permission
 rule; it does not reinstall packages or rebuild Moonlight.
-Restart the launcher after setup. Subsequent **Settings > System & Power >
+Restart the launcher after setup. Subsequent **Settings > Maintenance >
 Check for Updates** operations need only controller confirmation, not a keyboard
-or password. Settings stays visible while installation runs and restarts the
-launcher on success. A normal `./install.sh` also delegates its system work to
+or password. Settings stays visible while installation runs; its bottom status
+line shows the newest nonblank installer output line instead of "Working...".
+Output includes stdout and stderr, with terminal formatting removed, and is
+refreshed twice a second without reading unrelated system logs. Only the latest
+line is retained, bounded to 4096 characters; it is clipped to the screen width.
+Old output is ignored when a new update starts. Settings restarts the launcher
+on success. A normal `./install.sh` also delegates its system work to
 the protected service once enabled. Explicit administrative options such as
 enabling the boot splash still require normal authorization.
+Existing root-owned updater copies gain output reporting when refreshed by a
+protected system update (reporting then works on subsequent updates), or by
+rerunning `./install.sh --enable-device-updates` once over SSH after deploying
+this revision. Until output is available, Settings says "Waiting for installer
+output..."; it does not pretend that an old installer line belongs to a new run.
 
 The only new passwordless command is:
 
@@ -291,8 +312,20 @@ separate from the slideshow.
 Open the **Settings** tile under System. Use the D-pad or arrow keys to select a
 category, A/Enter to enter or select, left/right to adjust a value, and B/Esc
 to return to the sidebar or launcher. Long lists show a scrollbar and arrows;
-move up or down to reveal more options. The on-screen keyboard also accepts
-physical keyboard input; its password field is masked. **Wi-Fi** shows the
+move up or down to reveal more options.
+
+The sidebar places Wi-Fi and Bluetooth together, then display/media settings,
+followed by controller and system settings. Panels have clear headings and
+action descriptions. **Power & Performance** holds battery, CPU/FPS and device
+power controls; **Maintenance** holds updates, backups, setup and File Drop.
+**Launcher** holds auto-start/relaunch preferences and confirmed **Restart
+launcher** / **Close launcher** buttons. Restart reloads only the launcher.
+Close leaves the device and Sway desktop running and bypasses automatic
+launcher relaunch for that deliberate exit; it does not power off or change
+the saved relaunch preference. Device restart/power-off remain separate.
+
+The on-screen keyboard also accepts physical keyboard input; its password field
+is masked. **Wi-Fi** shows the
 active connection's actual SSID and IP, even when the network is missing from
 scan results. Connected and saved networks appear first; duplicate access
 points are collapsed. Selecting a saved network reuses NetworkManager's saved
@@ -354,7 +387,7 @@ Use left/right on that row to choose a connected controller. Brightness and slee
 retained; applying brightness requires write access to the backlight device.
 
 On a Radxa Zero 3, the setup wizard appears automatically until completed.
-It can also be reopened through **System & Power > Run Setup Wizard**. Connect
+It can also be reopened through **Maintenance > Run Setup Wizard**. Connect
 or skip Wi-Fi, check the stick and adjust its deadzone, then select favorites
 and optionally set a default focused app. Changes are saved on completion.
 
@@ -375,14 +408,14 @@ and the Bluetooth audio plugin must be available (included by the installer).
 Missing adapters, blocked power, pairing failures, and missing audio outputs
 are reported in the menu. Non-Radxa desktops retain the unavailable stub.
 
-**System & Power > Performance** selects Battery Saver (`powersave`), Balanced
+**Power & Performance > Performance** selects Battery Saver (`powersave`), Balanced
 (`schedutil`, or `ondemand` if unavailable), or Turbo (`performance`). The
 user needs permission to write each CPU policy's `scaling_governor`; an
 unsupported governor or permission failure is reported. The saved selection is
 reapplied at launcher startup. On non-Radxa desktops it is saved without
 changing the host CPU. Governors do not guarantee particular clock frequencies.
 
-**System & Power > File Drop** starts or stops a separate local server on port
+**Maintenance > File Drop** starts or stops a separate local server on port
 8080 which remains running after leaving Settings. Open the displayed device
 IP (or `http://slabzero.local:8080` where mDNS is configured), enter the code
 shown in Settings, and drop files into the page. Files are saved without
@@ -598,7 +631,7 @@ button to wake it. The startup animation does not replace the startup sound.
 
 Settings > Display offers a scheduled Night Mode. Enable it and adjust its
 24-hour start and end times with left/right in 30-minute increments; equal times
-mean all day. Settings > System & Power sets the critical battery threshold
+mean all day. Settings > Power & Performance sets the critical battery threshold
 (default 3%). The home screen asks before shutting down and defaults to dismiss;
 the warning re-arms when the battery recovers or external power is connected.
 The optional runtime estimate uses the kernel's battery estimate when available,
@@ -608,13 +641,14 @@ exposed through `/sys/class/power_supply/`. Without a working MAX17048 device
 tree overlay and driver, the gauge is unavailable rather than a required device;
 verify the overlay, I2C bus, wiring and supply on the board.
 
-System & Power also provides Backup Config, which saves configuration files
+Maintenance provides Backup Config, which saves configuration files
 and game save folders as a timestamped ZIP under `backups/`. Review and protect
 these archives: configuration and saves can contain private information.
-Check for Updates fetches first and asks before running a fast-forward-only Git
-pull and the installer. In a Sway session the launcher is automatically
+Check for Updates fetches first and asks before installing the trusted update
+and fast-forwarding the local checkout. In a Sway session the launcher is automatically
 restarted after a crash, with backoff; a clean exit ends Sway unless the
-launcher relaunch setting is enabled. The warning also interrupts
+launcher relaunch setting is enabled. The explicit **Close launcher** action
+instead leaves Sway running without relaunching the menu. The warning also interrupts
 launcher-managed Sway games and overlays. Standalone system apps launched
 outside Sway are not monitored while their process owns the display; inside
 Sway, the launcher remains hidden behind system apps for a smooth handoff.

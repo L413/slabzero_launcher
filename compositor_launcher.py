@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from helpers.compositor import sway_tree
+from helpers.launcher_control import CLOSE_LAUNCHER_EXIT
 from helpers.settings_store import load_settings
 
 
@@ -74,6 +75,8 @@ def run_launcher():
     while True:
         started = time.monotonic()
         result = subprocess.run([sys.executable, str(ROOT / "launcher.py")], cwd=ROOT, check=False)
+        if result.returncode == CLOSE_LAUNCHER_EXIT:
+            return 0
         try:
             relaunch_on_close = load_settings()["relaunch_on_close"]
         except (OSError, ValueError) as error:
