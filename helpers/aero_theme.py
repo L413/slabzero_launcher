@@ -24,7 +24,20 @@ def night_active(settings, now=None):
 
 def copy_frame_to_display(display_surface, frame):
     display_surface.fill((0, 0, 0))
-    display_surface.blit(frame, frame.get_rect())
+    display_width, display_height = display_surface.get_size()
+    frame_width, frame_height = frame.get_size()
+    scale = min(display_width / frame_width, display_height / frame_height)
+    target_size = (max(1, round(frame_width * scale)),
+                  max(1, round(frame_height * scale)))
+    if target_size == frame.get_size():
+        rendered = frame
+    else:
+        rendered = pygame.transform.smoothscale(frame, target_size)
+    display_surface.blit(
+        rendered,
+        ((display_width - target_size[0]) // 2,
+         (display_height - target_size[1]) // 2),
+    )
 
 
 class AeroBackground:

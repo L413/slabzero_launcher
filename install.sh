@@ -150,9 +150,6 @@ configure_user_session() {
         backup_file "$HOME/.local/bin/slabzero-compositor"
         ln -sfnT -- "$ROOT/scripts/compositor.sh" "$HOME/.local/bin/slabzero-compositor"
     fi
-    # Sway shows the boot splash as its wallpaper while the launcher starts.
-    mkdir -p "$HOME/.local/share/slabzero"
-    ln -sfnT -- "$ROOT/assets/branding/splash.png" "$HOME/.local/share/slabzero/splash.png"
     if [[ ! -e "$HOME/.bash_profile" ]]; then
         printf '%s\n' '[ ! -r "$HOME/.profile" ] || . "$HOME/.profile"' > "$HOME/.bash_profile"
     fi

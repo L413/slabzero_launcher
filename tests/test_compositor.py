@@ -22,6 +22,11 @@ from helpers import controller_seat
 
 
 class CompositorTests(unittest.TestCase):
+    def test_device_sway_background_is_black(self):
+        config = (Path(__file__).resolve().parents[1] / "config/sway/config").read_text()
+        self.assertIn("output * bg #000000 solid_color", config)
+        self.assertNotIn("splash.png", config)
+
     @unittest.skipUnless(shutil.which("sway"), "Sway is unavailable")
     def test_real_sway_monitor_and_game_cursor_requests_without_pointer_capability(self):
         def stop(process):

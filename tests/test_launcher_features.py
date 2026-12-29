@@ -342,19 +342,27 @@ class AeroBackgroundTests(unittest.TestCase):
         self.assertAlmostEqual(positions[0], positions[1], delta=0.1)
         self.assertAlmostEqual(positions[0], 270, delta=0.1)
 
-    def test_display_copy_clears_outer_area_and_preserves_logical_frame(self):
+    def test_display_copy_scales_uniformly_and_clears_outer_area(self):
         frame = pygame.Surface((800, 480))
         frame.fill((12, 34, 56))
         display = pygame.Surface((1000, 600))
         display.fill((255, 0, 255))
         copy_frame_to_display(display, frame)
         self.assertEqual(display.get_at((400, 240))[:3], (12, 34, 56))
-        self.assertEqual(display.get_at((900, 240))[:3], (0, 0, 0))
-        self.assertEqual(display.get_at((400, 550))[:3], (0, 0, 0))
-        self.assertEqual(
-            pygame.image.tobytes(display.subsurface(frame.get_rect()), "RGB"),
-            pygame.image.tobytes(frame, "RGB"),
-        )
+        self.assertEqual(display.get_at((0, 240))[:3], (12, 34, 56))
+        self.assertEqual(display.get_at((999, 240))[:3], (12, 34, 56))
+        self.assertEqual(display.get_at((400, 550))[:3], (12, 34, 56))
+        self.assertEqual(display.get_at((0, 0))[:3], (12, 34, 56))
+
+    def test_display_copy_letterboxes_without_stretching(self):
+        frame = pygame.Surface((800, 480))
+        frame.fill((12, 34, 56))
+        display = pygame.Surface((1000, 700))
+        copy_frame_to_display(display, frame)
+        self.assertEqual(display.get_at((0, 49))[:3], (0, 0, 0))
+        self.assertEqual(display.get_at((0, 50))[:3], (12, 34, 56))
+        self.assertEqual(display.get_at((999, 649))[:3], (12, 34, 56))
+        self.assertEqual(display.get_at((999, 650))[:3], (0, 0, 0))
 
     def test_offscreen_charging_bubbles_are_not_drawn(self):
         background = AeroBackground(800, 480)
