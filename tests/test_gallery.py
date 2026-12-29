@@ -260,6 +260,35 @@ class GalleryTests(unittest.TestCase):
         app.mkdir(parents=True)
         shutil.copyfile(ROOT / "content" / "System" / "gallery" / "app.py", app / "app.py")
 
+    def test_launcher_started_gallery_warps_in_once(self):
+        driver = r'''
+import os, pygame, runpy, sys
+os.environ.update(SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy", SLABZERO_LAUNCHER_PARENT="1")
+sys.path.insert(0, sys.argv[1])
+from helpers import warp_transition
+warps = []
+original = warp_transition.play_warp
+def warp(screen, entering):
+    warps.append(entering)
+    original(screen, entering)
+warp_transition.play_warp = warp
+events = pygame.event.get
+def get_events():
+    result = events()
+    if warps:
+        result.append(pygame.event.Event(pygame.QUIT))
+    return result
+pygame.event.get = get_events
+runpy.run_path(os.path.join(sys.argv[1], "content/System/gallery/app.py"), run_name="__main__")
+assert warps == [True], warps
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.prepare(root)
+            result = subprocess.run([sys.executable, "-B", "-c", driver, str(root)],
+                                    cwd=root, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_gallery_browsing_refresh_and_unreadable_screenshot(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)

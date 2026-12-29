@@ -1,24 +1,56 @@
 # SlabZero Launcher
 
-## Debian 12 ARM64 setup
+## Debian and Armbian ARM64 setup
 
-On a minimal Debian 12 ARM64 installation for the Radxa Zero 3W, log in as the
-user who should own the launcher. Git, network access, systemd, and sudo access
-are required. NetworkManager will be installed for Wi-Fi configuration; check
-your existing network setup before installing it on a remotely managed device.
-Run:
+The installer targets Debian 12 (bookworm) and Debian 13 (trixie) ARM64,
+including Armbian 26.11.3 Minimal (CLI), Debian 13, with the vendor 6.1.172
+kernel on the Radxa Zero 3W (1 GB). Hardware support depends on the image,
+device tree and drivers and must be checked on the actual board.
+
+On a fresh Armbian image, first log in as `root` with password `1234` and
+follow the first-boot prompts to change the password and create a regular user
+with sudo access. Log in as that user before cloning; never run the installer
+as root. Debian users should likewise log in as the intended launcher user.
+Git, network access, systemd, and sudo access are required. NetworkManager will
+be installed for Wi-Fi configuration; check your existing network setup before
+installing it on a remotely managed device. Run:
 
 ```sh
 git clone https://github.com/L413/slabzero_launcher.git && cd slabzero_launcher && ./install.sh
 ```
 
 Reboot after installation. The script installs Sway, Python/pygame, Java, audio
-tools, build dependencies and Moonlight Embedded; configures 50% RAM zram swap;
-and starts the launcher in Sway on TTY1. It adds the user to Debian's `video`
-group for access to the default seatd socket.
+tools, build dependencies and Moonlight Embedded; configures 50% RAM zram swap
+where supported; and starts the launcher in Sway on TTY1. It adds the installing
+user to the available `video`, `input`, `render`, `audio`, `netdev`, and `seat`
+groups. Group membership takes effect after a new login and grants device access;
+actual backlight, NetworkManager and governor permissions depend on the image.
 It backs up an existing Sway config and getty override before replacing them.
 Re-running the script preserves the autostart block and skips an already-built
 Moonlight version.
+
+Packages include `python3-pygame`, `python3-pil`, `python3-av`, `python3-numpy`, and
+`python3-flask` from apt, plus `python3-pip` and `python3-venv`. Debian 13
+enforces PEP 668: use apt for system Python packages, or create a virtual
+environment with `python3 -m venv .venv` for additional pip packages; the
+installer does not run system-wide pip. It uses `default-jre` for Java
+and PipeWire, `pipewire-pulse`, WirePlumber and `libspa-0.2-bluetooth` for
+audio, with `pulseaudio-utils` for `pactl`. Existing audio configuration and
+user-session service availability may require adjustment.
+
+Menu transitions use NumPy for the radial ripple; without it they fall back to
+a zoom. Separate app processes hand off through black rather than crossfading
+directly between their frames.
+
+When Armbian's zram service is enabled or active, the installer preserves its
+other settings and sets `ZRAM_PERCENTAGE=50` in
+`/etc/default/armbian-zram-config`. Otherwise it uses `zram-tools` and
+`/etc/default/zramswap`. It does not restart swap or Armbian's RAM-backed logs;
+changes apply after reboot. If legacy `zram-config`, conflicting services, or
+`systemd-zram-generator`, unrecognized active zram swap, or an inability to
+inspect swap are detected, it leaves them unchanged and asks for manual
+configuration. Verify the resulting swap with `swapon --show` and
+`zramctl` after reboot.
 
 **Physical access warning:** TTY1 automatically logs in as the installing user
 without a password. Other TTYs retain their normal login behavior. To disable
@@ -26,7 +58,6 @@ this, remove `/etc/systemd/system/getty@tty1.service.d/autologin.conf` (or
 restore the backed-up override), then run `sudo systemctl daemon-reload`.
 Removing the marked SlabZero block from `~/.bash_profile` disables the
 automatic Sway start. The script does not restart the currently active getty.
-Changing zram settings restarts its service and may temporarily disable swap.
 
 To opt into disabling the enabled `cups` and `ModemManager` services for
 future boots, run `./install.sh --optimize-boot`. This can disable printing
@@ -42,6 +73,11 @@ client separately at `~/PokeMMO/PokeMMO.sh` and provide its required game files
 according to the client instructions. Set `POKEMMO_DIR` before starting Sway
 to use another directory. Client and game files are not included.
 
+Game and system app manifests can set `"icon": "icon.png"` to an image path
+relative to the app directory. Missing or unreadable icons use
+`assets/images/no-icon.png`; if that image is unavailable, the launcher uses
+its letter placeholder.
+
 Press Super+Enter to open a terminal in Sway. Pair Moonlight Embedded with a
 Sunshine or GameStream host:
 `moonlight pair <host-ip>`. Approve the PIN on the host. The launcher entry
@@ -50,8 +86,9 @@ uses the default streamed app. Set the host, bitrate, FPS and codec under
 app, adjust the command in `src/moonlight.py`.
 
 The installer builds the upstream Rockchip MPP backend when the relevant
-development package and libraries are available. If they are unavailable, it
-reports this and builds the SDL software backend instead. The launcher entry
+development package and libraries are available. If they are unavailable or
+the backend fails to build, it reports this and builds the SDL software backend
+instead. The build uses one job to limit memory use on the 1 GB board. The launcher entry
 uses SDL because Moonlight's Rockchip backend uses direct DRM, which cannot
 share the display with Sway; hardware decoding is therefore **not** used by
 that entry. The direct-DRM `-platform rk` backend requires a compatible
@@ -148,7 +185,7 @@ content/                games, system apps, and their app.json manifests
 scripts/                startup, app, update, and release utilities
 tests/                  automated tests
 screenshots/            captured images
-install.sh              Debian 12 ARM64 setup
+install.sh              Debian 12/13 and Armbian ARM64 setup
 ```
 
 ## Running on WSL
@@ -301,7 +338,9 @@ the warning re-arms when the battery recovers or external power is connected.
 The optional runtime estimate uses the kernel's battery estimate when available,
 otherwise observed SOC discharge over time; it is unavailable until sufficient
 discharge is observed and is only an approximation. The battery gauge must be
-exposed through Linux's power_supply interface.
+exposed through `/sys/class/power_supply/`. Without a working MAX17048 device
+tree overlay and driver, the gauge is unavailable rather than a required device;
+verify the overlay, I2C bus, wiring and supply on the board.
 
 System & Power also provides Backup Config, which saves configuration files
 and game save folders as a timestamped ZIP under `backups/`. Review and protect

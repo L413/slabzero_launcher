@@ -10,6 +10,15 @@ trap 'echo "Setup failed at line $LINENO." >&2' ERR
 
 status() { printf '\n==> %s\n' "$*"; }
 
+supported_release() {
+    local ID="" VERSION_ID="" VERSION_CODENAME="" DEBIAN_CODENAME=""
+    source "${1:-/etc/os-release}"
+    case "$ID:${DEBIAN_CODENAME:-$VERSION_CODENAME}:$VERSION_ID" in
+        debian:bookworm:*|debian:trixie:*|debian::12|debian::13|armbian:bookworm:*|armbian:trixie:*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 backup_file() {
     local file="$1" backup
     if [[ -e "$file" || -L "$file" ]]; then
@@ -22,17 +31,16 @@ backup_file() {
 
 install_moonlight() {
     local package candidate mpp=false marker
-    local -a optional=()
     for package in librockchip-mpp-dev librga-dev; do
         candidate="$(apt-cache policy "$package" | awk '/Candidate:/ {print $2}')"
         if [[ -n "$candidate" && "$candidate" != "(none)" ]]; then
-            optional+=("$package")
-            [[ "$package" != librockchip-mpp-dev ]] || mpp=true
+            if sudo -A apt-get install -y "$package"; then
+                [[ "$package" != librockchip-mpp-dev ]] || mpp=true
+            else
+                echo "Optional $package could not be installed; continuing without it." >&2
+            fi
         fi
     done
-    if ((${#optional[@]})); then
-        sudo -A apt-get install -y "${optional[@]}"
-    fi
     if [[ "$mpp" == false ]]; then
         echo "Rockchip MPP development package is unavailable from apt; the Rockchip backend requires MPP headers and libraries." >&2
     fi
@@ -47,17 +55,21 @@ install_moonlight() {
     status "Building Moonlight Embedded $MOONLIGHT_VERSION"
     git clone --branch "$MOONLIGHT_VERSION" --depth 1 --recurse-submodules --shallow-submodules \
         https://github.com/moonlight-stream/moonlight-embedded.git "$WORK_DIR/moonlight"
-    cmake -S "$WORK_DIR/moonlight" -B "$WORK_DIR/moonlight-build" \
-        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local
     if [[ "$mpp" == true ]] &&
-       grep -Eq '^ROCKCHIP_(INCLUDE_DIR|LIBRARY):[^=]*=.*NOTFOUND' "$WORK_DIR/moonlight-build/CMakeCache.txt"; then
-        echo "Rockchip MPP was installed but Moonlight could not detect it." >&2
-        exit 1
-    fi
-    cmake --build "$WORK_DIR/moonlight-build" --parallel "$(nproc)"
-    if [[ "$mpp" == true && ! -f "$WORK_DIR/moonlight-build/libmoonlight-rk.so" ]]; then
-        echo "Moonlight did not build its Rockchip backend." >&2
-        exit 1
+       cmake -S "$WORK_DIR/moonlight" -B "$WORK_DIR/moonlight-build" \
+           -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local &&
+       cmake --build "$WORK_DIR/moonlight-build" --parallel 1 &&
+       [[ -f "$WORK_DIR/moonlight-build/libmoonlight-rk.so" ]]; then
+        :
+    else
+        [[ "$mpp" == false ]] || echo "Rockchip backend unavailable; building Moonlight with SDL instead." >&2
+        mpp=false
+        marker="$MOONLIGHT_VERSION mpp=$mpp"
+        rm -rf -- "$WORK_DIR/moonlight-build"
+        cmake -S "$WORK_DIR/moonlight" -B "$WORK_DIR/moonlight-build" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DCMAKE_DISABLE_FIND_PACKAGE_Rockchip=TRUE
+        cmake --build "$WORK_DIR/moonlight-build" --parallel 1
     fi
     sudo -A cmake --install "$WORK_DIR/moonlight-build"
     sudo -A ldconfig
@@ -66,27 +78,69 @@ install_moonlight() {
     sudo -A install -m 644 "$WORK_DIR/moonlight-marker" /usr/local/share/slabzero/moonlight-build
 }
 
+unit_in_use() {
+    systemctl is-active --quiet "$1" 2>/dev/null || systemctl is-enabled --quiet "$1" 2>/dev/null
+}
+
 configure_zram() {
-    status "Configuring zram swap (50% of RAM, zstd)"
-    if [[ -f /etc/default/zramswap ]]; then
-        awk '!/^[[:space:]]*(ALGO|PERCENT|SIZE)=/' /etc/default/zramswap > "$WORK_DIR/zramswap"
-    else
-        : > "$WORK_DIR/zramswap"
+    local defaults="${1:-/etc/default}" config service active_swap
+    status "Configuring zram swap (50% of RAM)"
+    if [[ "$(dpkg-query -W -f='${db:Status-Status}' zram-config 2>/dev/null || true)" == installed ]] ||
+       unit_in_use zram-config.service; then
+        echo "Existing zram-config detected; leaving it unchanged. Configure 50% swap manually." >&2
+        return
     fi
-    printf 'ALGO=zstd\nPERCENT=50\n' >> "$WORK_DIR/zramswap"
-    if ! cmp -s "$WORK_DIR/zramswap" /etc/default/zramswap; then
-        if [[ -e /etc/default/zramswap ]]; then
-            sudo -A cp -a /etc/default/zramswap "/etc/default/zramswap.slabzero-backup-$(date +%Y%m%d%H%M%S)"
+    if [[ "$(dpkg-query -W -f='${db:Status-Status}' systemd-zram-generator 2>/dev/null || true)" == installed ]]; then
+        echo "Existing systemd-zram-generator detected; leaving it unchanged. Configure 50% swap manually." >&2
+        return
+    fi
+    if unit_in_use armbian-zram-config.service; then
+        if unit_in_use zramswap.service; then
+            echo "Both Armbian zram and zramswap are enabled or active; resolve the conflict manually." >&2
+            return
         fi
-        sudo -A install -m 644 "$WORK_DIR/zramswap" /etc/default/zramswap
-        sudo -A systemctl enable zramswap.service
-        sudo -A systemctl restart zramswap.service
+        config="$defaults/armbian-zram-config"
+        service=armbian-zram-config.service
+        if [[ -f "$config" ]]; then
+            awk '!/^[[:space:]]*(export[[:space:]]+)?(ENABLED|SWAP|ZRAM_PERCENTAGE)[[:space:]]*=/' "$config" > "$WORK_DIR/zram-config"
+        else
+            : > "$WORK_DIR/zram-config"
+        fi
+        printf 'ENABLED=true\nSWAP=true\nZRAM_PERCENTAGE=50\n' >> "$WORK_DIR/zram-config"
     else
-        sudo -A systemctl enable --now zramswap.service
+        if ! unit_in_use zramswap.service; then
+            if ! active_swap="$(swapon --noheadings --raw --output NAME)"; then
+                echo "Cannot inspect active swap; configure 50% zram swap manually." >&2
+                return
+            fi
+            if grep -q '^/dev/zram' <<< "$active_swap"; then
+                echo "Unrecognized active zram swap detected; leaving it unchanged. Configure 50% swap manually." >&2
+                return
+            fi
+        fi
+        sudo -A apt-get install -y zram-tools
+        config="$defaults/zramswap"
+        service=zramswap.service
+        if [[ -f "$config" ]]; then
+            awk '!/^[[:space:]]*(export[[:space:]]+)?(ALGO|PERCENT|SIZE)[[:space:]]*=/' "$config" > "$WORK_DIR/zram-config"
+        else
+            : > "$WORK_DIR/zram-config"
+        fi
+        printf 'ALGO=zstd\nPERCENT=50\n' >> "$WORK_DIR/zram-config"
     fi
+    if ! cmp -s "$WORK_DIR/zram-config" "$config"; then
+        if [[ -e "$config" ]]; then
+            sudo -A cp -a "$config" "${config}.slabzero-backup-$(date +%Y%m%d%H%M%S)"
+        fi
+        sudo -A install -m 644 "$WORK_DIR/zram-config" "$config"
+    fi
+    sudo -A systemctl enable "$service"
+    echo "Zram settings will take effect after reboot; existing swap was not restarted."
 }
 
 configure_session() {
+    local group
+    local -a groups=()
     status "Configuring Sway and passwordless TTY1 autologin for $USER_NAME"
     mkdir -p "$HOME/.config/sway" "$HOME/.local/bin"
     if ! cmp -s "$ROOT/config/sway/config" "$HOME/.config/sway/config"; then
@@ -126,7 +180,14 @@ EOF
     fi
     sudo -A systemctl enable getty@tty1.service
     sudo -A systemctl enable --now seatd.service
-    sudo -A usermod -aG video "$USER_NAME"
+    for group in video input render audio netdev seat; do
+        if getent group "$group" >/dev/null; then groups+=("$group"); fi
+    done
+    if ((${#groups[@]})); then
+        local group_list
+        group_list="$(IFS=,; echo "${groups[*]}")"
+        sudo -A usermod -aG "$group_list" "$USER_NAME"
+    fi
 }
 
 configure_boot_optimization() {
@@ -179,10 +240,8 @@ main() {
         echo "Run install.sh as the intended login user, not as root." >&2
         exit 1
     fi
-    if [[ "$(dpkg --print-architecture)" != arm64 ]] ||
-       ! grep -q '^ID=debian$' /etc/os-release ||
-       ! grep -q '^VERSION_ID="12"$' /etc/os-release; then
-        echo "This installer targets Debian 12 arm64; no changes were made." >&2
+    if [[ "$(dpkg --print-architecture)" != arm64 ]] || ! supported_release; then
+        echo "This installer targets Debian 12/13 or Debian-based Armbian bookworm/trixie on arm64; no changes were made." >&2
         exit 1
     fi
     if [[ ! "$USER_NAME" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
@@ -200,8 +259,8 @@ main() {
     WORK_DIR="$(mktemp -d)"
     status "Installing Debian packages"
     sudo -A apt-get update
-    sudo -A apt-get install -y sway xwayland seatd foot git python3 python3-pygame python3-pil python3-av python3-pip python3-flask network-manager bluez \
-        openjdk-17-jre zram-tools alsa-utils grim pulseaudio pulseaudio-utils \
+    sudo -A apt-get install -y sway xwayland seatd foot git python3 python3-pygame python3-pil python3-av python3-numpy python3-pip python3-venv python3-flask network-manager bluez \
+        default-jre alsa-utils grim pipewire pipewire-pulse wireplumber libspa-0.2-bluetooth pulseaudio-utils \
         build-essential cmake pkg-config libopus-dev libevdev-dev libudev-dev libasound2-dev \
         libavahi-client-dev uuid-dev libcurl4-openssl-dev libssl-dev libexpat1-dev \
         libsdl2-dev libavcodec-dev libavutil-dev libdrm-dev libpulse-dev

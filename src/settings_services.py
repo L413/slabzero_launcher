@@ -28,6 +28,8 @@ def run(args, timeout=15):
         raise RuntimeError(f"{args[0]} timed out") from error
     except subprocess.CalledProcessError as error:
         raise RuntimeError(f"{args[0]} failed: {error.stderr.strip() or 'command failed'}") from error
+    except OSError as error:
+        raise RuntimeError(f"{args[0]} could not be started: {error}") from error
     return result.stdout.strip()
 
 

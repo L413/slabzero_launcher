@@ -18,6 +18,7 @@ from helpers.cpu_profiles import PROFILES, apply_profile
 from helpers.menu_sounds import MenuSounds, keyboard_sound
 from helpers.settings_store import load_settings, save_settings
 from helpers.theme import color as theme_color
+from helpers.warp_transition import WarpPresenter
 from osk import OnScreenKeyboard
 import settings_services as service
 
@@ -32,6 +33,7 @@ class SettingsApp:
         pygame.init()
         pygame.joystick.init()
         self.screen = pygame.display.set_mode((800, 480))
+        self.warp_presenter = WarpPresenter(self.screen)
         pygame.display.set_caption("Slab Zero - Settings")
         self.font = pygame.font.Font(None, 25)
         self.small = pygame.font.Font(None, 20)
@@ -546,7 +548,7 @@ class SettingsApp:
             draw_glass_row(self.screen, (145, 165, 510, 150), True)
             self.text(f'Confirm {self.confirm}?', 180, 193, 440, self.title_font)
             self.text("A: confirm     B: cancel", 180, 250, 440, self.font)
-        pygame.display.flip()
+        self.warp_presenter.present(self.screen)
 
     def draw_scrollbar(self, y, visible, count):
         x = 765

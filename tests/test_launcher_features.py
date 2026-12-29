@@ -18,12 +18,263 @@ from unittest.mock import MagicMock, patch
 
 import pygame
 
+from helpers.app_icons import AppIconLoader
 from helpers.aero_theme import AeroBackground, night_active
 from helpers.battery_monitor import DischargeEstimator, format_runtime, is_low_battery, read_battery
 from helpers.library_state import load_library_state, save_library_state
 from helpers.storage_stats import scan_storage
 from helpers.theme import color, load_theme
 from helpers.visual_preview import VideoAsset, VideoPreview, VisualPreview, decode_preview
+from helpers import warp_transition
+from helpers.warp_transition import WarpPresenter, draw_warp, play_warp
+
+
+class WarpTransitionTests(unittest.TestCase):
+    def test_warp_endpoints_are_black_and_original_frame(self):
+        frame = pygame.Surface((80, 48))
+        frame.fill((30, 80, 120))
+        screen = pygame.Surface((80, 48))
+        for entering, progress, expected in ((True, 0, (0, 0, 0)), (True, 1, (30, 80, 120)),
+                                             (False, 0, (30, 80, 120)), (False, 1, (0, 0, 0))):
+            with self.subTest(entering=entering, progress=progress):
+                draw_warp(screen, frame, progress, entering)
+                self.assertEqual(screen.get_at((40, 24))[:3], expected)
+
+    @unittest.skipIf(warp_transition.np is None, "NumPy unavailable")
+    def test_warp_uses_downsampled_vectorized_remap(self):
+        frame = pygame.Surface((120, 80))
+        frame.fill((30, 80, 120))
+        pygame.draw.rect(frame, (250, 80, 30), (10, 5, 25, 70))
+        pygame.draw.rect(frame, (20, 230, 160), (60, 10, 45, 50))
+        outgoing = pygame.Surface(frame.get_size())
+        incoming = pygame.Surface(frame.get_size())
+        with patch.object(pygame.surfarray, "make_surface", wraps=pygame.surfarray.make_surface) as make_surface:
+            draw_warp(outgoing, frame, 0.5, entering=False)
+            self.assertEqual(make_surface.call_count, 1)
+            self.assertEqual(make_surface.call_args.args[0].shape, (120, 80, 3))
+        draw_warp(incoming, frame, 0.5, entering=True)
+        self.assertNotEqual(pygame.image.tobytes(outgoing, "RGB"), pygame.image.tobytes(incoming, "RGB"))
+        self.assertNotEqual(pygame.image.tobytes(outgoing, "RGB"), pygame.image.tobytes(frame, "RGB"))
+
+    def test_intermediate_warp_frames_cover_all_edges(self):
+        frame = pygame.Surface((800, 480))
+        frame.fill((255, 255, 255))
+        screen = pygame.Surface(frame.get_size())
+        for use_numpy in (False, True):
+            if use_numpy and warp_transition.np is None:
+                continue
+            with patch.object(warp_transition, "np", warp_transition.np if use_numpy else None):
+                renderer = warp_transition._RadialWarp(frame)
+                for center in (None, (266, 240), (0, 0), (800, 480)):
+                    for entering in (False, True):
+                        for step in range(1, 100):
+                            with self.subTest(numpy=use_numpy, center=center, entering=entering, step=step):
+                                renderer.draw(screen, step / 100, entering, center)
+                                uncovered = pygame.mask.from_threshold(screen, (0, 0, 0), (1, 1, 1, 255))
+                                self.assertEqual(uncovered.count(), 0)
+
+    @unittest.skipIf(warp_transition.np is None, "NumPy unavailable")
+    def test_warp_applies_spatial_ripple(self):
+        frame = pygame.Surface((120, 80))
+        frame.fill((30, 80, 120))
+        for x in range(0, 120, 10):
+            pygame.draw.line(frame, (255, 255, 255), (x, 0), (x, 79), 2)
+        rippled = pygame.Surface(frame.get_size())
+        flat = pygame.Surface(frame.get_size())
+        draw_warp(rippled, frame, 0.5, entering=False)
+        with patch("helpers.warp_transition.np.sin", return_value=0):
+            draw_warp(flat, frame, 0.5, entering=False)
+        self.assertNotEqual(pygame.image.tobytes(rippled, "RGB"), pygame.image.tobytes(flat, "RGB"))
+
+    @unittest.skipIf(warp_transition.np is None, "NumPy unavailable")
+    def test_radial_remap_interpolates_subpixel_positions(self):
+        frame = pygame.Surface((200, 120))
+        frame.fill((0, 0, 0))
+        pygame.draw.rect(frame, (255, 255, 255), (100, 0, 100, 120))
+        renderer = warp_transition._RadialWarp(frame)
+        screen = pygame.Surface(frame.get_size())
+        with patch.object(pygame.surfarray, "make_surface", wraps=pygame.surfarray.make_surface) as make_surface:
+            renderer.draw(screen, 0.5, False)
+            pixels = make_surface.call_args.args[0]
+        self.assertTrue(((pixels > 0) & (pixels < 255)).any())
+
+    @unittest.skipIf(warp_transition.np is None, "NumPy unavailable")
+    def test_radial_wave_peak_displacement_is_reduced(self):
+        frame = pygame.Surface((200, 120))
+        renderer = warp_transition._RadialWarp(frame)
+        screen = pygame.Surface(frame.get_size())
+        with patch.object(warp_transition.np, "sin", return_value=0), \
+             patch.object(warp_transition.np, "clip", wraps=warp_transition.np.clip) as clipped:
+            renderer.draw(screen, 0.5, False)
+            flat_x = clipped.call_args_list[0].args[0].copy()
+        with patch.object(warp_transition.np, "sin", return_value=1), \
+             patch.object(warp_transition.np, "clip", wraps=warp_transition.np.clip) as clipped:
+            renderer.draw(screen, 0.5, False)
+            ripple_x = clipped.call_args_list[0].args[0].copy()
+        displacement = warp_transition.np.max(warp_transition.np.abs(ripple_x - flat_x))
+        self.assertAlmostEqual(float(displacement), 1.5, delta=0.02)
+
+    @unittest.skipIf(warp_transition.np is None, "NumPy unavailable")
+    def test_radial_grid_and_source_are_reused(self):
+        frame = pygame.Surface((800, 480))
+        renderer = warp_transition._RadialWarp(frame)
+        screen = pygame.Surface(frame.get_size())
+        with patch.object(warp_transition.np, "hypot", side_effect=AssertionError("grid rebuilt")), \
+             patch.object(pygame.surfarray, "array3d", side_effect=AssertionError("source reloaded")):
+            renderer.draw(screen, 0.3, False)
+            renderer.draw(screen, 0.6, False)
+        self.assertIs(renderer.grid, warp_transition._radial_grid(200, 120))
+
+    @unittest.skipIf(warp_transition.np is None, "NumPy unavailable")
+    def test_radial_wave_travels_outward(self):
+        frame = pygame.Surface((200, 120))
+        renderer = warp_transition._RadialWarp(frame)
+        screen = pygame.Surface(frame.get_size())
+        with patch.object(warp_transition.np, "sin", wraps=warp_transition.np.sin) as sine:
+            renderer.draw(screen, 0.3, False)
+            first = sine.call_args.args[0].copy()
+            renderer.draw(screen, 0.6, False)
+            second = sine.call_args.args[0].copy()
+        warp_transition.np.testing.assert_allclose(second - first, -0.3 * math.tau * 1.1, atol=1e-5)
+
+    def test_fallback_without_numpy(self):
+        frame = pygame.Surface((80, 48))
+        frame.fill((30, 80, 120))
+        screen = pygame.Surface(frame.get_size())
+        with patch.object(warp_transition, "np", None), \
+             patch.object(pygame.surfarray, "array3d", side_effect=AssertionError("NumPy used")):
+            renderer = warp_transition._RadialWarp(frame)
+            renderer.draw(screen, 0.5, entering=False)
+            self.assertEqual(screen.get_at((0, 24))[:3], (30, 80, 120))
+            renderer.draw(screen, 1.0, entering=True)
+            self.assertEqual(pygame.image.tobytes(screen, "RGB"), pygame.image.tobytes(frame, "RGB"))
+
+    def test_module_imports_without_numpy(self):
+        spec = importlib.util.spec_from_file_location("warp_without_numpy", warp_transition.__file__)
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"numpy": None}):
+            spec.loader.exec_module(module)
+            self.assertIsNone(module.np)
+            frame = pygame.Surface((80, 48))
+            frame.fill((30, 80, 120))
+            screen = pygame.Surface(frame.get_size())
+            module.draw_warp(screen, frame, 0.5, entering=False)
+            self.assertEqual(screen.get_at((0, 24))[:3], (30, 80, 120))
+
+    def test_warp_has_no_ghosts_or_dependency_on_previous_frame(self):
+        frame = pygame.Surface((80, 48))
+        frame.fill((0, 0, 255))
+        pygame.draw.rect(frame, (255, 0, 0), (10, 4, 25, 30))
+        screen = pygame.Surface(frame.get_size())
+        screen.fill((255, 0, 255))
+        draw_warp(screen, frame, 0.5, entering=False)
+        first = pygame.image.tobytes(screen, "RGB")
+        screen.fill((0, 255, 0))
+        draw_warp(screen, frame, 0.5, entering=False)
+        self.assertEqual(pygame.image.tobytes(screen, "RGB"), first)
+
+    def test_warp_duration_and_clean_final_frame(self):
+        for entering in (False, True):
+            with self.subTest(entering=entering):
+                screen = pygame.Surface((80, 48))
+                screen.fill((30, 80, 120))
+                original = pygame.image.tobytes(screen, "RGB")
+                with patch("helpers.warp_transition.pygame.time.get_ticks", side_effect=[0, 0, 130, 260]), \
+                     patch("helpers.warp_transition.pygame.time.Clock"), \
+                     patch("helpers.warp_transition.pygame.display.flip") as flip, \
+                     patch("helpers.warp_transition.pygame.event.pump"):
+                    play_warp(screen, entering)
+                self.assertEqual(flip.call_count, 3)
+                expected = original if entering else bytes(len(original))
+                self.assertEqual(pygame.image.tobytes(screen, "RGB"), expected)
+
+    def test_system_app_warps_once_when_launched_from_home(self):
+        screen = pygame.Surface((80, 48))
+        screen.fill((30, 80, 120))
+        with patch.dict(os.environ, {"SLABZERO_LAUNCHER_PARENT": "1"}), \
+             patch("helpers.warp_transition.play_warp") as warp, \
+             patch("helpers.warp_transition.pygame.display.flip") as flip:
+            presenter = WarpPresenter(screen)
+            self.assertEqual(screen.get_at((40, 24))[:3], (0, 0, 0))
+            presenter.present(screen)
+            presenter.present(screen)
+            warp.assert_called_once_with(screen, entering=True)
+            self.assertEqual(flip.call_count, 2)
+
+
+class AppIconTests(unittest.TestCase):
+    def test_custom_and_fallback_icons_are_fitted_and_cached(self):
+        pygame.display.init()
+        pygame.display.set_mode((1, 1))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fallback = root / "fallback.png"
+            custom = root / "custom.png"
+            for path, color in ((fallback, (255, 0, 0, 128)), (custom, (0, 255, 0, 128))):
+                image = pygame.Surface((24, 12), pygame.SRCALPHA)
+                image.fill(color)
+                pygame.image.save(image, path)
+            (root / "broken.png").write_text("not an image")
+            loader = AppIconLoader(str(fallback), (12, 20))
+            with patch.object(pygame.image, "load", wraps=pygame.image.load) as load:
+                normal, active = loader.load({}, str(root))
+                missing, _ = loader.load({"icon": "missing.png"}, str(root))
+                broken, _ = loader.load({"icon": "broken.png"}, str(root))
+                valid, _ = loader.load({"icon": "custom.png"}, str(root))
+                self.assertEqual(load.call_count, 3)
+                self.assertEqual([call.args[0] for call in load.call_args_list].count(str(fallback)), 1)
+            self.assertEqual(active.get_size(), (20, 20))
+            for surface in (normal, missing, broken):
+                self.assertEqual(surface.get_at((6, 6)), (255, 0, 0, 128))
+                self.assertEqual(surface.get_at((0, 0)).a, 0)
+            self.assertEqual(valid.get_at((6, 6)), (0, 255, 0, 128))
+            normal.set_alpha(20)
+            self.assertNotEqual(normal.get_alpha(), missing.get_alpha())
+
+    def test_unavailable_fallback_returns_placeholder_signal(self):
+        pygame.display.init()
+        pygame.display.set_mode((1, 1))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "unreadable.png").write_text("not an image")
+            for name in ("absent.png", "unreadable.png"):
+                with self.subTest(name=name):
+                    loader = AppIconLoader(str(root / name), (12, 20))
+                    with patch.object(pygame.image, "load", wraps=pygame.image.load) as load:
+                        self.assertIsNone(loader.load({}, directory))
+                        self.assertIsNone(loader.load({"icon": "missing.png"}, directory))
+                        self.assertEqual(load.call_count, 1)
+
+    def test_valid_custom_icon_does_not_load_fallback(self):
+        pygame.display.init()
+        pygame.display.set_mode((1, 1))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            image = pygame.Surface((12, 12), pygame.SRCALPHA)
+            image.fill((0, 255, 0, 255))
+            pygame.image.save(image, root / "custom.png")
+            loader = AppIconLoader(str(root / "fallback.png"), (12, 20))
+            with patch.object(pygame.image, "load", wraps=pygame.image.load) as load:
+                icons = loader.load({"icon": "custom.png"}, directory)
+                self.assertIsNotNone(icons)
+                load.assert_called_once_with(str(root / "custom.png"))
+                self.assertFalse(loader.fallback_loaded)
+                self.assertEqual(icons[0].get_at((0, 0)), (0, 255, 0, 255))
+
+    def test_icon_fit_preserves_aspect_ratio_and_edges(self):
+        pygame.display.init()
+        pygame.display.set_mode((1, 1))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "wide.png"
+            image = pygame.Surface((24, 12), pygame.SRCALPHA)
+            image.fill((255, 0, 0, 255))
+            image.fill((0, 255, 0, 128), (6, 0, 12, 12))
+            pygame.image.save(image, path)
+            loader = AppIconLoader(str(path), (12,))
+            icon, = loader.load({"icon": "wide.png"}, directory)
+            self.assertEqual(icon.get_at((6, 6)), (0, 255, 0, 128))
+            self.assertEqual(icon.get_at((1, 6)), (255, 0, 0, 255))
+            self.assertEqual(icon.get_at((0, 0)).a, 0)
 
 
 class AeroBackgroundTests(unittest.TestCase):
@@ -378,6 +629,17 @@ class VideoPreviewTests(unittest.TestCase):
 
 
 class BatteryTests(unittest.TestCase):
+    def test_missing_gauge_and_max17048_supply(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertIsNone(read_battery(root / "missing"))
+            self.assertIsNone(read_battery(root))
+            gauge = root / "max170xx_battery"
+            gauge.mkdir()
+            (gauge / "type").write_text("Battery")
+            (gauge / "capacity").write_text("73")
+            self.assertEqual(read_battery(root)["percent"], 73)
+
     def test_rolling_discharge_resets_when_charging_or_soc_rises(self):
         estimator = DischargeEstimator()
         battery = {"percent": 50, "status": "Discharging", "external_power": False}

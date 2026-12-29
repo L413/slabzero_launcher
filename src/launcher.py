@@ -29,6 +29,7 @@ if should_start_compositor(IS_WSL, os.environ):
     os.execv(sys.executable, [sys.executable, os.path.join(BASE_DIR, "compositor_launcher.py")])
 
 import pygame
+from helpers.app_icons import AppIconLoader
 from helpers.controller_support import button_for_event, refresh_joysticks, reload_button_preferences
 from helpers.aero_theme import AeroBackground, night_active
 from helpers.cpu_profiles import apply_profile, is_radxa
@@ -37,6 +38,7 @@ from helpers.library_state import load_library_state, save_library_state
 from helpers.menu_sounds import load_sfx, load_sfx_volumes, sound_paths
 from helpers.theme import color as theme_color
 from helpers.visual_preview import VisualPreview
+from helpers.warp_transition import play_warp
 
 # ==============================================================================
 # CONFIGURATION & STATE
@@ -238,6 +240,8 @@ cat_font = pygame.font.Font(None, 28)
 sfx_volumes = load_sfx_volumes("launcher")
 bgm_started = False
 bgm_paused = False
+home_warp_pending = False
+home_warp_resume_audio = False
 
 def start_bgm():
     global bgm_started, bgm_paused
@@ -274,6 +278,12 @@ shutdown_sfx = load_sfx("shutdown", sfx_volumes["shutdown"])
 move_sfx = load_sfx("move", sfx_volumes["move"])
 select_sfx = load_sfx("select", sfx_volumes["select"])
 resume_sfx = load_sfx("resume", sfx_volumes["resume"])
+
+def resume_home_audio():
+    if resume_sfx:
+        resume_sfx.play()
+    start_bgm()
+
 minor_select_sfx = load_sfx("minor_select", sfx_volumes["minor_select"]) or select_sfx
 minor_back_sfx = load_sfx("minor_back", sfx_volumes["minor_back"])
 overlay_open_sfx = minor_select_sfx
@@ -377,6 +387,9 @@ for radius in range(98, 56, -2):
 # ==============================================================================
 # DYNAMIC SCANNER
 # ==============================================================================
+app_icon_loader = AppIconLoader(os.path.join(BASE_DIR, "assets", "images", "no-icon.png"),
+                                (ICON_SIZE, ACTIVE_ICON_SIZE))
+
 def scan_content_directory():
     categories_dict = {}
     search_dirs = [CONTENT_DIR]
@@ -405,7 +418,6 @@ def scan_content_directory():
                 ):
                     continue
                 manifest_path = os.path.join(app_dir, "app.json")
-                icon_path = os.path.join(app_dir, "icon.png")
 
                 if os.path.isdir(app_dir) and os.path.exists(manifest_path):
                     try:
@@ -418,14 +430,13 @@ def scan_content_directory():
                         if exec_cmd.startswith("python "):
                             exec_cmd = f'"{sys.executable}" ' + exec_cmd[7:]
 
-                        if os.path.exists(icon_path):
-                            raw_img = pygame.image.load(icon_path).convert_alpha()
-                            n_icon = pygame.transform.smoothscale(raw_img, (ICON_SIZE, ICON_SIZE))
-                            a_icon = pygame.transform.smoothscale(raw_img, (ACTIVE_ICON_SIZE, ACTIVE_ICON_SIZE))
-                        else:
+                        icons = app_icon_loader.load(manifest, app_dir)
+                        if icons is None:
                             first_letter = app_title[0].upper() if app_title else "?"
                             n_icon = create_sleek_icon(ICON_SIZE, first_letter, 255)
                             a_icon = create_sleek_icon(ACTIVE_ICON_SIZE, first_letter, 255)
+                        else:
+                            n_icon, a_icon = icons
 
                         categories_dict[cat_key]["items"].append({
                             "name": app_title,
@@ -697,8 +708,10 @@ def compositor_update_audio(force=False):
         compositor_audio_error = detail
 
 
-def compositor_show_home():
-    global compositor_view, compositor_confirm_close, last_input_time
+def compositor_show_home(play_resume=False):
+    global compositor_view, compositor_confirm_close, last_input_time, home_warp_pending, home_warp_resume_audio
+    screen.fill((0, 0, 0))
+    pygame.display.flip()
     if compositor_view == "game":
         compositor_launcher_command("scratchpad show")
     compositor_launcher_command(
@@ -708,7 +721,8 @@ def compositor_show_home():
     compositor_view = "home"
     compositor_confirm_close = False
     compositor_update_audio(force=True)
-    start_bgm()
+    home_warp_pending = True
+    home_warp_resume_audio = play_resume
     last_input_time = pygame.time.get_ticks()
 
 
@@ -982,13 +996,15 @@ def compositor_poll_games():
             ended.append(key)
     for key in ended:
         del compositor_games[key]
+    returned_home = False
     if compositor_active in ended:
         compositor_active = None
         if compositor_view != "home":
-            compositor_show_home()
+            compositor_show_home(play_resume=True)
+            returned_home = True
     if ended:
         rescan_categories()
-        if resume_sfx:
+        if not returned_home and resume_sfx:
             resume_sfx.play()
 
 
@@ -1144,9 +1160,7 @@ def compositor_handle_events(events):
                 if submenu_open_sfx:
                     submenu_open_sfx.play()
             elif compositor_submenu == 0 and compositor_option == 1:
-                compositor_show_home()
-                if resume_sfx:
-                    resume_sfx.play()
+                compositor_show_home(play_resume=True)
             elif compositor_submenu == 1:
                 compositor_screenshot()
                 if capture_sfx:
@@ -1224,37 +1238,22 @@ def draw_app_modal(item, category, view, selection):
 # ANIMATED LAUNCH TRANSITION (Feature 4)
 # ==============================================================================
 def play_launch_transition(app_item, center_x, center_y):
-    transition_ms = 350
-    start_t = pygame.time.get_ticks()
     pause_bgm()
+    play_warp(screen, entering=False, center=(center_x, center_y))
 
-    orig_icon = app_item["active_icon"]
-    fade_overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT))
-    fade_overlay.fill(theme_color("text_on_accent"))
 
-    while True:
-        elapsed = pygame.time.get_ticks() - start_t
-        progress = min(1.0, elapsed / float(transition_ms))
-
-        # Ease-in exponential zoom
-        scale_mult = 1.0 + (progress ** 2) * 1.8
-        target_size = int(ACTIVE_ICON_SIZE * scale_mult)
-        scaled_icon = pygame.transform.smoothscale(orig_icon, (target_size, target_size))
-
-        # Render current frame
-        screen.blit(bg_surface, (0, 0))
-        screen.blit(scaled_icon, (center_x - target_size // 2, center_y - target_size // 2))
-        
-        # Render Fade to Black
-        alpha = int(255 * progress)
-        fade_overlay.set_alpha(alpha)
-        screen.blit(fade_overlay, (0, 0))
-
+def present_home_frame():
+    global home_warp_pending, home_warp_resume_audio
+    if home_warp_pending:
+        home_warp_pending = False
+        if home_warp_resume_audio:
+            resume_home_audio()
+        else:
+            start_bgm()
+        home_warp_resume_audio = False
+        play_warp(screen, entering=True)
+    else:
         pygame.display.flip()
-        clock.tick(60)
-
-        if progress >= 1.0:
-            break
 
 # ==============================================================================
 # MAIN EVENT LOOP
@@ -1293,7 +1292,7 @@ while running:
         if "Close Game" not in options:
             modal_confirm_close = False
     
-    if current_time - hud_last_update > 4000:
+    if home_warp_pending or current_time - hud_last_update > 4000:
         update_hud_stats()
         hud_last_update = current_time
         if not is_low_battery(battery, system_config.get("critical_battery", 3)):
@@ -1345,19 +1344,16 @@ while running:
     input_detected = False
     clicked_icon = None
 
-    # Check Input Lockout Guard
-    if current_time < input_lockout_until:
-        events = pygame.event.get()
-        joysticks = refresh_joysticks(joysticks, events)
+    # --- 1. EVENT POLLING & WAKE LOGIC ---
+    input_locked = current_time < input_lockout_until
+    events = pygame.event.get()
+    joysticks = refresh_joysticks(joysticks, events)
+    if input_locked:
         if IS_COMPOSITOR:
             for event in events:
                 compositor_accept_menu_event(event)
         last_input_time = current_time
-        continue
-
-    # --- 1. EVENT POLLING & WAKE LOGIC ---
-    events = pygame.event.get()
-    joysticks = refresh_joysticks(joysticks, events)
+        events = []
     if wizard_requested and wizard is None and not critical_warning:
         wizard_requested = False
         try:
@@ -1392,7 +1388,10 @@ while running:
         else:
             aero.draw(screen, night=night_active(system_config))
             wizard.draw(screen, meta_font, stats_font, title_font, joysticks)
-            pygame.display.flip()
+            if home_warp_pending:
+                present_home_frame()
+            else:
+                pygame.display.flip()
         continue
     if IS_COMPOSITOR and compositor_view != "home" and not critical_warning:
         visual_preview.update(None, current_time)
@@ -1460,12 +1459,12 @@ while running:
     # Directional Hold State
     raw_direction = None
     keys = pygame.key.get_pressed()
-    if keys[pygame.K_RIGHT]: raw_direction = "RIGHT"; input_detected = True
-    elif keys[pygame.K_LEFT]: raw_direction = "LEFT"; input_detected = True
-    elif keys[pygame.K_DOWN]: raw_direction = "DOWN"; input_detected = True
-    elif keys[pygame.K_UP]: raw_direction = "UP"; input_detected = True
+    if not input_locked and keys[pygame.K_RIGHT]: raw_direction = "RIGHT"; input_detected = True
+    elif not input_locked and keys[pygame.K_LEFT]: raw_direction = "LEFT"; input_detected = True
+    elif not input_locked and keys[pygame.K_DOWN]: raw_direction = "DOWN"; input_detected = True
+    elif not input_locked and keys[pygame.K_UP]: raw_direction = "UP"; input_detected = True
 
-    if not raw_direction and joysticks:
+    if not input_locked and not raw_direction and joysticks:
         for joy in joysticks:
             if joy.get_numhats() > 0:
                 hx, hy = joy.get_hat(0)
@@ -1475,7 +1474,7 @@ while running:
                 elif hy == 1: raw_direction = "UP"
                 if raw_direction: break
 
-    if not raw_direction and joysticks:
+    if not input_locked and not raw_direction and joysticks:
         for joy in joysticks:
             if joy.get_numaxes() >= 2:
                 ax_x = joy.get_axis(0)
@@ -1709,7 +1708,8 @@ while running:
                         compositor_launch(app_to_run)
                     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                         compositor_failure(error)
-                        start_bgm()
+                        home_warp_pending = True
+                        home_warp_resume_audio = False
                     continue
 
                 pygame.display.quit()
@@ -1729,6 +1729,16 @@ while running:
                     if is_system and target_name == "settings" and result.returncode == 76:
                         wizard_requested = True
                 finally:
+                    pygame.display.init()
+                    if IS_EMBEDDED:
+                        screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.FULLSCREEN)
+                        pygame.mouse.set_visible(False)
+                    else:
+                        screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.RESIZABLE if IS_COMPOSITOR else 0)
+                    pygame.display.set_caption("Slab Zero - OS Environment")
+                    screen.fill((0, 0, 0))
+                    pygame.display.flip()
+
                     # Record Session Playtime & Launches (Feature 15)
                     session_duration = time.time() - launch_epoch
                     record_app_launch(app_to_run["dir"], session_duration)
@@ -1749,25 +1759,20 @@ while running:
                     is_screensaver = False
                     last_input_time = pygame.time.get_ticks()
 
-                    pygame.display.init()
-                    if IS_EMBEDDED:
-                        screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.FULLSCREEN)
-                        pygame.mouse.set_visible(False)
-                    else:
-                        screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.RESIZABLE if IS_COMPOSITOR else 0)
-                    pygame.display.set_caption("Slab Zero - OS Environment")
-
                     pygame.joystick.quit()
                     pygame.joystick.init()
                     reload_button_preferences()
                     joysticks = refresh_joysticks([])
                     compositor_menu_buttons_held.clear()
 
-                    start_bgm()
-
                     rescan_categories()
-                    if app_exited and not wizard_requested and resume_sfx:
-                        resume_sfx.play()
+                    update_hud_stats()
+                    current_time = pygame.time.get_ticks()
+                    hud_last_update = current_time
+                    hover_start_time = current_time
+                    preview_tried = False
+                    home_warp_pending = True
+                    home_warp_resume_audio = app_exited and not wizard_requested
 
                     joysticks = refresh_joysticks(joysticks, pygame.event.get())
                     active_held_dir = None
@@ -1999,7 +2004,12 @@ while running:
         dim_overlay.fill(theme_color("text_on_accent", 180))
         screen.blit(dim_overlay, (0, 0))
 
-    pygame.display.flip()
+    if home_warp_pending:
+        present_home_frame()
+    elif startup_music_pending and running:
+        play_warp(screen, entering=True)
+    else:
+        pygame.display.flip()
     if startup_music_pending and running:
         startup_music_pending = False
         start_bgm()

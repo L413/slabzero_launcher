@@ -1,5 +1,6 @@
 {
   "name": "Restart",
+  "icon": "icon.png",
   "exec": "restart",
   "author": "System",
   "order": 99

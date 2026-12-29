@@ -9,6 +9,7 @@ from helpers.controller_support import button_for_event, button_is_pressed, refr
 from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header
 from helpers.storage_stats import content_sources, format_size as format_storage_size, scan_storage
 from helpers.menu_sounds import MenuSounds
+from helpers.warp_transition import WarpPresenter
 
 # ==============================================================================
 # INITIALIZATION & CONSTANTS
@@ -21,6 +22,7 @@ sounds = MenuSounds()
 SCREEN_WIDTH = 800
 SCREEN_HEIGHT = 480
 screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+warp_presenter = WarpPresenter(screen)
 pygame.display.set_caption("Slab Zero - Protected File Manager")
 clock = pygame.time.Clock()
 
@@ -426,7 +428,7 @@ while running:
             screen.blit(font_hints.render(message, True, (255, 222, 200)), (30, 420))
         screen.blit(font_hints.render("Read-only: includes game files and saves. * = incomplete size.",
                                       True, COLOR_MUTED), (30, 450))
-        pygame.display.flip()
+        warp_presenter.present(screen)
         continue
 
     # Top Header Panel
@@ -541,7 +543,7 @@ while running:
 
         screen.blit(warn_t3, (modal_x + modal_w // 2 - warn_t3.get_width() // 2, modal_y + 128))
 
-    pygame.display.flip()
+    warp_presenter.present(screen)
 
 sounds.exit()
 pygame.quit()

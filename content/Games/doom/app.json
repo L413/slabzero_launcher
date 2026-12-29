@@ -1,5 +1,6 @@
 {
   "name": "DOOM",
+  "icon": "icon.png",
   "exec": "./chocolate-doom -iwad ./DOOM.WAD -savedir ./saves -config ./saves/default.cfg",
   "author": "id Software",
   "category": "Games"

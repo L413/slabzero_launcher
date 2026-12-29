@@ -7,6 +7,7 @@ import pygame
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
 from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header
 from helpers.menu_sounds import MenuSounds
+from helpers.warp_transition import WarpPresenter
 
 def get_local_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -23,6 +24,7 @@ def get_local_ip():
 pygame.init()
 sounds = MenuSounds()
 screen = pygame.display.set_mode((800, 480))
+warp_presenter = WarpPresenter(screen)
 pygame.display.set_caption("Web File Manager")
 font_large = pygame.font.Font(None, 36)
 font_small = pygame.font.Font(None, 24)
@@ -72,7 +74,7 @@ while running:
     screen.blit(t4, (400 - t4.get_width() // 2, 290))
     screen.blit(t5, (400 - t5.get_width() // 2, 340))
 
-    pygame.display.flip()
+    warp_presenter.present(screen)
     clock.tick(30)
 
 # Kill background server cleanly before exiting

@@ -1,5 +1,6 @@
 {
   "name": "Super Mario 64",
+  "icon": "icon.png",
   "exec": "./sm64.us.f3dex2e --savepath ./saves",
   "author": "Nintendo",
   "category": "Games"

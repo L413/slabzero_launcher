@@ -9,6 +9,7 @@ sys.path.insert(0, str(ROOT))
 from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header
 from helpers.controller_support import button_for_event, refresh_joysticks
 from helpers.menu_sounds import MenuSounds
+from helpers.warp_transition import WarpPresenter
 
 
 SCREENSHOTS = ROOT / "screenshots"
@@ -201,6 +202,7 @@ def main():
     pygame.font.init()
     sounds = MenuSounds()
     screen = pygame.display.set_mode((WIDTH, HEIGHT))
+    warp_presenter = WarpPresenter(screen)
     pygame.display.set_caption("Slab Zero - Gallery")
     clock = pygame.time.Clock()
     title_font = pygame.font.Font(None, 30)
@@ -293,7 +295,7 @@ def main():
                     and gallery.selected != previous_selection):
                 sounds.play("move")
         draw_gallery(screen, gallery, aero, title_font, font, small_font)
-        pygame.display.flip()
+        warp_presenter.present(screen)
     sounds.exit()
     pygame.quit()
 

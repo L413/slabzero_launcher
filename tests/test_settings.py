@@ -30,6 +30,15 @@ from osk import OnScreenKeyboard
 
 
 class SettingsServicesTests(unittest.TestCase):
+    def test_minimal_system_command_failures_are_reported(self):
+        with patch.object(service.subprocess, "run", side_effect=PermissionError("denied")):
+            with self.assertRaisesRegex(RuntimeError, "nmcli could not be started"):
+                service.run(["nmcli"])
+        with patch.object(bluetooth_audio.shutil, "which", return_value="/usr/bin/bluetoothctl"), \
+             patch.object(bluetooth_audio.subprocess, "run", return_value=Mock(stdout="No default controller available")):
+            with self.assertRaisesRegex(RuntimeError, "No default controller"):
+                bluetooth_audio.command("devices")
+
     def test_bluetooth_lists_audio_and_connects_or_disconnects(self):
         with patch.object(bluetooth_audio, "command", side_effect=[
                 "", "Device AA:BB:CC:DD:EE:FF Earbuds\nDevice 00:11:22:33:44:55 Mouse",
@@ -270,6 +279,22 @@ class SettingsServicesTests(unittest.TestCase):
 
 
 class SettingsUiTests(unittest.TestCase):
+    def test_launcher_started_settings_warps_in_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            with patch.dict(os.environ, {"SLABZERO_LAUNCHER_PARENT": "1"}), \
+                 patch.object(service, "scan_wifi", return_value=([], "none", "none", False)), \
+                 patch.object(settings_app, "load_settings", side_effect=lambda: load_settings(path)), \
+                 patch("helpers.warp_transition.play_warp") as warp:
+                app = settings_app.SettingsApp()
+                try:
+                    app.draw()
+                    app.draw()
+                    warp.assert_called_once_with(app.screen, entering=True)
+                finally:
+                    app.worker.shutdown(wait=True, cancel_futures=True)
+                    pygame.quit()
+
     def test_long_lists_show_more_rows_and_indicate_scroll_position(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"

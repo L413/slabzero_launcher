@@ -27,8 +27,13 @@ os.environ["SDL_AUDIODRIVER"] = "dummy"
 os.environ["SLABZERO_DESKTOP"] = "1"
 platform.system = lambda: "Windows"
 sys.path.insert(0, sys.argv[1])
-state = {"seen": set(), "frame": 0, "step": 0, "pads": [], "sounds": [], "key": None}
-from helpers import menu_sounds
+state = {"seen": set(), "frame": 0, "step": 0, "pads": [], "sounds": [], "key": None, "warps": 0}
+from helpers import menu_sounds, warp_transition
+original_warp = warp_transition.play_warp
+def record_warp(*args, **kwargs):
+    state["warps"] += 1
+    original_warp(*args, **kwargs)
+warp_transition.play_warp = record_warp
 class Sounds:
     def play(self, name): state["sounds"].append(name)
     def exit(self): state["sounds"].append("exit")
@@ -109,7 +114,7 @@ except SystemExit as exc:
     if exc.code not in (0, None):
         raise
 print("RESULT:" + json.dumps({"seen": sorted(state["seen"]), "step": state["step"],
-                              "sounds": state["sounds"]}))
+                              "sounds": state["sounds"], "warps": state["warps"]}))
 """
 
 MANAGER_DRIVER = r"""
@@ -188,6 +193,13 @@ print("RESULT:" + json.dumps({"seen": sorted(state["seen"]), "scans": state["sca
 
 
 class SystemAppScreenTests(unittest.TestCase):
+    def test_launcher_started_system_apps_warp_in_once(self):
+        with patch.dict(os.environ, {"SLABZERO_LAUNCHER_PARENT": "1"}):
+            for folder in ("file_manager", "web_manager"):
+                with self.subTest(app=folder):
+                    result = self.run_app(Path("content") / "System" / folder / "run.py")
+                    self.assertEqual(result["warps"], 1)
+
     def test_exit_sound_is_silent_when_returning_to_launcher(self):
         from helpers.menu_sounds import MenuSounds
         sounds = MenuSounds.__new__(MenuSounds)

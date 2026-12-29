@@ -1,5 +1,6 @@
 {
   "name": "Shut Down",
+  "icon": "icon.png",
   "exec": "",
   "author": "System",
   "order": 98

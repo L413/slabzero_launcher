@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,26 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SetupTests(unittest.TestCase):
+    def test_supported_debian_and_armbian_releases(self):
+        cases = [
+            ('ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n', True),
+            ('ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\n', True),
+            ('ID=armbian\nVERSION_ID="26.11.3"\nVERSION_CODENAME=trixie\n', True),
+            ('ID=armbian\nVERSION_ID="26.11.3"\nDEBIAN_CODENAME=bookworm\n', True),
+            ('ID=ubuntu\nVERSION_CODENAME=trixie\n', False),
+            ('ID=armbian\nVERSION_CODENAME=noble\n', False),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            release = Path(directory) / "os-release"
+            for content, expected in cases:
+                with self.subTest(content=content):
+                    release.write_text(content)
+                    result = subprocess.run(
+                        ["bash", "-c", 'source "$1"; supported_release "$2"',
+                         "test", str(ROOT / "install.sh"), str(release)],
+                        capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, expected, result.stderr)
+
     def test_boot_optimization_records_and_restores_only_enabled_services(self):
         with tempfile.TemporaryDirectory() as directory:
             script = r'''
@@ -28,6 +49,87 @@ restore_boot_services
             commands = (Path(directory) / "commands").read_text().splitlines()
             self.assertEqual(commands, ["-A systemctl disable cups.service", "-A systemctl enable cups.service"])
             self.assertFalse((Path(directory) / ".config/slabzero/boot-services-disabled").exists())
+
+    def test_zram_respects_armbian_and_other_managers(self):
+        script = r'''
+source "$1"
+WORK_DIR="$2"
+dpkg-query() {
+    [[ "$MODE" == legacy && "$*" == *zram-config ]] && printf installed
+    [[ "$MODE" == generator && "$*" == *systemd-zram-generator ]] && printf installed
+    return 0
+}
+systemctl() {
+    [[ "$MODE" == armbian && "$3" == armbian-zram-config.service ]] ||
+    [[ "$MODE" == conflict && ( "$3" == armbian-zram-config.service || "$3" == zramswap.service ) ]]
+}
+swapon() {
+    [[ "$MODE" != unknown ]] || printf '/dev/zram0\n'
+    [[ "$MODE" != inspection_error ]]
+}
+sudo() {
+    shift
+    printf '%s\n' "$*" >> "$COMMAND_LOG"
+    case "$1" in cp|install) command "$@" ;; esac
+}
+configure_zram "$3"
+configure_zram "$3"
+'''
+        for mode in ("armbian", "conflict", "legacy", "generator", "unknown", "inspection_error", "debian"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                work = root / "work"
+                work.mkdir()
+                armbian = root / "armbian-zram-config"
+                armbian.write_text("ENABLED=true\nZRAM_PERCENTAGE=200\nRAMLOG_ALGORITHM=lz4\n")
+                commands_path = root / "commands"
+                result = subprocess.run(["bash", "-c", script, "test", str(ROOT / "install.sh"),
+                                         str(work), directory],
+                                        env=dict(os.environ, MODE=mode, COMMAND_LOG=str(commands_path)),
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                commands = commands_path.read_text() if commands_path.exists() else ""
+                self.assertNotIn("restart", commands)
+                if mode == "armbian":
+                    self.assertIn("ZRAM_PERCENTAGE=50\n", armbian.read_text())
+                    self.assertIn("RAMLOG_ALGORITHM=lz4\n", armbian.read_text())
+                    self.assertNotIn("apt-get", commands)
+                    self.assertEqual(len(list(root.glob("armbian-zram-config.slabzero-backup-*"))), 1)
+                elif mode == "debian":
+                    self.assertIn("PERCENT=50\n", (root / "zramswap").read_text())
+                    self.assertIn("apt-get install -y zram-tools", commands)
+                else:
+                    self.assertEqual(commands, "")
+                    self.assertIn("manually", result.stderr)
+
+    def test_moonlight_falls_back_to_sdl_when_mpp_build_fails(self):
+        script = r'''
+source "$1"
+WORK_DIR="$2"
+MOONLIGHT_VERSION=v-test-moonlight
+apt-cache() { [[ "$2" != librockchip-mpp-dev ]] || printf '  Candidate: 1\n'; return 0; }
+sudo() { return 0; }
+git() { return 0; }
+cmake() {
+    printf '%s\n' "$*" >> "$COMMAND_LOG"
+    if [[ "$*" == *CMAKE_DISABLE_FIND_PACKAGE_Rockchip=TRUE* ]]; then touch "$WORK_DIR/fallback"; fi
+    if [[ "$1" == --build && ! -f "$WORK_DIR/fallback" ]]; then return 1; fi
+    return 0
+}
+install_moonlight
+cat "$WORK_DIR/moonlight-marker"
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "work"
+            work.mkdir()
+            log = root / "commands"
+            result = subprocess.run(["bash", "-c", script, "test", str(ROOT / "install.sh"), str(work)],
+                                    env=dict(os.environ, COMMAND_LOG=str(log)), capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("v-test-moonlight mpp=false", result.stdout)
+            self.assertIn("CMAKE_DISABLE_FIND_PACKAGE_Rockchip=TRUE", log.read_text())
+            self.assertIn("--parallel 1", log.read_text())
 
     def test_session_setup_is_idempotent_and_backs_up_existing_config(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -98,6 +200,71 @@ assert checked
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("Logo asset unavailable", result.stderr)
         self.assertNotIn("Cannot load sound", result.stderr)
+
+    def test_scanner_keeps_apps_with_missing_and_corrupt_icons(self):
+        driver = r'''
+import inspect
+import os
+from pathlib import Path
+import pygame
+import runpy
+import sys
+
+root = Path(sys.argv[1])
+fallback = root / "assets/images/no-icon.png"
+fallback.parent.mkdir(parents=True)
+pygame.init()
+image = pygame.Surface((12, 12), pygame.SRCALPHA)
+image.fill((255, 0, 0, 255))
+pygame.image.save(image, fallback)
+custom = root / "content/Games/valid/custom.png"
+image.fill((0, 255, 0, 255))
+pygame.image.save(image, custom)
+original_load = pygame.image.load
+loads = []
+def load(path, *args):
+    if str(path) == str(fallback):
+        loads.append(path)
+    return original_load(path, *args)
+pygame.image.load = load
+original_events = pygame.event.get
+checked = False
+def events():
+    global checked
+    result = original_events()
+    state = inspect.currentframe().f_back.f_globals
+    if not checked and "categories" in state:
+        items = {item["name"]: item for category in state["categories"] for item in category["items"]}
+        for name in ("no field", "missing", "corrupt"):
+            assert items[name]["icon"].get_at((36, 36))[:3] == (255, 0, 0), name
+        assert items["valid"]["icon"].get_at((36, 36))[:3] == (0, 255, 0)
+        assert len(loads) == 1, loads
+        checked = True
+        result.append(pygame.event.Event(pygame.QUIT))
+    return result
+pygame.event.get = events
+runpy.run_path(str(root / "launcher.py"), run_name="__main__")
+assert checked
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copyfile(ROOT / "src/launcher.py", root / "launcher.py")
+            for name, icon in (("no field", None), ("missing", "missing.png"),
+                               ("corrupt", "corrupt.png"), ("valid", "custom.png")):
+                app = root / "content/Games" / name
+                app.mkdir(parents=True)
+                manifest = {"name": name, "exec": "example"}
+                if icon is not None:
+                    manifest["icon"] = icon
+                (app / "app.json").write_text(json.dumps(manifest))
+                if name == "corrupt":
+                    (app / icon).write_text("not an image")
+            env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy",
+                       SLABZERO_DESKTOP="1", PYGAME_HIDE_SUPPORT_PROMPT="1",
+                       PYTHONPATH=str(ROOT))
+            result = subprocess.run([sys.executable, "-B", "-c", driver, directory],
+                                    cwd=directory, env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_moonlight_entry_invokes_sdl_backend(self):
         manifest = json.loads((ROOT / "content/Games/moonlight/app.json").read_text())

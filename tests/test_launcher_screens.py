@@ -446,11 +446,30 @@ else:
 sys.path.insert(0, sys.argv[1])
 from helpers import compositor
 compositor.sync_game_audio = lambda sessions, audible: None
-state = {"step": 0, "launched": False, "resumes": 0}
+state = {"step": 0, "launched": False, "resumes": 0, "unpauses": 0, "warps": [], "black": False,
+         "hud_ready": False, "lockout_frames": 0, "held": False, "moves": 0}
+class Channel:
+    busy = True
+    def get_busy(self): return self.busy
+channel = Channel()
 class Resume:
-    def play(self): state["resumes"] += 1
+    def play(self):
+        state["resumes"] += 1
+        return channel
+original_unpause = pygame.mixer.music.unpause
+def unpause():
+    assert channel.busy and state["resumes"] == 1, "Music and resume sound did not start together"
+    state["unpauses"] += 1
+    original_unpause()
+pygame.mixer.music.unpause = unpause
+class Keys:
+    def __getitem__(self, key): return state["held"] and key == pygame.K_RIGHT
+pygame.key.get_pressed = lambda: Keys()
+class Move:
+    def play(self): state["moves"] += 1
 def launch(*args, **kwargs):
     assert kwargs["env"]["SLABZERO_LAUNCHER_PARENT"] == "1"
+    inspect.currentframe().f_back.f_globals["hover_start_time"] = -1000000
     state["launched"] = True
     return SimpleNamespace(returncode=0)
 subprocess.run = launch
@@ -463,15 +482,56 @@ def events(*args, **kwargs):
         return result
     if state["step"] == 0 and g["icon_hitboxes"]:
         g["resume_sfx"] = Resume()
+        g["move_sfx"] = Move()
+        original_warp = g["play_warp"]
+        original_record = g["record_app_launch"]
+        original_hud = g["update_hud_stats"]
+        original_aero_draw = g["aero"].draw
+        def warp(screen, entering, **kwargs):
+            state["warps"].append("in" if entering else "out")
+            if entering:
+                assert state["black"] and state["hud_ready"] and state["resumes"] == state["unpauses"] == 1
+                assert any(screen.get_at((x, 240))[:3] != (0, 0, 0) for x in (100, 266, 400))
+            return original_warp(screen, entering, **kwargs)
+        def hud():
+            if state["launched"]:
+                assert g["screen"].get_at((400, 240))[:3] == (0, 0, 0)
+                state["hud_ready"] = True
+            return original_hud()
+        def aero_draw(*args, **kwargs):
+            locked = state["launched"] and not g["home_warp_pending"] and pygame.time.get_ticks() < g["input_lockout_until"]
+            before = g["aero"].bubbles[0]["y"]
+            result = original_aero_draw(*args, **kwargs)
+            if locked:
+                assert g["aero"].bubbles[0]["y"] != before
+                state["lockout_frames"] += 1
+            return result
+        def record(*args):
+            assert g["screen"].get_at((400, 240))[:3] == (0, 0, 0)
+            assert state["resumes"] == 0
+            state["black"] = True
+            return original_record(*args)
+        g["play_warp"] = warp
+        g["record_app_launch"] = record
+        g["update_hud_stats"] = hud
+        g["aero"].draw = aero_draw
         state["step"] = 1
         result.append(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(266, 240)))
     elif state["step"] == 1 and g["modal_view"] == "menu":
         state["step"] = 2
         result.append(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(400, 202)))
-    elif state["step"] == 2 and state["launched"] and g["input_lockout_until"] and (
-            pygame.time.get_ticks() >= g["input_lockout_until"]):
+    elif state["step"] == 2 and state["launched"] and g["input_lockout_until"]:
         assert state["resumes"] == 1, state
+        assert not g["bgm_paused"] and state["unpauses"] == 1, state
+        assert g["hover_start_time"] > 0 and not g["preview_tried"]
+        state["held"] = True
+        result.append(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RIGHT))
         state["step"] = 3
+    elif state["step"] == 3 and not g["bgm_paused"] and pygame.time.get_ticks() >= g["input_lockout_until"]:
+        assert state["unpauses"] == 1 and channel.busy and state["warps"] == ["out", "in"], state
+        assert state["lockout_frames"] > 0 and state["moves"] == 0, state
+        state["held"] = False
+        state["step"] = 4
         result.append(pygame.event.Event(pygame.QUIT))
     return result
 pygame.event.get = events
@@ -479,7 +539,7 @@ try:
     runpy.run_path(os.path.join(sys.argv[1], "launcher.py"), run_name="__main__")
 except SystemExit as error:
     if error.code not in (0, None): raise
-assert state["step"] == 3, state
+assert state["step"] == 4, state
 """
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -488,11 +548,77 @@ assert state["step"] == 3, state
             app = root / "content" / "System" / "example"
             app.mkdir(parents=True)
             (app / "app.json").write_text(json.dumps({"name": "Example", "exec": "example"}))
+            sfx = root / "assets" / "sfx"
+            sfx.mkdir(parents=True)
+            with wave.open(str(sfx / "bgm.wav"), "wb") as sound:
+                sound.setparams((1, 2, 44100, 0, "NONE", "not compressed"))
+                sound.writeframes(b"\0\0" * 4410)
             for mode in ("desktop", "compositor"):
                 with self.subTest(mode=mode):
                     result = subprocess.run([sys.executable, "-B", "-c", driver, str(root), mode],
                                             cwd=root, capture_output=True, text=True, timeout=15)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_compositor_game_exit_starts_music_with_resume_sound(self):
+        driver = r"""
+import inspect, os, pygame, runpy, sys
+from types import SimpleNamespace
+os.environ.update(SLABZERO_COMPOSITOR="1", SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
+sys.path.insert(0, sys.argv[1])
+state = {"checked": False, "unpaused": 0, "warps": []}
+class Channel:
+    busy = True
+    def get_busy(self): return self.busy
+channel = Channel()
+class Resume:
+    def play(self): return channel
+def unpause():
+    assert channel.busy
+    state["unpaused"] += 1
+pygame.mixer.music.unpause = unpause
+original_events = pygame.event.get
+def events(*args, **kwargs):
+    result = original_events(*args, **kwargs)
+    frame = inspect.currentframe().f_back
+    g = frame.f_globals
+    if frame.f_code.co_name == "<module>" and g.get("running") and g.get("icon_hitboxes") and not state["checked"]:
+        g["bgm_started"], g["bgm_paused"] = True, True
+        g["resume_sfx"] = Resume()
+        g["compositor_launcher_command"] = lambda *args: None
+        g["compositor_update_audio"] = lambda **kwargs: None
+        g["record_app_launch"] = lambda *args: None
+        g["rescan_categories"] = lambda: None
+        g["play_warp"] = lambda screen, entering: state["warps"].append(entering)
+        session = SimpleNamespace(process=SimpleNamespace(poll=lambda: 0),
+                                  item={"dir": sys.argv[1], "name": "Game"}, elapsed=lambda: 1)
+        g["compositor_games"] = {"game": session}
+        g["compositor_active"], g["compositor_view"] = "game", "game"
+        g["compositor_poll_games"]()
+        assert g["compositor_view"] == "home" and g["bgm_paused"] and g["home_warp_pending"]
+        assert g["screen"].get_at((400, 240))[:3] == (0, 0, 0)
+        g["present_home_frame"]()
+        assert g["compositor_view"] == "home" and not g["bgm_paused"]
+        assert channel.busy and state["unpaused"] == 1 and state["warps"] == [True]
+        state["checked"] = True
+        result.append(pygame.event.Event(pygame.QUIT))
+    return result
+pygame.event.get = events
+try:
+    runpy.run_path(os.path.join(sys.argv[1], "launcher.py"), run_name="__main__")
+except SystemExit as error:
+    if error.code not in (0, None): raise
+assert state["checked"]
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            shutil.copyfile(ROOT / "src" / "launcher.py", root / "launcher.py")
+            shutil.copytree(ROOT / "helpers", root / "helpers", ignore=shutil.ignore_patterns("__pycache__"))
+            app = root / "content" / "Games" / "example"
+            app.mkdir(parents=True)
+            (app / "app.json").write_text(json.dumps({"name": "Example", "exec": "example"}))
+            result = subprocess.run([sys.executable, "-B", "-c", driver, str(root)],
+                                    cwd=root, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_row_labels_draw_above_overlapping_icons(self):
         driver = r"""
@@ -701,7 +827,7 @@ from helpers import menu_sounds
 if mode == "first_boot":
     from helpers import cpu_profiles
     cpu_profiles.is_radxa = lambda: True
-state = {"events": [], "step": 0}
+state = {"events": [], "step": 0, "warp_frames": 0}
 def record(name):
     state["events"].append((name, pygame.time.get_ticks()))
 class Effect:
@@ -724,7 +850,11 @@ pygame.mixer.music = Music()
 original_flip = pygame.display.flip
 def flip():
     frame = inspect.currentframe().f_back
-    if frame.f_code.co_name == "<module>" and frame.f_globals.get("running"):
+    if frame.f_code.co_name == "play_warp" and frame.f_locals.get("entering"):
+        state["warp_frames"] += 1
+        if not any(name == "home" for name, _ in state["events"]):
+            record("home")
+    elif frame.f_code.co_name == "<module>" and frame.f_globals.get("running"):
         if not any(name == "home" for name, _ in state["events"]):
             record("home")
     return original_flip()
@@ -762,6 +892,7 @@ if mode in ("startup_quit", "first_boot"):
     assert names == ["superstartup" if mode == "first_boot" else "startup", "quit"], names
 else:
     assert names.count("home") == 1, names
+    assert state["warp_frames"] > 1, state
     if mode == "no_audio":
         assert "music" not in names
     else:
@@ -1109,6 +1240,7 @@ assert state["done"]
 
     def test_preview_background_is_rendered_behind_carousel(self):
         driver = r"""
+import inspect
 import os
 import pygame
 import runpy
@@ -1125,7 +1257,9 @@ def draw_background(self, surface, center, now):
 VisualPreview.draw = draw_background
 flip = pygame.display.flip
 def capture():
-    if state["drawn"] and not state["captured"]:
+    caller = inspect.currentframe().f_back
+    warping = caller.f_code.co_name == "play_warp" and caller.f_locals["progress"] < 1
+    if state["drawn"] and not state["captured"] and not warping:
         screen = pygame.display.get_surface()
         assert screen.get_at((10, 120))[:3] == (245, 0, 0)
         assert screen.get_at((266, 240))[:3] != (245, 0, 0)
@@ -1671,7 +1805,7 @@ def events(*args, **kwargs):
         state["resume_before_home"] = state["sounds"]["resume"]
         state["select_before_home"] = state["sounds"]["select"]
         event = pygame.event.Event(pygame.JOYBUTTONDOWN, instance_id=42, button=1)
-    elif step == 21 and view == "home" and g["compositor_games"]:
+    elif step == 21 and view == "home" and g["compositor_games"] and not g["home_warp_pending"]:
         assert state["music_restarts"] == 1
         assert state["sounds"]["resume"] == state["resume_before_home"] + (sys.argv[2] != "silent")
         assert state["sounds"]["select"] == state["select_before_home"]
@@ -1709,7 +1843,7 @@ def events(*args, **kwargs):
         state["resume_before_close"] = state["sounds"]["resume"]
         state["select_before_close"] = state["sounds"]["select"]
         event = pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=g["compositor_option_rects"]()[2].center)
-    elif step == 35 and view == "home" and not g["compositor_games"]:
+    elif step == 35 and view == "home" and not g["compositor_games"] and not g["home_warp_pending"]:
         assert state["music_restarts"] == 2
         assert state["sounds"]["resume"] == state["resume_before_close"] + (sys.argv[2] != "silent")
         assert state["sounds"]["select"] == state["select_before_close"]
@@ -2190,12 +2324,19 @@ assert any("width 800 height 480" in cmd for cmd in state["commands"]), state
 import inspect, json, os, runpy, sys, pygame
 os.environ.update(SLABZERO_DESKTOP="1", SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
 sys.path.insert(0, sys.argv[1])
-from helpers import cpu_profiles, battery_monitor
+from helpers import cpu_profiles, battery_monitor, warp_transition
 cpu_profiles.is_radxa = lambda: True
 battery_monitor.read_battery = lambda: None
 from src import setup_wizard
 setup_wizard.service.scan_wifi = lambda: ([], "Offline", "Unavailable", True)
-state = {"step": 0, "ticks": 0}
+state = {"step": 0, "ticks": 0, "home_warps": 0}
+original_warp = warp_transition.play_warp
+def warp(screen, entering, **kwargs):
+    if entering:
+        assert state["step"] == 6
+        state["home_warps"] += 1
+    return original_warp(screen, entering, **kwargs)
+warp_transition.play_warp = warp
 events = pygame.event.get
 def next_events():
     result = events()
@@ -2227,14 +2368,15 @@ def next_events():
             result.append(pygame.event.Event(pygame.KEYDOWN, key=key))
     elif state["step"] == 6 and g["system_config"].get("setup_completed"):
         assert g["categories"][g["cat_idx"]]["items"][g["item_indices"][g["cat_idx"]]]["name"] == "Example"
-        state["step"] = 7
-        result.append(pygame.event.Event(pygame.QUIT))
+        if state["home_warps"]:
+            state["step"] = 7
+            result.append(pygame.event.Event(pygame.QUIT))
     return result
 pygame.event.get = next_events
 try: runpy.run_path(os.path.join(sys.argv[1], "launcher.py"), run_name="__main__")
 except SystemExit as error:
     if error.code not in (0, None): raise
-assert state["step"] == 7, state
+assert state["step"] == 7 and state["home_warps"] == 1, state
 settings = json.load(open(os.path.join(sys.argv[1], "config", "settings_config.json")))
 assert settings["setup_completed"] and settings["default_app"].endswith("/example"), settings
 """

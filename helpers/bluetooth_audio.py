@@ -16,7 +16,8 @@ def command(*args, timeout=15):
                                 timeout=timeout, check=True)
     except (OSError, subprocess.SubprocessError) as error:
         raise RuntimeError(f"Bluetooth operation failed: {error}") from error
-    if "Failed" in result.stdout or "not available" in result.stdout.lower():
+    if ("failed" in result.stdout.lower() or "not available" in result.stdout.lower()
+            or "no default controller" in result.stdout.lower()):
         raise RuntimeError(result.stdout.strip())
     return result.stdout
 
