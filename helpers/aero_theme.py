@@ -21,6 +21,11 @@ def night_active(settings, now=None):
     return start <= current < end if start < end else current >= start or current < end
 
 
+def copy_frame_to_display(display_surface, frame):
+    display_surface.fill((0, 0, 0))
+    display_surface.blit(frame, frame.get_rect())
+
+
 class AeroBackground:
     def __init__(self, width=800, height=480):
         self.width = width
@@ -76,6 +81,7 @@ class AeroBackground:
                       for x in range(0, self.width + 1, 8)]
             pygame.draw.lines(self.wave_layer, theme_color("glass", 25 - offset * 5), False, points, 2)
         surface.blit(self.wave_layer, (0, 0))
+        screen_rect = pygame.Rect(0, 0, self.width, self.height)
 
         for bubble in self.bubbles:
             force = bubble["radius"] * 0.0036
@@ -95,7 +101,12 @@ class AeroBackground:
                 bubble["x"] = self.width + radius
             elif bubble["x"] - radius > self.width:
                 bubble["x"] = -radius
-            surface.blit(bubble["image"], (int(bubble["x"] - radius), int(bubble["y"] - radius)))
+            bubble_rect = bubble["image"].get_rect(
+                topleft=(int(bubble["x"] - radius), int(bubble["y"] - radius))
+            )
+            if not screen_rect.colliderect(bubble_rect):
+                continue
+            surface.blit(bubble["image"], bubble_rect)
 
         if charging and len(self.charging_bubbles) < 20 and random.random() < 0.12:
             self.charging_bubbles.append([random.randrange(self.width), self.height + 8,
@@ -106,6 +117,11 @@ class AeroBackground:
                 self.charging_bubbles.remove(bubble)
                 continue
             x, y, radius, _ = bubble
+            bubble_rect = pygame.Rect(
+                int(x - radius), int(y - radius), radius * 2 + 2, radius * 2 + 2
+            )
+            if not screen_rect.colliderect(bubble_rect):
+                continue
             pygame.draw.circle(surface, theme_color("charge_bubble"), (int(x), int(y)), radius, 1)
             pygame.draw.circle(surface, theme_color("charge_specular"), (int(x - radius / 3), int(y - radius / 3)), 1)
 
@@ -123,9 +139,13 @@ def draw_header(surface, title, title_font, hint, hint_font):
 
 def draw_glass_row(surface, rect, selected=False):
     rect = pygame.Rect(rect)
+    screen_rect = pygame.Rect(0, 0, min(800, surface.get_width()), min(480, surface.get_height()))
+    if not screen_rect.colliderect(rect):
+        return False
     panel = pygame.Surface(rect.size, pygame.SRCALPHA)
     color = theme_color("accent", 110) if selected else theme_color("surface_light", 130)
     border = theme_color("glass", 210) if selected else theme_color("border", 85)
     pygame.draw.rect(panel, color, panel.get_rect(), border_radius=18)
     pygame.draw.rect(panel, border, panel.get_rect(), width=1, border_radius=18)
     surface.blit(panel, rect)
+    return True

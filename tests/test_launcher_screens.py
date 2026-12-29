@@ -2108,7 +2108,7 @@ controller_support._button_mapping.cache_clear = lambda: None''',
                         self.assertEqual(observed["launches"], 1)
                         self.assertIn(key, state["favorites"])
                         self.assertIn("Favorites", observed["seen"])
-                        self.assertIn("Recent", observed["seen"])
+                        self.assertNotIn("Recent", observed["seen"])
                     else:
                         self.assertEqual(observed["launches"], 0)
                         self.assertNotIn(key, state["favorites"])

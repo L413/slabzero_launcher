@@ -3,6 +3,25 @@ import os
 import pygame
 
 
+def cached_icon_scale(item, dimensions):
+    cache = item.setdefault("_scaled_icons", {})
+    icon = cache.get(dimensions)
+    if icon is None:
+        icon = pygame.transform.smoothscale(item["icon"], dimensions)
+        cache[dimensions] = icon
+    return icon
+
+
+def draw_visible_icon(surface, icon, rect, alpha, screen_rect):
+    bounds = pygame.Rect(rect)
+    if not screen_rect.colliderect(bounds):
+        return False
+    if icon.get_alpha() != alpha:
+        icon.set_alpha(alpha)
+    surface.blit(icon, bounds)
+    return True
+
+
 class AppIconLoader:
     def __init__(self, fallback_path, sizes):
         self.fallback_path = fallback_path

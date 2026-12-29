@@ -18,8 +18,8 @@ from unittest.mock import MagicMock, patch
 
 import pygame
 
-from helpers.app_icons import AppIconLoader
-from helpers.aero_theme import AeroBackground, night_active
+from helpers.app_icons import AppIconLoader, cached_icon_scale, draw_visible_icon
+from helpers.aero_theme import AeroBackground, copy_frame_to_display, draw_glass_row, night_active
 from helpers.battery_monitor import DischargeEstimator, format_runtime, is_low_battery, read_battery
 from helpers.library_state import load_library_state, save_library_state
 from helpers.storage_stats import scan_storage
@@ -203,6 +203,39 @@ class WarpTransitionTests(unittest.TestCase):
 
 
 class AppIconTests(unittest.TestCase):
+    def test_offscreen_icon_skips_alpha_and_blit(self):
+        class RecordingIcon(pygame.Surface):
+            def __init__(self):
+                super().__init__((20, 20), pygame.SRCALPHA)
+                self.alpha_changes = 0
+
+            def set_alpha(self, value, flags=0):
+                self.alpha_changes += 1
+                return super().set_alpha(value, flags)
+
+        icon = RecordingIcon()
+        surface = pygame.Surface((800, 480))
+        viewport = pygame.Rect(0, 0, 800, 480)
+        self.assertFalse(draw_visible_icon(
+            surface, icon, pygame.Rect(-100, 100, 20, 20), 120, viewport
+        ))
+        self.assertEqual(icon.alpha_changes, 0)
+        self.assertTrue(draw_visible_icon(
+            surface, icon, pygame.Rect(100, 100, 20, 20), 120, viewport
+        ))
+        self.assertEqual(icon.alpha_changes, 1)
+
+    def test_scaled_icons_are_reused_for_unchanged_focus(self):
+        item = {"icon": pygame.Surface((72, 72), pygame.SRCALPHA)}
+        with patch.object(pygame.transform, "smoothscale",
+                          wraps=pygame.transform.smoothscale) as smoothscale:
+            first = cached_icon_scale(item, (52, 52))
+            second = cached_icon_scale(item, (52, 52))
+            smoothscale.assert_called_once_with(item["icon"], (52, 52))
+            self.assertIs(first, second)
+            cached_icon_scale(item, (120, 120))
+            self.assertEqual(smoothscale.call_count, 2)
+
     def test_custom_and_fallback_icons_are_fitted_and_cached(self):
         pygame.display.init()
         pygame.display.set_mode((1, 1))
@@ -278,6 +311,41 @@ class AppIconTests(unittest.TestCase):
 
 
 class AeroBackgroundTests(unittest.TestCase):
+    def test_display_copy_clears_outer_area_and_preserves_logical_frame(self):
+        frame = pygame.Surface((800, 480))
+        frame.fill((12, 34, 56))
+        display = pygame.Surface((1000, 600))
+        display.fill((255, 0, 255))
+        copy_frame_to_display(display, frame)
+        self.assertEqual(display.get_at((400, 240))[:3], (12, 34, 56))
+        self.assertEqual(display.get_at((900, 240))[:3], (0, 0, 0))
+        self.assertEqual(display.get_at((400, 550))[:3], (0, 0, 0))
+        self.assertEqual(
+            pygame.image.tobytes(display.subsurface(frame.get_rect()), "RGB"),
+            pygame.image.tobytes(frame, "RGB"),
+        )
+
+    def test_offscreen_charging_bubbles_are_not_drawn(self):
+        background = AeroBackground(800, 480)
+        background.bubbles = []
+        background.charging_bubbles = [[-20, 100, 5, 0], [100, 100, 5, 0]]
+        surface = pygame.Surface((800, 480))
+        with patch("helpers.aero_theme.random.random", return_value=1), \
+             patch.object(pygame.draw, "circle", wraps=pygame.draw.circle) as circle:
+            background.draw(surface, charging=True)
+        self.assertEqual(circle.call_count, 2)
+        self.assertEqual([call.args[2] for call in circle.call_args_list],
+                         [(100, 100), (98, 98)])
+
+    def test_glass_rows_cull_only_when_fully_outside_viewport(self):
+        surface = pygame.Surface((1000, 600))
+        surface.fill((10, 20, 30))
+        original = pygame.image.tobytes(surface, "RGB")
+        self.assertFalse(draw_glass_row(surface, (900, 20, 40, 40)))
+        self.assertEqual(pygame.image.tobytes(surface, "RGB"), original)
+        self.assertTrue(draw_glass_row(surface, (790, 20, 40, 40)))
+        self.assertNotEqual(surface.get_at((795, 30))[:3], (10, 20, 30))
+
     def test_mp4_without_pyav_falls_back_and_reports_error(self):
         errors = io.StringIO()
         with patch.dict(sys.modules, {"av": None}), redirect_stderr(errors):

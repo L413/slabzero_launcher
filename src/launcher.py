@@ -29,16 +29,16 @@ if should_start_compositor(IS_WSL, os.environ):
     os.execv(sys.executable, [sys.executable, os.path.join(BASE_DIR, "compositor_launcher.py")])
 
 import pygame
-from helpers.app_icons import AppIconLoader
+from helpers.app_icons import AppIconLoader, cached_icon_scale, draw_visible_icon
 from helpers.controller_support import button_for_event, refresh_joysticks, reload_button_preferences
-from helpers.aero_theme import AeroBackground, night_active
+from helpers.aero_theme import AeroBackground, copy_frame_to_display, night_active
 from helpers.cpu_profiles import apply_profile, is_radxa
 from helpers.battery_monitor import DischargeEstimator, format_runtime, is_low_battery, read_battery
 from helpers.library_state import load_library_state, save_library_state
 from helpers.menu_sounds import load_sfx, load_sfx_volumes, sound_paths
 from helpers.theme import color as theme_color
 from helpers.visual_preview import VisualPreview
-from helpers.warp_transition import play_warp
+from helpers.warp_transition import play_warp as transition_warp
 
 # ==============================================================================
 # CONFIGURATION & STATE
@@ -48,6 +48,7 @@ IS_EMBEDDED = IS_LINUX and not IS_WSL and not IS_COMPOSITOR and os.environ.get("
 
 SCREEN_WIDTH = 800
 SCREEN_HEIGHT = 480
+screen_rect = pygame.Rect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT)
 
 CONTENT_DIR = os.path.join(BASE_DIR, "content")
 SFX_DIR = os.path.join(BASE_DIR, "assets", "sfx")
@@ -224,11 +225,24 @@ if pygame.mixer.get_init():
     preview_channel = pygame.mixer.Channel(1)
 
 if IS_EMBEDDED:
-    screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.FULLSCREEN)
+    display_surface = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.FULLSCREEN)
     pygame.mouse.set_visible(False)
 else:
-    screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.RESIZABLE if IS_COMPOSITOR else 0)
+    display_surface = pygame.display.set_mode(
+        (SCREEN_WIDTH, SCREEN_HEIGHT), pygame.RESIZABLE if IS_COMPOSITOR else 0
+    )
     pygame.display.set_caption("Slab Zero - OS Environment")
+screen = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
+
+
+def prepare_frame():
+    copy_frame_to_display(display_surface, screen)
+
+
+def play_warp(screen, entering, center=None, duration_ms=260):
+    transition_warp(
+        screen, entering, center=center, duration_ms=duration_ms, presenter=prepare_frame
+    )
 
 clock = pygame.time.Clock()
 
@@ -357,6 +371,7 @@ def show_transition_screen(title, detail, duration_ms=1400, sound=None):
         draw_shadow_text(screen, detail, meta_font, center_x, 315, color=theme_color("text_muted"))
         pygame.draw.rect(screen, theme_color("surface_dark"), (center_x - 90, 365, 180, 4), border_radius=2)
         pygame.draw.rect(screen, theme_color("accent"), (center_x - 90, 365, int(180 * progress), 4), border_radius=2)
+        prepare_frame()
         pygame.display.flip()
         if progress >= 1.0:
             return True
@@ -711,6 +726,7 @@ def compositor_update_audio(force=False):
 def compositor_show_home(play_resume=False):
     global compositor_view, compositor_confirm_close, last_input_time, home_warp_pending, home_warp_resume_audio
     screen.fill((0, 0, 0))
+    prepare_frame()
     pygame.display.flip()
     if compositor_view == "game":
         compositor_launcher_command("scratchpad show")
@@ -1185,7 +1201,7 @@ def draw_app_modal(item, category, view, selection):
     pygame.draw.rect(panel, theme_color("surface_light", 30), (2, 2, 346, 74), border_radius=22)
     pygame.draw.rect(panel, theme_color("border", 145), panel.get_rect(), width=1, border_radius=24)
     screen.blit(panel, (225, 95))
-    screen.blit(pygame.transform.smoothscale(item["icon"], (52, 52)), (246, 112))
+    screen.blit(cached_icon_scale(item, (52, 52)), (246, 112))
     draw_shadow_text(screen, fit_text(item["name"], title_font, 235),
                      title_font, 313, 116, align="left")
     draw_shadow_text(screen, fit_text(item["author"], meta_font, 235),
@@ -1253,6 +1269,7 @@ def present_home_frame():
         home_warp_resume_audio = False
         play_warp(screen, entering=True)
     else:
+        prepare_frame()
         pygame.display.flip()
 
 # ==============================================================================
@@ -1391,6 +1408,7 @@ while running:
             if home_warp_pending:
                 present_home_frame()
             else:
+                prepare_frame()
                 pygame.display.flip()
         continue
     if IS_COMPOSITOR and compositor_view != "home" and not critical_warning:
@@ -1402,6 +1420,7 @@ while running:
             compositor_failure(error)
         if compositor_view == "overlay" and compositor_active in compositor_games:
             draw_compositor_overlay()
+            prepare_frame()
             pygame.display.flip()
         continue
     for event in events:
@@ -1731,12 +1750,17 @@ while running:
                 finally:
                     pygame.display.init()
                     if IS_EMBEDDED:
-                        screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.FULLSCREEN)
+                        display_surface = pygame.display.set_mode(
+                            (SCREEN_WIDTH, SCREEN_HEIGHT), pygame.FULLSCREEN
+                        )
                         pygame.mouse.set_visible(False)
                     else:
-                        screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.RESIZABLE if IS_COMPOSITOR else 0)
+                        display_surface = pygame.display.set_mode(
+                            (SCREEN_WIDTH, SCREEN_HEIGHT), pygame.RESIZABLE if IS_COMPOSITOR else 0
+                        )
                     pygame.display.set_caption("Slab Zero - OS Environment")
                     screen.fill((0, 0, 0))
+                    prepare_frame()
                     pygame.display.flip()
 
                     # Record Session Playtime & Launches (Feature 15)
@@ -1803,6 +1827,7 @@ while running:
     if is_blanked:
         visual_preview.update(None, current_time)
         screen.fill(theme_color("text_on_accent"))
+        prepare_frame()
         pygame.display.flip()
         continue
 
@@ -1825,6 +1850,7 @@ while running:
             else:
                 screensaver_snapshot = None
 
+        prepare_frame()
         pygame.display.flip()
         continue
 
@@ -1871,14 +1897,13 @@ while running:
                 continue 
 
             x_pos = int(center_x + (i_i * SPACING_X) - row_scroll_x[c_i])
-            if x_pos < -100 or x_pos > SCREEN_WIDTH + 100:
+            icon_rect = item["icon"].get_rect(center=(x_pos, y_pos))
+            tile = icon_rect.inflate(16, 16)
+            if not screen_rect.colliderect(tile):
                 continue
-            
+
             icon_alpha = 255 if is_current_cat else 120
-            item["icon"].set_alpha(icon_alpha)
-            tile = pygame.Rect(x_pos - ICON_SIZE // 2 - 8, y_pos - ICON_SIZE // 2 - 8,
-                               ICON_SIZE + 16, ICON_SIZE + 16)
-            screen.blit(item["icon"], (x_pos - ICON_SIZE // 2, y_pos - ICON_SIZE // 2))
+            draw_visible_icon(screen, item["icon"], icon_rect, icon_alpha, screen_rect)
             if IS_COMPOSITOR and app_key(item) in compositor_games:
                 draw_shadow_text(screen, "RUNNING", stats_font, x_pos, y_pos + 50,
                                  align="center", color=theme_color("accent_alt"))
@@ -1891,18 +1916,36 @@ while running:
 
         tile = pygame.Rect(x_pos - ACTIVE_ICON_SIZE // 2 - 8, y_pos - ACTIVE_ICON_SIZE // 2 - 8,
                            ACTIVE_ICON_SIZE + 16, ACTIVE_ICON_SIZE + 16)
-        screen.blit(active_glow, (x_pos - 100, y_pos - 100))
-        screen.blit(active_item["active_icon"], (x_pos - ACTIVE_ICON_SIZE // 2, y_pos - ACTIVE_ICON_SIZE // 2))
-        icon_hitboxes.append((tile, cat_idx, item_indices[cat_idx]))
-        
-        draw_shadow_text(screen, active_item["name"], title_font, x_pos, y_pos + 75, align="center")
-        draw_shadow_text(screen, active_item["author"], meta_font, x_pos, y_pos + 97, align="center", color=theme_color("text_muted"))
-        if IS_COMPOSITOR and app_key(active_item) in compositor_games:
-            draw_shadow_text(screen, "RUNNING", stats_font, x_pos, y_pos + 118,
-                             align="center", color=theme_color("accent_alt"))
+        active_rect = active_glow.get_rect(center=(x_pos, y_pos)).union(tile)
+        name_width = title_font.size(active_item["name"])[0]
+        author_width = meta_font.size(active_item["author"])[0]
+        active_rect.union_ip(pygame.Rect(
+            x_pos - name_width // 2, y_pos + 75, name_width, title_font.get_height()
+        ))
+        active_rect.union_ip(pygame.Rect(
+            x_pos - author_width // 2, y_pos + 97, author_width, meta_font.get_height()
+        ))
+        if screen_rect.colliderect(active_rect):
+            screen.blit(active_glow, active_glow.get_rect(center=(x_pos, y_pos)))
+            screen.blit(active_item["active_icon"],
+                        active_item["active_icon"].get_rect(center=(x_pos, y_pos)))
+            icon_hitboxes.append((tile, cat_idx, item_indices[cat_idx]))
+
+            draw_shadow_text(screen, active_item["name"], title_font, x_pos, y_pos + 75, align="center")
+            draw_shadow_text(screen, active_item["author"], meta_font, x_pos, y_pos + 97,
+                             align="center", color=theme_color("text_muted"))
+            if IS_COMPOSITOR and app_key(active_item) in compositor_games:
+                draw_shadow_text(screen, "RUNNING", stats_font, x_pos, y_pos + 118,
+                                 align="center", color=theme_color("accent_alt"))
 
     for c_i, category in enumerate(categories):
         y_pos = int(center_y + (c_i * SPACING_Y) - scroll_y)
+        label_width = cat_font.size(category["title"])[0]
+        label_rect = pygame.Rect(
+            center_x - 140 - label_width, y_pos, label_width, cat_font.get_height()
+        )
+        if not screen_rect.colliderect(label_rect):
+            continue
         alpha_val = 255 if c_i == cat_idx else 110
         draw_shadow_text(screen, category["title"], cat_font, center_x - 140, y_pos, align="right", alpha=alpha_val)
 
@@ -2009,6 +2052,7 @@ while running:
     elif startup_music_pending and running:
         play_warp(screen, entering=True)
     else:
+        prepare_frame()
         pygame.display.flip()
     if startup_music_pending and running:
         startup_music_pending = False
