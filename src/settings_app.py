@@ -26,6 +26,7 @@ import settings_services as service
 CATEGORIES = ("Wi-Fi", "Display", "Audio", "Moonlight", "Controller Test", "System & Power")
 RESTART_EXIT = 75
 SETUP_EXIT = 76
+INSTALL_EXIT = 77
 
 
 class SettingsApp:
@@ -123,13 +124,19 @@ class SettingsApp:
                 self.volume = result
             elif kind == "mute":
                 self.muted = result
-            elif kind == "update":
+            elif kind == "update_check":
                 if result:
-                    self.notify("Update applied; restarting launcher")
-                    self.exit_code = RESTART_EXIT
-                    self.running = False
+                    self.confirm = "install update"
+                    self.notify("Update available; confirm installation")
                 else:
                     self.notify("Already up to date")
+            elif kind == "update":
+                if result:
+                    self.notify("Update downloaded; running installer")
+                    self.exit_code = INSTALL_EXIT
+                    self.running = False
+                else:
+                    self.notify("Repository did not change; nothing to install")
             elif kind == "backup":
                 self.notify(f"Backup saved: {result.name}")
             elif kind == "cpu_profile":
@@ -393,12 +400,16 @@ class SettingsApp:
         action, self.confirm = self.confirm, None
         self.sounds.play("select")
         if action == "update":
+            self.submit("update_check", service.check_for_updates)
+        elif action == "install update":
             self.submit("update", service.update_repository)
         elif action == "reboot":
             self.sounds.play_wait("shutdown")
+            service.hide_terminal_console()
             self.submit("power", service.request_power, "reboot")
         elif action == "shutdown":
             self.sounds.play_wait("shutdown")
+            service.hide_terminal_console()
             self.submit("power", service.request_power, "shutdown")
 
     def action(self, action):
@@ -560,7 +571,8 @@ class SettingsApp:
             shade.fill(theme_color("text_on_accent", 185))
             self.screen.blit(shade, (0, 0))
             draw_glass_row(self.screen, (145, 165, 510, 150), True)
-            self.text(f'Confirm {self.confirm}?', 180, 193, 440, self.title_font)
+            title = "Install update now?" if self.confirm == "install update" else f"Confirm {self.confirm}?"
+            self.text(title, 180, 193, 440, self.title_font)
             self.text("A: confirm     B: cancel", 180, 250, 440, self.font)
         self.warp_presenter.present(self.screen)
 

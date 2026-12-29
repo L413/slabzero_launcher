@@ -570,6 +570,17 @@ def request_system_power(action):
         raise RuntimeError(result.stderr.strip() or "power command failed")
 
 
+def hide_terminal_console():
+    try:
+        descriptor = os.open("/dev/tty1", os.O_WRONLY | os.O_NOCTTY)
+    except OSError:
+        return
+    try:
+        os.write(descriptor, b"\033[2J\033[H\033[?25l")
+    finally:
+        os.close(descriptor)
+
+
 compositor_games = {}
 OVERLAY_BUTTON = 6
 compositor_active = None
@@ -1592,6 +1603,7 @@ while running:
                 select_sfx.play()
             pause_bgm()
             show_transition_screen("Shutting down", "Closing the launcher", sound=shutdown_sfx)
+            hide_terminal_console()
             try:
                 power_request = subprocess.Popen(["sudo", "-n", "/usr/bin/systemctl", "poweroff"],
                                                  stdout=subprocess.DEVNULL,
@@ -1723,6 +1735,7 @@ while running:
                     show_transition_screen("Goodbye", "Closing the launcher", sound=shutdown_sfx)
                 if target_name != "exit":
                     try:
+                        hide_terminal_console()
                         request_system_power(target_name)
                     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
                         library_notice = f"Power action failed: {error}"
@@ -1761,7 +1774,19 @@ while running:
                         home_warp_resume_audio = False
                     continue
 
-                pygame.display.quit()
+                preserve_display = (
+                    IS_COMPOSITOR and is_system and not is_gallery
+                    and bool(os.environ.get("SWAYSOCK"))
+                )
+                if preserve_display:
+                    try:
+                        compositor_launcher_command("move scratchpad")
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                        compositor_failure(error)
+                        preserve_display = False
+                        pygame.display.quit()
+                else:
+                    pygame.display.quit()
                 target_cwd = app_to_run["dir"] if app_to_run.get("dir") else BASE_DIR
 
                 launch_epoch = time.time()
@@ -1777,18 +1802,45 @@ while running:
                         os.execv(sys.executable, [sys.executable, os.path.join(BASE_DIR, "launcher.py")])
                     if is_system and target_name == "settings" and result.returncode == 76:
                         wizard_requested = True
+                    if is_system and target_name == "settings" and result.returncode == 77:
+                        if IS_COMPOSITOR:
+                            subprocess.run(
+                                [
+                                    "foot", "-T", "Slab Zero Update", "--",
+                                    "bash", "-c",
+                                    'cd "$1" && ./install.sh; status=$?; '
+                                    'printf "\\nInstaller exited with %s. Press Enter to return.\\n" "$status"; '
+                                    'read -r; exit "$status"',
+                                    "slabzero-update", BASE_DIR,
+                                ],
+                                check=False,
+                            )
+                        else:
+                            subprocess.run([os.path.join(BASE_DIR, "install.sh")], cwd=BASE_DIR,
+                                           check=False)
+                        os.execv(sys.executable, [sys.executable, os.path.join(BASE_DIR, "launcher.py")])
                 finally:
-                    pygame.display.init()
-                    if IS_EMBEDDED:
-                        display_surface = pygame.display.set_mode(
-                            (SCREEN_WIDTH, SCREEN_HEIGHT), pygame.FULLSCREEN
-                        )
-                        pygame.mouse.set_visible(False)
+                    if preserve_display:
+                        try:
+                            compositor_launcher_command(
+                                "move container to workspace current, floating enable, "
+                                "opacity 1, resize set width 800 height 480, "
+                                "move position 0 0, focus"
+                            )
+                        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                            compositor_failure(error)
                     else:
-                        display_surface = pygame.display.set_mode(
-                            (SCREEN_WIDTH, SCREEN_HEIGHT), pygame.RESIZABLE if IS_COMPOSITOR else 0
-                        )
-                    pygame.display.set_caption("Slab Zero - OS Environment")
+                        pygame.display.init()
+                        if IS_EMBEDDED:
+                            display_surface = pygame.display.set_mode(
+                                (SCREEN_WIDTH, SCREEN_HEIGHT), pygame.FULLSCREEN
+                            )
+                            pygame.mouse.set_visible(False)
+                        else:
+                            display_surface = pygame.display.set_mode(
+                                (SCREEN_WIDTH, SCREEN_HEIGHT), pygame.RESIZABLE if IS_COMPOSITOR else 0
+                            )
+                        pygame.display.set_caption("Slab Zero - OS Environment")
                     screen.fill((0, 0, 0))
                     prepare_frame()
                     pygame.display.flip()

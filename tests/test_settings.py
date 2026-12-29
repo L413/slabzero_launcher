@@ -274,6 +274,13 @@ class SettingsServicesTests(unittest.TestCase):
         with patch.object(service, "run", side_effect=["same", "", "same"]):
             self.assertFalse(service.update_repository())
 
+    def test_update_check_fetches_and_compares_upstream_without_pulling(self):
+        with patch.object(service, "run", side_effect=["", "old", "new"]) as run:
+            self.assertTrue(service.check_for_updates())
+        self.assertEqual(run.call_args_list[0].args[0],
+                         ["git", "-C", str(ROOT), "fetch", "--quiet", "origin"])
+        self.assertNotIn("pull", [call.args[0][3] for call in run.call_args_list if len(call.args[0]) > 3])
+
     def test_backup_includes_config_and_saves_without_following_symlinks(self):
         from zipfile import ZipFile
         with tempfile.TemporaryDirectory() as directory:
@@ -303,6 +310,19 @@ class SettingsServicesTests(unittest.TestCase):
 
 
 class SettingsUiTests(unittest.TestCase):
+    def test_update_requires_confirmation_before_running_installer_path(self):
+        app = settings_app.SettingsApp.__new__(settings_app.SettingsApp)
+        app.sounds = Mock()
+        app.submit = Mock()
+        app.confirm = "update"
+        app.confirm_action()
+        app.submit.assert_called_once_with("update_check", service.check_for_updates)
+
+        app.confirm = "install update"
+        app.submit.reset_mock()
+        app.confirm_action()
+        app.submit.assert_called_once_with("update", service.update_repository)
+
     def test_launcher_behavior_settings_persist_and_apply_autostart(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"

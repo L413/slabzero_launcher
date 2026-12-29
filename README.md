@@ -167,17 +167,20 @@ Theme colors for the launcher, overlays, background and Settings live in
 `helpers/theme.json`. Edit its named RGB/RGBA arrays and restart the launcher
 and Settings to apply changes. All named keys are required.
 
-Settings are stored in `config/settings_config.json`. Update checks run
-`git pull --ff-only`, then restart the launcher when a commit changes. Git refuses changes
-that would overwrite conflicting local files; commit or back up local changes
-before updating.
+Settings are stored in `config/settings_config.json`. Update checks fetch
+remote Git metadata first. When a change is available, Settings asks for
+confirmation, performs a fast-forward-only `git pull`, and opens a terminal to
+run `install.sh` so package and system configuration changes are applied.
+Git refuses changes that would overwrite conflicting local files; commit or
+back up local changes before updating.
 Generated Python caches, captured screenshots, uploads and config backups are
 ignored for new Git additions. Files already tracked remain tracked and can
 still cause update conflicts, including device-local settings and game state.
-Power actions require confirmation and noninteractive sudo authorization (or
-a configured sudo askpass helper); failures are displayed. Wi-Fi passwords
-are passed to `nmcli` as command arguments and may be visible to local users
-while connecting.
+Power actions require confirmation and the installer's scoped noninteractive
+sudo authorization; failures are displayed. The underlying console is cleared
+before poweroff or reboot to avoid exposing the terminal. Wi-Fi passwords are
+passed to `nmcli` as command arguments and may be visible to local users while
+connecting.
 
 ### Project layout
 
@@ -352,12 +355,13 @@ verify the overlay, I2C bus, wiring and supply on the board.
 System & Power also provides Backup Config, which saves configuration files
 and game save folders as a timestamped ZIP under `backups/`. Review and protect
 these archives: configuration and saves can contain private information.
-Check for Updates uses a fast-forward-only Git pull and restarts the launcher
-only when the repository's commit changes. In a Sway session the launcher is
-automatically restarted after a crash, with backoff; a clean exit ends Sway.
-The warning also interrupts launcher-managed Sway games and overlays. Standalone
-system apps launched synchronously outside the launcher are not monitored
-while their process owns the display.
+Check for Updates fetches first and asks before running a fast-forward-only Git
+pull and the installer. In a Sway session the launcher is automatically
+restarted after a crash, with backoff; a clean exit ends Sway unless the
+launcher relaunch setting is enabled. The warning also interrupts
+launcher-managed Sway games and overlays. Standalone system apps launched
+outside Sway are not monitored while their process owns the display; inside
+Sway, the launcher remains hidden behind system apps for a smooth handoff.
 
 This is an experimental 800x480 Sway session, not a universal desktop overlay:
 only games launched from this session can be managed. Games need a compatible

@@ -230,3 +230,21 @@ def update_repository():
     run(["git", "-C", str(ROOT), "pull", "--ff-only"], timeout=120)
     after = run(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
     return before != after
+
+
+def check_for_updates():
+    run(["git", "-C", str(ROOT), "fetch", "--quiet", "origin"], timeout=120)
+    local = run(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
+    upstream = run(["git", "-C", str(ROOT), "rev-parse", "@{upstream}"])
+    return local != upstream
+
+
+def hide_terminal_console():
+    try:
+        descriptor = os.open("/dev/tty1", os.O_WRONLY | os.O_NOCTTY)
+    except OSError:
+        return
+    try:
+        os.write(descriptor, b"\033[2J\033[H\033[?25l")
+    finally:
+        os.close(descriptor)
