@@ -206,6 +206,9 @@ class SettingsApp:
             self.submit(kind, function)
 
     def save(self, values):
+        if self.future_kind == "update":
+            self.notify("Please wait for the update before saving settings")
+            return False
         if self.settings is None:
             self.notify(f"Settings not saved: {self.settings_error}")
             return False

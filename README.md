@@ -158,8 +158,13 @@ service and sudoers rule are root-owned; editing the working checkout does not
 change the privileged source.
 
 After system installation succeeds, Settings fast-forwards the user checkout
-to the exact installed revision. Local conflicts or divergence are reported,
-not overwritten; a failed system install does not advance the user checkout.
+to the exact installed revision. Modified `config/settings_config.json` is
+backed up, temporarily stashed by itself, and restored with device values taking
+precedence over new defaults (including nested Moonlight settings). Backups are
+kept privately under `~/.local/state/slabzero/update-backups/`. Existing Git
+stashes and unrelated local edits are preserved. Staged settings changes,
+other local conflicts or divergence are reported, not discarded; a failed
+system install does not advance the user checkout.
 Package/system changes are not transactional and are not automatically rolled
 back on failure. Do not power off during an update. Logs are available over SSH
 with `sudo journalctl -u slabzero-update.service`; resolve the error and retry
@@ -356,11 +361,34 @@ run `install.sh` so package and system configuration changes are applied.
 With the optional protected updater enabled, it instead installs system
 changes through the fixed-upstream service and fast-forwards to that exact
 revision without opening a terminal or requesting a password.
-Git refuses changes that would overwrite conflicting local files; commit or
-back up local changes before updating.
+Device-local settings are preserved automatically during an update, and Settings
+does not save new options while the update is running. Git still refuses updates
+that would overwrite other conflicting local files; commit or back those up
+before updating.
 Generated Python caches, captured screenshots, uploads and config backups are
 ignored for new Git additions. Files already tracked remain tracked and can
-still cause update conflicts, including device-local settings and game state.
+still cause update conflicts, including game state; only the device settings
+file is automatically preserved by the updater. Base-install files remain tracked.
+
+If an older launcher is already blocked by local changes to
+`config/settings_config.json`, publish the updater fix first, then run this
+once over SSH from the device's launcher repository, without changing options
+in Settings at the same time:
+
+```sh
+git diff --quiet -- config/settings_config.json || (
+    git stash push -m "SlabZero settings backup" -- config/settings_config.json &&
+    git pull --ff-only --no-autostash &&
+    git restore --source='stash@{0}' --worktree -- config/settings_config.json
+)
+```
+
+This keeps the original settings in a Git stash and restores their contents
+without a three-way settings merge. Leave the stash as a recovery copy. If
+pull fails because of another file, keep the stash and restore settings with
+the final `git restore` command before resolving that separate conflict.
+Do not use `git reset --hard` to fix device-local settings.
+
 Power actions require confirmation and the installer's scoped noninteractive
 sudo authorization; failures are displayed. The underlying console is cleared
 before poweroff or reboot to avoid exposing the terminal. Wi-Fi passwords are

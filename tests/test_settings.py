@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -297,12 +298,12 @@ class SettingsServicesTests(unittest.TestCase):
 
     def test_update_uses_fast_forward_only(self):
         with patch.object(service, "device_updates_enabled", return_value=False), \
-             patch.object(service, "run", side_effect=["old", "", "new"]) as run:
+             patch.object(service, "run", side_effect=["old", "", "", "new"]) as run:
             self.assertTrue(service.update_repository())
-        self.assertEqual(run.call_args_list[1].args[0], ["git", "-C", str(ROOT), "pull", "--ff-only"])
-        self.assertEqual(run.call_args_list[1].kwargs["timeout"], 120)
+        self.assertEqual(run.call_args_list[2].args[0], ["git", "-C", str(ROOT), "pull", "--ff-only"])
+        self.assertEqual(run.call_args_list[2].kwargs["timeout"], 120)
         with patch.object(service, "device_updates_enabled", return_value=False), \
-             patch.object(service, "run", side_effect=["same", "", "same"]):
+             patch.object(service, "run", side_effect=["same", "", "", "same"]):
             self.assertFalse(service.update_repository())
 
     def test_update_check_fetches_and_compares_upstream_without_pulling(self):
@@ -320,15 +321,15 @@ class SettingsServicesTests(unittest.TestCase):
             with patch.object(service, "device_updates_enabled", return_value=True), \
                  patch.object(service, "DEVICE_UPDATE_REVISION", revision), \
                  patch.object(service, "DEVICE_USER_REVISION", Path(directory) / "user-applied"), \
-                 patch.object(service, "run", side_effect=["", "old", "", "", "a" * 40, ""]) as run:
+                 patch.object(service, "run", side_effect=["", "old", "", "", "", "a" * 40, ""]) as run:
                 self.assertTrue(service.update_repository())
             commands = [call.args[0] for call in run.call_args_list]
             self.assertEqual(commands[0],
                              ["sudo", "-n", "/usr/bin/systemctl", "start", "slabzero-update.service"])
-            self.assertEqual(commands[2][-2:],
+            self.assertEqual(commands[3][-2:],
                              ["https://github.com/L413/slabzero_launcher.git", "refs/heads/main"])
-            self.assertEqual(commands[3][-3:], ["merge", "--ff-only", "a" * 40])
-            self.assertEqual(commands[5], ["bash", str(ROOT / "install.sh"), "--user-session"])
+            self.assertEqual(commands[4][-3:], ["merge", "--ff-only", "a" * 40])
+            self.assertEqual(commands[6], ["bash", str(ROOT / "install.sh"), "--user-session"])
             self.assertEqual(len([command for command in commands if command[0] == "sudo"]), 1)
 
     def test_protected_update_failure_or_bad_revision_never_merges_local_code(self):
@@ -428,6 +429,103 @@ class SettingsServicesTests(unittest.TestCase):
             with ZipFile(archive) as output:
                 self.assertEqual(set(output.namelist()),
                                  {"config/settings.json", "content/Games/game/saves/save.dat"})
+
+    @unittest.skipUnless(shutil.which("git"), "requires Git")
+    def test_real_updates_preserve_settings_stashes_and_unrelated_changes(self):
+        for managed, blocked in ((True, False), (False, False), (True, True), (False, True)):
+            with self.subTest(managed=managed, blocked=blocked), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                                         "GIT_TERMINAL_PROMPT": "0"}):
+                root = Path(directory)
+                remote, checkout = root / "remote", root / "checkout"
+                def git(*args):
+                    return subprocess.run(["git", *map(str, args)], check=True, capture_output=True,
+                                          text=True).stdout.strip()
+                git("init", "--initial-branch=main", remote)
+                git("-C", remote, "config", "user.name", "Test")
+                git("-C", remote, "config", "user.email", "test@example.invalid")
+                (remote / "config").mkdir()
+                relative = "config/settings_config.json"
+                (remote / relative).write_text('{"brightness":80,"moonlight":{"host":""}}')
+                (remote / "app.txt").write_text("initial")
+                (remote / "notes.txt").write_text("initial notes")
+                git("-C", remote, "add", ".")
+                git("-C", remote, "commit", "-m", "initial")
+                git("clone", remote, checkout)
+                initial = git("-C", checkout, "rev-parse", "HEAD")
+                (checkout / "notes.txt").write_text("previous stash")
+                git("-C", checkout, "stash", "push", "--", "notes.txt")
+                previous_stashes = git("-C", checkout, "stash", "list", "--format=%H")
+                (checkout / "notes.txt").write_text("keep local notes")
+                saved = {"brightness": 60, "idle_fps": 7, "launcher_fps": 37,
+                         "moonlight": {"host": "192.168.1.8"}}
+                (checkout / relative).write_text(json.dumps(saved))
+                defaults = {"brightness": 75, "idle_fps": 5, "launcher_fps": 30,
+                            "new_default": True, "moonlight": {"host": "", "bitrate": 20}}
+                (remote / relative).write_text(json.dumps(defaults))
+                (remote / "app.txt").write_text("updated")
+                git("-C", remote, "commit", "-am", "update")
+                installed = git("-C", remote, "rev-parse", "HEAD")
+                revision = root / "revision"
+                revision.write_text(installed)
+                if blocked:
+                    (checkout / "app.txt").write_text("keep local code")
+                original_run = service.run
+                def run(args, **kwargs):
+                    if args[0] in ("sudo", "bash"):
+                        if args[0] == "bash":
+                            self.assertEqual(json.loads((checkout / relative).read_text())["brightness"], 60)
+                        return ""
+                    return original_run(args, **kwargs)
+                with patch.object(service, "ROOT", checkout), \
+                     patch.object(service, "DEVICE_UPDATE_REPOSITORY", str(remote)), \
+                     patch.object(service, "DEVICE_UPDATE_REVISION", revision), \
+                     patch.object(service, "DEVICE_USER_REVISION", root / "state/applied"), \
+                     patch.object(service, "device_updates_enabled", return_value=managed), \
+                     patch.object(service, "run", side_effect=run):
+                    if blocked:
+                        with self.assertRaisesRegex(RuntimeError, "Device settings backup"):
+                            service.update_repository()
+                        self.assertEqual(git("-C", checkout, "rev-parse", "HEAD"), initial)
+                        self.assertEqual(json.loads((checkout / relative).read_text()), saved)
+                        self.assertEqual((checkout / "app.txt").read_text(), "keep local code")
+                    else:
+                        self.assertTrue(service.update_repository())
+                        restored = json.loads((checkout / relative).read_text())
+                        self.assertEqual((restored["brightness"], restored["idle_fps"],
+                                          restored["launcher_fps"]), (60, 7, 37))
+                        self.assertEqual(restored["moonlight"], {"host": "192.168.1.8", "bitrate": 20})
+                        self.assertTrue(restored["new_default"])
+                        self.assertEqual(git("-C", checkout, "rev-parse", "HEAD"), installed)
+                        self.assertEqual(json.loads(git("-C", checkout, "show", f"HEAD:{relative}")), defaults)
+                        git("-C", checkout, "add", relative)
+                        with self.assertRaisesRegex(RuntimeError, "staged"):
+                            service.update_repository()
+                        self.assertEqual(json.loads(git("-C", checkout, "show", f":{relative}")), restored)
+                    self.assertEqual((checkout / "notes.txt").read_text(), "keep local notes")
+                    self.assertEqual(git("-C", checkout, "stash", "list", "--format=%H"), previous_stashes)
+                    backups = list((root / "state/update-backups").glob("settings-*.json"))
+                    self.assertEqual(len(backups), 1)
+                    self.assertEqual(json.loads(backups[0].read_text()), saved)
+                    self.assertEqual(backups[0].stat().st_mode & 0o777, 0o600)
+                    if not managed and not blocked:
+                        git("-C", checkout, "restore", "--staged", "--", relative)
+                        original_settings = (checkout / relative).read_bytes()
+                        defaults["brightness"] = 25
+                        (remote / relative).write_text(json.dumps(defaults))
+                        git("-C", remote, "commit", "-am", "bootstrap update")
+                        recovery = subprocess.run(["bash", "-c", """
+git diff --quiet -- config/settings_config.json || (
+    git stash push -m "SlabZero settings backup" -- config/settings_config.json &&
+    git pull --ff-only --no-autostash &&
+    git restore --source='stash@{0}' --worktree -- config/settings_config.json
+)
+"""], cwd=checkout, capture_output=True, text=True)
+                        self.assertEqual(recovery.returncode, 0, recovery.stdout + recovery.stderr)
+                        self.assertEqual((checkout / relative).read_bytes(), original_settings)
+                        self.assertEqual(git("-C", checkout, "rev-parse", "HEAD"),
+                                         git("-C", remote, "rev-parse", "HEAD"))
+                        self.assertIn(previous_stashes, git("-C", checkout, "stash", "list", "--format=%H"))
 
     def test_keyboard_masks_and_edits(self):
         keyboard = OnScreenKeyboard("Password", secret=True)
@@ -577,6 +675,15 @@ class ConnectivityServicesTests(unittest.TestCase):
 
 
 class SettingsUiTests(unittest.TestCase):
+    def test_settings_are_not_saved_during_an_update(self):
+        app = settings_app.SettingsApp.__new__(settings_app.SettingsApp)
+        app.future_kind = "update"
+        app.notify = Mock()
+        with patch.object(settings_app, "save_settings") as save:
+            self.assertFalse(app.save({"brightness": 60}))
+        save.assert_not_called()
+        app.notify.assert_called_once_with("Please wait for the update before saving settings")
+
     def test_controller_adjusts_and_saves_launcher_frame_limits_with_caps(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"

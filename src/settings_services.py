@@ -1,4 +1,5 @@
 import json
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
@@ -6,7 +7,10 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+
+from helpers.settings_store import load_settings, save_settings
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -336,6 +340,70 @@ def device_updates_enabled():
     return DEVICE_UPDATE_UNIT.is_file()
 
 
+@contextmanager
+def _preserve_device_settings():
+    relative = "config/settings_config.json"
+    path = ROOT / relative
+    if not path.is_file() or not run(["git", "-C", str(ROOT), "status", "--porcelain", "--", relative]):
+        yield
+        return
+    if path.is_symlink():
+        raise RuntimeError("Cannot automatically update a symlinked settings file")
+    if run(["git", "-C", str(ROOT), "diff", "--cached", "--name-only", "--", relative]):
+        raise RuntimeError("Settings have staged changes; unstage them before updating")
+    contents = path.read_bytes()
+    saved = json.loads(contents)
+    load_settings(path)
+    destination = DEVICE_USER_REVISION.parent / "update-backups"
+    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("wb", dir=destination, prefix="settings-", suffix=".json",
+                                     delete=False) as file:
+        file.write(contents)
+        backup = Path(file.name)
+    previous = run(["git", "-C", str(ROOT), "stash", "list", "--format=%H"]).splitlines()
+    stash = None
+    completed = False
+    try:
+        run(["git", "-C", str(ROOT), "stash", "push", "--include-untracked",
+             "--message", "SlabZero device settings", "--", relative], timeout=30)
+        entries = run(["git", "-C", str(ROOT), "stash", "list", "--format=%H"]).splitlines()
+        if not entries or (previous and entries[0] == previous[0]):
+            raise RuntimeError("Git did not create a settings stash")
+        stash = entries[0]
+        yield
+        completed = True
+    except (OSError, ValueError, RuntimeError) as error:
+        raise RuntimeError(f"{error}\nDevice settings backup: {backup}") from error
+    finally:
+        try:
+            updated = saved
+            if completed:
+                updated = json.loads(path.read_bytes()) if path.exists() else {}
+                if not isinstance(updated, dict):
+                    raise ValueError("Updated settings must be a JSON object")
+                moonlight = {**updated.get("moonlight", {}), **saved.get("moonlight", {})}
+                updated.update(saved)
+                updated["moonlight"] = moonlight
+            save_settings(updated, path)
+        except (OSError, ValueError, TypeError) as error:
+            try:
+                save_settings(saved, path)
+            except (OSError, ValueError) as restore_error:
+                raise RuntimeError(f"Cannot restore device settings; backup: {backup}: {restore_error}") from restore_error
+            raise RuntimeError(f"Original settings restored, but updated defaults could not be merged; "
+                               f"backup: {backup}: {error}") from error
+        if stash is not None:
+            try:
+                entries = run(["git", "-C", str(ROOT), "stash", "list", "--format=%H"]).splitlines()
+                if entries and entries[0] == stash:
+                    run(["git", "-C", str(ROOT), "stash", "drop", "stash@{0}"])
+                else:
+                    print(f"Settings restored; retaining stash {stash} because the stash list changed", file=sys.stderr)
+            except RuntimeError as error:
+                raise RuntimeError(f"Settings restored, but stash cleanup failed; backup: {backup}: {error}") from error
+        print(f"Device settings preserved; backup: {backup}", file=sys.stderr)
+
+
 def update_repository():
     managed = device_updates_enabled()
     if managed:
@@ -350,16 +418,17 @@ def update_repository():
         if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", revision):
             raise RuntimeError("The installed device revision is invalid")
     before = run(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
-    if managed:
-        run(["git", "-C", str(ROOT), "fetch", "--quiet",
-             DEVICE_UPDATE_REPOSITORY, "refs/heads/main"], timeout=120)
-        run(["git", "-C", str(ROOT), "merge", "--ff-only", revision], timeout=120)
-    else:
-        run(["git", "-C", str(ROOT), "pull", "--ff-only"], timeout=120)
-    after = run(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
-    if managed:
-        if after != revision:
+    with _preserve_device_settings():
+        if managed:
+            run(["git", "-C", str(ROOT), "fetch", "--quiet",
+                 DEVICE_UPDATE_REPOSITORY, "refs/heads/main"], timeout=120)
+            run(["git", "-C", str(ROOT), "merge", "--ff-only", revision], timeout=120)
+        else:
+            run(["git", "-C", str(ROOT), "pull", "--ff-only"], timeout=120)
+        after = run(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
+        if managed and after != revision:
             raise RuntimeError("Local checkout does not match the installed revision; local commits were not overwritten")
+    if managed:
         run(["bash", str(ROOT / "install.sh"), "--user-session"], timeout=30)
         DEVICE_USER_REVISION.parent.mkdir(parents=True, exist_ok=True)
         DEVICE_USER_REVISION.write_text(revision + "\n", encoding="ascii")
