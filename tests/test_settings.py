@@ -30,6 +30,19 @@ from osk import OnScreenKeyboard
 
 
 class SettingsServicesTests(unittest.TestCase):
+    def test_launcher_autostart_block_is_enabled_and_removed_safely(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / ".bash_profile"
+            profile.write_text('export EXAMPLE=1\n', encoding="utf-8")
+            self.assertTrue(service.set_launcher_autostart(True, profile))
+            enabled = profile.read_text(encoding="utf-8")
+            self.assertIn(service.AUTOSTART_BEGIN, enabled)
+            self.assertIn("exec sway", enabled)
+            self.assertFalse(service.set_launcher_autostart(True, profile))
+            self.assertTrue(service.set_launcher_autostart(False, profile))
+            self.assertEqual(profile.read_text(encoding="utf-8"), "export EXAMPLE=1\n")
+            self.assertFalse(service.set_launcher_autostart(False, profile))
+
     def test_minimal_system_command_failures_are_reported(self):
         with patch.object(service.subprocess, "run", side_effect=PermissionError("denied")):
             with self.assertRaisesRegex(RuntimeError, "nmcli could not be started"):
@@ -279,6 +292,28 @@ class SettingsServicesTests(unittest.TestCase):
 
 
 class SettingsUiTests(unittest.TestCase):
+    def test_launcher_behavior_settings_persist_and_apply_autostart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            with patch.object(service, "scan_wifi",
+                              return_value=([], "none", "none", False)), \
+                 patch.object(service, "set_launcher_autostart") as autostart, \
+                 patch.object(settings_app, "load_settings",
+                              side_effect=lambda: load_settings(path)), \
+                 patch.object(settings_app, "save_settings",
+                              side_effect=lambda values: save_settings(values, path)):
+                app = settings_app.SettingsApp()
+                try:
+                    app.category, app.panel = 5, True
+                    app.change("auto_start_launcher", 1)
+                    self.assertFalse(load_settings(path)["auto_start_launcher"])
+                    autostart.assert_called_once_with(False)
+                    app.change("relaunch_on_close", 1)
+                    self.assertTrue(load_settings(path)["relaunch_on_close"])
+                finally:
+                    app.worker.shutdown(wait=True, cancel_futures=True)
+                    pygame.quit()
+
     def test_launcher_started_settings_warps_in_once(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"

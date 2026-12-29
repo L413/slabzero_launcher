@@ -12,6 +12,7 @@ DEFAULTS = {
     "swap_ab": False,
     "night_mode": False, "night_start": "22:00", "night_end": "07:00", "critical_battery": 3,
     "cpu_profile": "Balanced",
+    "auto_start_launcher": True, "relaunch_on_close": False,
     "setup_completed": False, "default_app": "", "superstartup": False,
     "moonlight": {"host": "", "bitrate": 10, "fps": 60, "codec": "hevc"},
 }
@@ -34,6 +35,8 @@ def load_settings(path=SETTINGS_FILE):
     m = values["moonlight"]
     if (not isinstance(values["swap_ab"], bool)
             or not isinstance(values["night_mode"], bool)
+            or not isinstance(values["auto_start_launcher"], bool)
+            or not isinstance(values["relaunch_on_close"], bool)
             or any(not isinstance(values[key], str)
                    or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", values[key])
                    for key in ("night_start", "night_end"))

@@ -154,7 +154,20 @@ configure_session() {
     if [[ ! -e "$HOME/.bash_profile" ]]; then
         printf '%s\n' '[ ! -r "$HOME/.profile" ] || . "$HOME/.profile"' > "$HOME/.bash_profile"
     fi
-    if ! grep -Fxq '# BEGIN SLABZERO SWAY AUTOSTART' "$HOME/.bash_profile" 2>/dev/null; then
+    local auto_start
+    auto_start="$(python3 - "$ROOT/config/settings_config.json" <<'PY'
+import json
+import pathlib
+import sys
+
+try:
+    settings = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    settings = {}
+print("true" if settings.get("auto_start_launcher", True) else "false")
+PY
+)"
+    if [[ "$auto_start" == true ]] && ! grep -Fxq '# BEGIN SLABZERO SWAY AUTOSTART' "$HOME/.bash_profile" 2>/dev/null; then
         cat >> "$HOME/.bash_profile" <<'PROFILE'
 
 # BEGIN SLABZERO SWAY AUTOSTART
@@ -163,6 +176,10 @@ if [ -z "${WAYLAND_DISPLAY:-}" ] && [ "$(tty)" = "/dev/tty1" ]; then
 fi
 # END SLABZERO SWAY AUTOSTART
 PROFILE
+    elif [[ "$auto_start" != true ]]; then
+        sed -i \
+            '/^# BEGIN SLABZERO SWAY AUTOSTART$/,/^# END SLABZERO SWAY AUTOSTART$/d' \
+            "$HOME/.bash_profile"
     fi
     cat > "$WORK_DIR/autologin.conf" <<EOF
 [Service]

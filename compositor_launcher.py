@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from helpers.compositor import sway_tree
+from helpers.settings_store import load_settings
 
 
 ROOT = Path(__file__).resolve().parent
@@ -73,7 +74,12 @@ def run_launcher():
     while True:
         started = time.monotonic()
         result = subprocess.run([sys.executable, str(ROOT / "launcher.py")], cwd=ROOT, check=False)
-        if result.returncode == 0:
+        try:
+            relaunch_on_close = load_settings()["relaunch_on_close"]
+        except (OSError, ValueError) as error:
+            print(f"Cannot read relaunch setting: {error}", file=sys.stderr)
+            relaunch_on_close = False
+        if result.returncode == 0 and not relaunch_on_close:
             break
         if time.monotonic() - started >= 60:
             delay = 1

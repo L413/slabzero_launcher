@@ -12,11 +12,57 @@ ROOT = Path(__file__).resolve().parents[1]
 RESOLUTIONS = ("800x480", "1280x720", "1920x1080")
 ROTATIONS = ("normal", "90", "180", "270")
 SCALES = ("1.0", "1.25", "1.5", "2.0")
+AUTOSTART_BEGIN = "# BEGIN SLABZERO SWAY AUTOSTART"
+AUTOSTART_END = "# END SLABZERO SWAY AUTOSTART"
+AUTOSTART_BLOCK = f"""\
+{AUTOSTART_BEGIN}
+if [ -z "${{WAYLAND_DISPLAY:-}}" ] && [ "$(tty)" = "/dev/tty1" ]; then
+    exec sway
+fi
+{AUTOSTART_END}
+"""
 
 
 def is_wsl():
     return bool(os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP")
                 or "microsoft" in platform.release().lower())
+
+
+def set_launcher_autostart(enabled, path=None):
+    path = Path(path or Path.home() / ".bash_profile")
+    contents = path.read_text(encoding="utf-8") if path.exists() else ""
+    pattern = re.compile(
+        rf"(?ms)^{re.escape(AUTOSTART_BEGIN)}\n.*?^{re.escape(AUTOSTART_END)}\n?"
+    )
+    updated, matches = pattern.subn("", contents)
+    if enabled:
+        updated = updated.rstrip()
+        if updated:
+            updated += "\n\n"
+        updated += AUTOSTART_BLOCK
+    elif matches == 0:
+        return False
+    else:
+        updated = updated.rstrip()
+        if updated:
+            updated += "\n"
+    if updated == contents:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", dir=path.parent, encoding="utf-8", delete=False
+        ) as file:
+            temp = file.name
+            file.write(updated)
+        os.replace(temp, path)
+    except OSError as error:
+        raise RuntimeError(f"Cannot update launcher autostart: {error}") from error
+    finally:
+        if temp and os.path.exists(temp):
+            os.unlink(temp)
+    return True
 
 
 def run(args, timeout=15):

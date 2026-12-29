@@ -57,7 +57,11 @@ without a password. Other TTYs retain their normal login behavior. To disable
 this, remove `/etc/systemd/system/getty@tty1.service.d/autologin.conf` (or
 restore the backed-up override), then run `sudo systemctl daemon-reload`.
 Removing the marked SlabZero block from `~/.bash_profile` disables the
-automatic Sway start. The script does not restart the currently active getty.
+automatic Sway start. The Settings screen can enable or disable this autostart
+without a reinstall. It can also keep returning to the launcher after the
+launcher closes, while crash recovery remains enabled. These settings apply
+when the current launcher session exits or the device next logs in. The script
+does not restart the currently active getty.
 
 To opt into disabling the enabled `cups` and `ModemManager` services for
 future boots, run `./install.sh --optimize-boot`. This can disable printing

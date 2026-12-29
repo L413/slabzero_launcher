@@ -232,6 +232,10 @@ class SettingsApp:
         return [(f'Critical battery: {s["critical_battery"]}%' if s else "Critical battery: unavailable",
                  "critical_battery", None),
                 (f'Performance: {s["cpu_profile"]}' if s else "Performance: unavailable", "cpu_profile", None),
+                (f'Auto-start launcher: {"On" if s and s["auto_start_launcher"] else "Off"}',
+                 "auto_start_launcher", None),
+                (f'Return to launcher when closed: {"On" if s and s["relaunch_on_close"] else "Off"}',
+                 "relaunch_on_close", None),
                 (f'File Drop: {"On" if self.file_drop_state else "Off"}', "file_drop", None),
                 (f'Code: {self.file_drop_state["code"]}' if self.file_drop_state else "File Drop disabled",
                  "file_drop_info", None),
@@ -290,7 +294,7 @@ class SettingsApp:
         elif key in ("fps", "codec"):
             choices = (30, 60) if key == "fps" else ("hevc", "h264")
             m[key] = choices[(choices.index(m[key]) + direction) % len(choices)]
-        elif key in ("swap_ab", "night_mode"):
+        elif key in ("swap_ab", "night_mode", "auto_start_launcher", "relaunch_on_close"):
             values[key] = not values[key]
         elif key in ("night_start", "night_end"):
             hour, minute = map(int, values[key].split(":"))
@@ -307,6 +311,12 @@ class SettingsApp:
             values[key] = choices[(choices.index(values[key]) + direction) % len(choices)]
         else:
             return
+        if key == "auto_start_launcher":
+            try:
+                service.set_launcher_autostart(values[key])
+            except RuntimeError as error:
+                self.notify(str(error))
+                return
         if self.save(values):
             if key == "brightness":
                 paths = list(Path("/sys/class/backlight").glob("*"))
@@ -371,7 +381,8 @@ class SettingsApp:
                 self.running = False
         elif key == "test_pad":
             self.testing_controller = True
-        elif key in ("swap_ab", "fps", "codec", "night_mode"):
+        elif key in ("swap_ab", "fps", "codec", "night_mode",
+                     "auto_start_launcher", "relaunch_on_close"):
             self.change(key, 1)
         elif key == "backup":
             self.submit("backup", backup_config, ROOT)
@@ -445,7 +456,10 @@ class SettingsApp:
                 self.selected = (self.selected + (-1 if action == "up" else 1)) % len(rows)
                 self.sounds.play("move")
             elif action in ("left", "right"):
-                sound = "minor_select" if rows[self.selected][1] in ("cpu_profile", "night_mode", "swap_ab") else "move"
+                sound = "minor_select" if rows[self.selected][1] in (
+                    "cpu_profile", "night_mode", "swap_ab", "auto_start_launcher",
+                    "relaunch_on_close"
+                ) else "move"
                 self.sounds.play(sound)
                 self.change(rows[self.selected][1], -1 if action == "left" else 1)
             elif action == "select":

@@ -17,6 +17,18 @@ from helpers.compositor import (
 
 
 class CompositorTests(unittest.TestCase):
+    def test_watchdog_relaunches_clean_exit_when_enabled(self):
+        with patch("compositor_launcher.subprocess.run", side_effect=[
+                Mock(returncode=0), Mock(returncode=0)]) as run, \
+             patch("compositor_launcher.load_settings", side_effect=[
+                 {"relaunch_on_close": True}, {"relaunch_on_close": False}]), \
+             patch("compositor_launcher.time.sleep"), \
+             patch("compositor_launcher.socket.socket") as make_socket, \
+             patch.dict(os.environ, {"SWAYSOCK": "/tmp/test-sway"}):
+            self.assertEqual(run_launcher(), 0)
+        self.assertEqual(run.call_count, 2)
+        make_socket.return_value.__enter__.return_value.sendall.assert_called_once()
+
     def test_watchdog_restarts_crashes_and_honors_clean_exit(self):
         with patch("compositor_launcher.subprocess.run", side_effect=[
                 Mock(returncode=1), Mock(returncode=2), Mock(returncode=0)]) as run, \
