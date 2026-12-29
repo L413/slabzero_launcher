@@ -120,6 +120,17 @@ class SettingsServicesTests(unittest.TestCase):
                 self.assertEqual(events.mock_calls[:2], [call.sounds.play("select"),
                                                          call.sounds.play_wait("shutdown")])
                 self.assertEqual(events.mock_calls[2].args[0], "power")
+                self.assertEqual(events.mock_calls[2].args[1:], (
+                    service.request_power, action
+                ))
+
+    def test_power_requests_use_noninteractive_scoped_systemctl_commands(self):
+        for action, systemctl_action in (("reboot", "reboot"), ("shutdown", "poweroff")):
+            with self.subTest(action=action), patch.object(service, "run") as run:
+                service.request_power(action)
+                run.assert_called_once_with(
+                    ["sudo", "-n", "/usr/bin/systemctl", systemctl_action]
+                )
 
     def test_file_drop_authenticates_and_confines_uploads(self):
         with tempfile.TemporaryDirectory() as directory:

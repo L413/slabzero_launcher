@@ -550,6 +550,26 @@ system_actions = {
     "exit": "Exit",
 }
 
+
+def request_system_power(action):
+    systemctl_action = {
+        "restart": "reboot",
+        "reboot": "reboot",
+        "shut down": "poweroff",
+        "shutdown": "poweroff",
+    }.get(action)
+    if systemctl_action is None:
+        raise ValueError(f"Unsupported power action: {action}")
+    if os.environ.get("SDL_VIDEODRIVER") == "dummy":
+        return
+    result = subprocess.run(
+        ["sudo", "-n", "/usr/bin/systemctl", systemctl_action],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "power command failed")
+
+
 compositor_games = {}
 OVERLAY_BUTTON = 6
 compositor_active = None
@@ -1573,7 +1593,8 @@ while running:
             pause_bgm()
             show_transition_screen("Shutting down", "Closing the launcher", sound=shutdown_sfx)
             try:
-                power_request = subprocess.Popen(["systemctl", "poweroff"], stdout=subprocess.DEVNULL,
+                power_request = subprocess.Popen(["sudo", "-n", "/usr/bin/systemctl", "poweroff"],
+                                                 stdout=subprocess.DEVNULL,
                                                  stderr=subprocess.PIPE, text=True)
             except OSError as error:
                 library_notice = f"Shutdown failed: {error}"
@@ -1700,6 +1721,15 @@ while running:
                     show_transition_screen("Shutting down", "Closing the launcher", sound=shutdown_sfx)
                 else:
                     show_transition_screen("Goodbye", "Closing the launcher", sound=shutdown_sfx)
+                if target_name != "exit":
+                    try:
+                        request_system_power(target_name)
+                    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+                        library_notice = f"Power action failed: {error}"
+                        library_notice_until = pygame.time.get_ticks() + 7000
+                        print(library_notice, file=sys.stderr)
+                        start_bgm()
+                        continue
                 pygame.quit()
                 sys.exit(0)
 

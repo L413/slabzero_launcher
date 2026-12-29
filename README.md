@@ -26,6 +26,9 @@ user to the available `video`, `input`, `render`, `audio`, `netdev`, and `seat`
 groups. Group membership takes effect after a new login and grants device access;
 actual backlight, NetworkManager and governor permissions depend on the image.
 It backs up an existing Sway config and getty override before replacing them.
+It installs a sudoers rule allowing the login user to run only
+`systemctl poweroff` and `systemctl reboot` non-interactively; launcher
+shutdown and restart actions use this rule.
 Re-running the script preserves the autostart block and skips an already-built
 Moonlight version.
 

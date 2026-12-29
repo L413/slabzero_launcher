@@ -205,6 +205,13 @@ EOF
         group_list="$(IFS=,; echo "${groups[*]}")"
         sudo -A usermod -aG "$group_list" "$USER_NAME"
     fi
+    cat > "$WORK_DIR/slabzero-power" <<EOF
+$USER_NAME ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff, /usr/bin/systemctl reboot
+EOF
+    sudo -A visudo -cf "$WORK_DIR/slabzero-power"
+    sudo -A install -d -m 755 /etc/sudoers.d
+    sudo -A install -m 440 -o root -g root \
+        "$WORK_DIR/slabzero-power" /etc/sudoers.d/slabzero-power
 }
 
 configure_boot_optimization() {

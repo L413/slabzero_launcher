@@ -149,6 +149,7 @@ sudo() {
 configure_session
 configure_session
 cat "$WORK_DIR/autologin.conf"
+cat "$WORK_DIR/slabzero-power"
 '''
             result = subprocess.run(["bash", "-c", script, "test", str(ROOT / "install.sh"), str(work)],
                                     env=dict(os.environ, HOME=directory), capture_output=True, text=True)
@@ -163,6 +164,10 @@ cat "$WORK_DIR/autologin.conf"
             self.assertEqual((home / ".local/bin/slabzero-compositor").resolve(),
                              ROOT / "scripts/compositor.sh")
             self.assertIn(f"--autologin {pwd.getpwuid(os.getuid()).pw_name}", result.stdout)
+            self.assertIn(
+                "/usr/bin/systemctl poweroff, /usr/bin/systemctl reboot",
+                result.stdout,
+            )
 
     def test_launcher_starts_from_another_directory_and_loads_assets_and_apps(self):
         driver = r"""

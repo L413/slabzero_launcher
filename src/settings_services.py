@@ -177,6 +177,16 @@ def set_audio(volume=None, mute=None):
     raise RuntimeError("; ".join(errors))
 
 
+def request_power(action):
+    commands = {
+        "reboot": ["sudo", "-n", "/usr/bin/systemctl", "reboot"],
+        "shutdown": ["sudo", "-n", "/usr/bin/systemctl", "poweroff"],
+    }
+    if action not in commands:
+        raise ValueError(f"Unsupported power action: {action}")
+    run(commands[action])
+
+
 def read_audio():
     errors = []
     for command in (["amixer", "sget", "Master"], ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]):

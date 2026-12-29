@@ -396,10 +396,10 @@ class SettingsApp:
             self.submit("update", service.update_repository)
         elif action == "reboot":
             self.sounds.play_wait("shutdown")
-            self.submit("power", service.run, ["sudo", "-A", "reboot"])
+            self.submit("power", service.request_power, "reboot")
         elif action == "shutdown":
             self.sounds.play_wait("shutdown")
-            self.submit("power", service.run, ["sudo", "-A", "shutdown", "-h", "now"])
+            self.submit("power", service.request_power, "shutdown")
 
     def action(self, action):
         if self.testing_controller:
