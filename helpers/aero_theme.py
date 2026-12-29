@@ -55,6 +55,12 @@ class AeroBackground:
             pygame.draw.lines(static_waves, theme_color("glass", 25 - offset * 5), False, points, 2)
         self.background.blit(static_waves, (0, 0))
         self.wave_layer = pygame.Surface((width, height), pygame.SRCALPHA)
+        self.wave_points = [
+            [[(x, int(350 + offset * 14 + 24 * math.sin(x / 180 + offset * 0.6 - phase * math.tau / 180)))
+               for x in range(0, width + 1, 8)] for offset in range(3)]
+            for phase in range(180)
+        ]
+        self.last_draw = None
 
         self.bubbles = []
         self.charging_bubbles = []
@@ -73,12 +79,14 @@ class AeroBackground:
             })
 
     def draw(self, surface, delta_x=0, delta_y=0, charging=False, night=False):
+        now = pygame.time.get_ticks()
+        steps = min(6, max(0, (now - self.last_draw) * 60 / 1000)) if self.last_draw is not None else 1
+        self.last_draw = now
         surface.blit(self.night_background if night else self.base_background, (0, 0))
         self.wave_layer.fill(theme_color("transparent"))
-        phase = pygame.time.get_ticks() * 0.00065
+        phase = int(now * 0.00065 * 180 / math.tau) % 180
         for offset in range(3):
-            points = [(x, int(350 + offset * 14 + 24 * math.sin(x / 180 + offset * 0.6 - phase)))
-                      for x in range(0, self.width + 1, 8)]
+            points = self.wave_points[phase][offset]
             pygame.draw.lines(self.wave_layer, theme_color("glass", 25 - offset * 5), False, points, 2)
         surface.blit(self.wave_layer, (0, 0))
         screen_rect = pygame.Rect(0, 0, self.width, self.height)
@@ -87,10 +95,12 @@ class AeroBackground:
             force = bubble["radius"] * 0.0036
             bubble["vx"] -= delta_x * force
             bubble["vy"] -= delta_y * force
-            bubble["x"] += bubble["vx"]
-            bubble["y"] += bubble["vy"] - bubble["speed"]
-            bubble["vx"] *= 0.85
-            bubble["vy"] *= 0.85
+            decay = 0.85 ** steps
+            displacement = (1 - decay) / 0.15
+            bubble["x"] += bubble["vx"] * displacement
+            bubble["y"] += bubble["vy"] * displacement - bubble["speed"] * steps
+            bubble["vx"] *= decay
+            bubble["vy"] *= decay
             radius = bubble["radius"]
             if bubble["y"] + radius < 0:
                 bubble["y"] = self.height + radius
@@ -108,11 +118,11 @@ class AeroBackground:
                 continue
             surface.blit(bubble["image"], bubble_rect)
 
-        if charging and len(self.charging_bubbles) < 20 and random.random() < 0.12:
+        if charging and len(self.charging_bubbles) < 20 and random.random() < 1 - 0.88 ** steps:
             self.charging_bubbles.append([random.randrange(self.width), self.height + 8,
                                           random.randint(3, 7), random.uniform(0.7, 1.5)])
         for bubble in self.charging_bubbles[:]:
-            bubble[1] -= bubble[3]
+            bubble[1] -= bubble[3] * steps
             if bubble[1] < -bubble[2]:
                 self.charging_bubbles.remove(bubble)
                 continue

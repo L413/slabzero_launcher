@@ -14,6 +14,10 @@ ROTATIONS = ("normal", "90", "180", "270")
 SCALES = ("1.0", "1.25", "1.5", "2.0")
 AUTOSTART_BEGIN = "# BEGIN SLABZERO SWAY AUTOSTART"
 AUTOSTART_END = "# END SLABZERO SWAY AUTOSTART"
+DEVICE_UPDATE_UNIT = Path("/etc/systemd/system/slabzero-update.service")
+DEVICE_UPDATE_REVISION = Path("/var/lib/slabzero-updater/revision")
+DEVICE_USER_REVISION = Path.home() / ".local/state/slabzero/device-update-revision"
+DEVICE_UPDATE_REPOSITORY = "https://github.com/L413/slabzero_launcher.git"
 AUTOSTART_BLOCK = f"""\
 {AUTOSTART_BEGIN}
 if [ -z "${{WAYLAND_DISPLAY:-}}" ] && [ "$(tty)" = "/dev/tty1" ]; then
@@ -225,14 +229,51 @@ def system_info():
     return temp, ram, f"{disk.used / 2**30:.1f} / {disk.total / 2**30:.1f} GiB", platform.machine()
 
 
+def device_updates_enabled():
+    return DEVICE_UPDATE_UNIT.is_file()
+
+
 def update_repository():
+    managed = device_updates_enabled()
+    if managed:
+        try:
+            run(["sudo", "-n", "/usr/bin/systemctl", "start", "slabzero-update.service"], timeout=3700)
+        except RuntimeError as error:
+            raise RuntimeError(f"Device update failed; check journalctl -u slabzero-update.service: {error}") from error
+        try:
+            revision = DEVICE_UPDATE_REVISION.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError) as error:
+            raise RuntimeError(f"Cannot read the installed device revision: {error}") from error
+        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", revision):
+            raise RuntimeError("The installed device revision is invalid")
     before = run(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
-    run(["git", "-C", str(ROOT), "pull", "--ff-only"], timeout=120)
+    if managed:
+        run(["git", "-C", str(ROOT), "fetch", "--quiet",
+             DEVICE_UPDATE_REPOSITORY, "refs/heads/main"], timeout=120)
+        run(["git", "-C", str(ROOT), "merge", "--ff-only", revision], timeout=120)
+    else:
+        run(["git", "-C", str(ROOT), "pull", "--ff-only"], timeout=120)
     after = run(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
-    return before != after
+    if managed:
+        if after != revision:
+            raise RuntimeError("Local checkout does not match the installed revision; local commits were not overwritten")
+        run(["bash", str(ROOT / "install.sh"), "--user-session"], timeout=30)
+        DEVICE_USER_REVISION.parent.mkdir(parents=True, exist_ok=True)
+        DEVICE_USER_REVISION.write_text(revision + "\n", encoding="ascii")
+    return managed or before != after
 
 
 def check_for_updates():
+    if device_updates_enabled():
+        run(["git", "-C", str(ROOT), "fetch", "--quiet",
+             DEVICE_UPDATE_REPOSITORY, "refs/heads/main"], timeout=120)
+        local = run(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
+        upstream = run(["git", "-C", str(ROOT), "rev-parse", "FETCH_HEAD"])
+        try:
+            applied = DEVICE_USER_REVISION.read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            applied = None
+        return local != upstream or applied != upstream
     run(["git", "-C", str(ROOT), "fetch", "--quiet", "origin"], timeout=120)
     local = run(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
     upstream = run(["git", "-C", str(ROOT), "rev-parse", "@{upstream}"])

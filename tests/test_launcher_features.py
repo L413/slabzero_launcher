@@ -1,18 +1,14 @@
 import json
 import math
-import struct
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
 from contextlib import redirect_stderr
 from datetime import datetime
-from fractions import Fraction
 import io
 import importlib.util
 import os
 from pathlib import Path
 import sys
 import tempfile
-import time
-from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -24,7 +20,8 @@ from helpers.battery_monitor import DischargeEstimator, format_runtime, is_low_b
 from helpers.library_state import load_library_state, save_library_state
 from helpers.storage_stats import scan_storage
 from helpers.theme import color, load_theme
-from helpers.visual_preview import VideoAsset, VideoPreview, VisualPreview, decode_preview
+from helpers.render_cache import CachedFont
+from helpers.visual_preview import VisualPreview, load_preview_image, preview_paths
 from helpers import warp_transition
 from helpers.warp_transition import WarpPresenter, draw_warp, play_warp
 
@@ -311,6 +308,36 @@ class AppIconTests(unittest.TestCase):
 
 
 class AeroBackgroundTests(unittest.TestCase):
+    def test_text_cache_reuses_render_and_measurements_without_losing_alpha(self):
+        pygame.font.init()
+        font = MagicMock(wraps=pygame.font.Font(None, 20))
+        cached = CachedFont(font)
+        first = cached.render("Label", True, (255, 255, 255))
+        first.set_alpha(110)
+        self.assertIs(cached.render("Label", True, (255, 255, 255)), first)
+        first.set_alpha(255)
+        self.assertEqual(first.get_alpha(), 255)
+        self.assertEqual(cached.size("Label"), cached.size("Label"))
+        self.assertEqual(font.render.call_count, 1)
+        self.assertEqual(font.size.call_count, 1)
+
+    def test_background_motion_matches_elapsed_time_at_idle_and_active_rates(self):
+        positions = []
+        for interval in (1000 / 60, 1000 / 15):
+            background = AeroBackground(800, 480)
+            bubble = background.bubbles[0]
+            bubble.update(x=300, y=300, speed=0.5, vx=0, vy=0)
+            background.bubbles = [bubble]
+            surface = pygame.Surface((800, 480))
+            background.last_draw = 0
+            with patch("helpers.aero_theme.math.sin", side_effect=AssertionError("Wave points recomputed")):
+                for index in range(1, round(1000 / interval) + 1):
+                    with patch("helpers.aero_theme.pygame.time.get_ticks", return_value=round(index * interval)):
+                        background.draw(surface)
+            positions.append(bubble["y"])
+        self.assertAlmostEqual(positions[0], positions[1], delta=0.1)
+        self.assertAlmostEqual(positions[0], 270, delta=0.1)
+
     def test_display_copy_clears_outer_area_and_preserves_logical_frame(self):
         frame = pygame.Surface((800, 480))
         frame.fill((12, 34, 56))
@@ -346,29 +373,6 @@ class AeroBackgroundTests(unittest.TestCase):
         self.assertTrue(draw_glass_row(surface, (790, 20, 40, 40)))
         self.assertNotEqual(surface.get_at((795, 30))[:3], (10, 20, 30))
 
-    def test_mp4_without_pyav_falls_back_and_reports_error(self):
-        errors = io.StringIO()
-        with patch.dict(sys.modules, {"av": None}), redirect_stderr(errors):
-            video = VideoPreview(Path("preview.mp4"), 32)
-            video.thread.join(timeout=3)
-        self.assertFalse(video.thread.is_alive())
-        self.assertTrue(video.failed.is_set())
-        self.assertIsNone(video.take_frame())
-        self.assertIn("python3-av", errors.getvalue())
-
-    def test_mp4_with_unsupported_codec_falls_back_and_reports_error(self):
-        container = MagicMock()
-        container.__enter__.return_value.streams.video = [SimpleNamespace(codec_context=None)]
-        fake_av = SimpleNamespace(open=lambda _path: container)
-        errors = io.StringIO()
-        with patch.dict(sys.modules, {"av": fake_av}), redirect_stderr(errors):
-            video = VideoPreview(Path("preview.mp4"), 32)
-            video.thread.join(timeout=3)
-        self.assertFalse(video.thread.is_alive())
-        self.assertTrue(video.failed.is_set())
-        self.assertIsNone(video.take_frame())
-        self.assertIn("codec is unsupported", errors.getvalue())
-
     def test_theme_validation_and_configurable_menu_color(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "theme.json"
@@ -381,120 +385,6 @@ class AeroBackgroundTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_theme(path)
         self.assertEqual(len(color("text_on_accent")), 3)
-
-    def test_animated_preview_decodes_frames_and_missing_asset_falls_back(self):
-        try:
-            from PIL import Image
-        except ImportError:
-            self.skipTest("Pillow unavailable")
-        with tempfile.TemporaryDirectory() as directory:
-            self.assertEqual(decode_preview(directory, 120), [])
-            images = [Image.new("RGB", (20, 10), value) for value in ("red", "blue")]
-            images[0].save(Path(directory) / "preview.gif", save_all=True,
-                           append_images=images[1:], duration=[100, 150], loop=0)
-            frames = decode_preview(directory, 120)
-            self.assertEqual([frame[2] for frame in frames], [100, 150])
-            self.assertNotEqual(frames[0][0], frames[1][0])
-
-    def test_preview_waits_then_fades_and_loops(self):
-        red = bytes((255, 0, 0, 255)) * 4
-        blue = bytes((0, 0, 255, 255)) * 4
-        future = Future()
-        future.set_result([(red, (2, 2), 100), (blue, (2, 2), 100)])
-        preview = VisualPreview(8)
-        try:
-            with patch.object(preview.worker, "submit", return_value=future) as submit:
-                preview.update("/game", 0)
-                preview.update("/game", 1500)
-                submit.assert_not_called()
-                preview.update("/game", 1501)
-                submit.assert_called_once()
-                preview.update("/game", 1502)
-                preview.update("/game", 1503)
-                canvas = pygame.Surface((8, 8), pygame.SRCALPHA)
-                preview.draw(canvas, (4, 4), 1902)
-                self.assertEqual(canvas.get_at((4, 4))[:3], (255, 0, 0))
-                canvas.fill((0, 0, 0, 0))
-                preview.draw(canvas, (4, 4), 2002)
-                self.assertEqual(canvas.get_at((4, 4))[:3], (0, 0, 255))
-        finally:
-            preview.close()
-
-    def test_video_preview_waits_five_seconds_after_focus(self):
-        with tempfile.TemporaryDirectory() as directory:
-            first = Path(directory) / "first"
-            second = Path(directory) / "second"
-            first.mkdir()
-            second.mkdir()
-            (first / "preview.mp4").touch()
-            (second / "preview.mp4").touch()
-            preview = VisualPreview(8)
-            try:
-                with patch.object(preview.worker, "submit", return_value=Future()) as submit:
-                    preview.update(str(first), 0)
-                    preview.update(str(first), 4999)
-                    submit.assert_not_called()
-                    preview.update(str(first), 5000)
-                    submit.assert_called_once_with(decode_preview, str(first), (8, 8))
-            finally:
-                preview.close()
-            preview = VisualPreview(8)
-            try:
-                with patch.object(preview.worker, "submit", return_value=Future()) as submit:
-                    preview.update(str(first), 0)
-                    preview.update(str(second), 4000)
-                    preview.update(str(second), 8999)
-                    submit.assert_not_called()
-                    preview.update(str(second), 9000)
-                    submit.assert_called_once_with(decode_preview, str(second), (8, 8))
-            finally:
-                preview.close()
-
-    def test_preview_fades_out_across_the_background_after_focus_changes(self):
-        red = bytes((255, 0, 0, 255)) * 64
-        future = Future()
-        future.set_result([(red, (8, 8), 100)])
-        preview = VisualPreview((8, 8))
-        try:
-            with patch.object(preview.worker, "submit", return_value=future):
-                preview.update("/game", 0)
-                preview.update("/game", 1501)
-                preview.update("/game", 1502)
-                canvas = pygame.Surface((8, 8), pygame.SRCALPHA)
-                preview.draw(canvas, (4, 4), 1902)
-                self.assertEqual(canvas.get_at((0, 0))[:3], (255, 0, 0))
-                preview.update("/other", 1902)
-                canvas.fill((0, 0, 0, 0))
-                preview.draw(canvas, (4, 4), 2002)
-                self.assertGreater(canvas.get_at((0, 0)).a, 0)
-                preview.draw(canvas, (4, 4), 2102)
-                self.assertIsNone(preview.fading_frame)
-        finally:
-            preview.close()
-
-    def test_video_letterboxing_fades_with_the_preview(self):
-        for dimensions, bar in (((8, 4), (4, 0)), ((4, 8), (0, 4))):
-            with self.subTest(dimensions=dimensions):
-                preview = VisualPreview((8, 8))
-                try:
-                    raw = bytes((255, 0, 0, 255)) * (dimensions[0] * dimensions[1])
-                    preview.focus = "/game"
-                    preview.video_frame = preview.prepare_video_frame(raw, dimensions)
-                    preview.fade_start = 0
-                    canvas = pygame.Surface((8, 8))
-                    canvas.fill((255, 255, 255))
-                    preview.draw(canvas, (4, 4), 400)
-                    self.assertEqual(canvas.get_at(bar)[:3], (0, 0, 0))
-                    self.assertEqual(canvas.get_at((4, 4))[:3], (255, 0, 0))
-                    preview.update(None, 400)
-                    canvas.fill((255, 255, 255))
-                    preview.draw(canvas, (4, 4), 500)
-                    self.assertTrue(120 <= canvas.get_at(bar).r <= 135)
-                    canvas.fill((255, 255, 255))
-                    preview.draw(canvas, (4, 4), 600)
-                    self.assertEqual(canvas.get_at(bar)[:3], (255, 255, 255))
-                finally:
-                    preview.close()
 
     def test_night_schedule_spans_midnight(self):
         settings = {"night_mode": True, "night_start": "22:00", "night_end": "07:00"}
@@ -517,183 +407,215 @@ class AeroBackgroundTests(unittest.TestCase):
         self.assertNotEqual(frames[0], frames[1])
 
 
-@unittest.skipUnless(importlib.util.find_spec("av"), "PyAV unavailable")
-class VideoPreviewTests(unittest.TestCase):
-    @staticmethod
-    def write_video(path, colors, rate):
-        import av
-        with av.open(str(path), mode="w") as output:
-            stream = output.add_stream("mpeg4", rate=rate)
-            stream.width, stream.height, stream.pix_fmt = 16, 16, "yuv420p"
-            for rgb in colors:
-                frame = av.VideoFrame(16, 16, "rgb24")
-                frame.planes[0].update(bytes(rgb) * 256)
-                for packet in stream.encode(frame):
-                    output.mux(packet)
-            for packet in stream.encode():
-                output.mux(packet)
+class ImagePreviewTests(unittest.TestCase):
+    def setUp(self):
+        from PIL import Image
+        self.Image = Image
+        pygame.display.init()
+        pygame.display.set_mode((8, 8))
+        self.addCleanup(pygame.display.quit)
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.images = self.root / "previews"
+        self.images.mkdir()
+        self.preview = VisualPreview((8, 8))
+        self.addCleanup(self.preview.close)
 
-    def test_mp4_duration_limit_includes_80_seconds(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "preview.mp4"
-            self.write_video(path, [(255, 0, 0)] * 80, 1)
-            self.assertIsInstance(decode_preview(directory, 120), VideoAsset)
-            video = VideoPreview(path, 120)
-            try:
-                deadline = time.monotonic() + 3
-                frame = None
-                while frame is None and not video.failed.is_set() and time.monotonic() < deadline:
-                    frame = video.take_frame()
-                    time.sleep(0.01)
-                self.assertIsNotNone(frame)
-                self.assertFalse(video.failed.is_set())
-            finally:
-                video.stop()
-                video.thread.join(timeout=3)
-            self.assertFalse(video.thread.is_alive())
+    def image(self, name, color, size=(20, 10)):
+        path = self.images / name
+        self.Image.new("RGB", size, color).save(path)
+        return path
 
-            self.write_video(path, [(255, 0, 0)] * 81, 1)
-            errors = io.StringIO()
-            with redirect_stderr(errors):
-                video = VideoPreview(path, 120)
-                video.thread.join(timeout=3)
-            self.assertFalse(video.thread.is_alive())
-            self.assertTrue(video.failed.is_set())
-            self.assertIsNone(video.take_frame())
-            self.assertIn("exceeds 80 seconds", errors.getvalue())
+    def settle(self, now, directory=None):
+        directory = str(directory or self.root)
+        self.preview.update(directory, now)
+        for _ in range(6):
+            if self.preview.future is None:
+                break
+            done, pending = wait([self.preview.future], timeout=3)
+            self.assertFalse(pending, "Preview worker timed out")
+            self.preview.update(directory, now)
 
-    def test_mp4_audio_crossfades_and_stops_on_focus_change(self):
-        import av
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "preview.mp4"
-            with av.open(str(path), mode="w") as output:
-                video_stream = output.add_stream("mpeg4", rate=5)
-                video_stream.width, video_stream.height, video_stream.pix_fmt = 16, 16, "yuv420p"
-                audio_stream = output.add_stream("aac", rate=44100)
-                audio_stream.layout = "mono"
-                for rgb in ((255, 0, 0), (0, 0, 255)):
-                    frame = av.VideoFrame(16, 16, "rgb24")
-                    frame.planes[0].update(bytes(rgb) * 256)
-                    for packet in video_stream.encode(frame):
-                        output.mux(packet)
-                for packet in video_stream.encode():
-                    output.mux(packet)
-                for offset in range(0, 17640, 1024):
-                    count = min(1024, 17640 - offset)
-                    frame = av.AudioFrame(format="fltp", layout="mono", samples=count)
-                    frame.sample_rate = 44100
-                    frame.time_base = Fraction(1, 44100)
-                    frame.pts = offset
-                    samples = [0.2 * math.sin(2 * math.pi * 440 * (offset + i) / 44100)
-                               for i in range(count)]
-                    frame.planes[0].update(struct.pack(f"{count}f", *samples))
-                    for packet in audio_stream.encode(frame):
-                        output.mux(packet)
-                for packet in audio_stream.encode():
-                    output.mux(packet)
+    def pixel(self, now):
+        canvas = pygame.Surface((8, 8))
+        canvas.fill((20, 30, 40))
+        self.preview.draw(canvas, (4, 4), now)
+        return canvas.get_at((4, 4))[:3]
 
-            already_initialized = pygame.mixer.get_init()
-            if not already_initialized:
-                pygame.mixer.init(44100, -16, 2, 512)
-                self.addCleanup(pygame.mixer.quit)
-            channel = pygame.mixer.Channel(0)
-            pygame.mixer.music.set_volume(0.23)
-            preview = VisualPreview((32, 16), channel, bgm_volume=0.23)
-            try:
-                started = time.monotonic()
-                preview.update(directory, 0)
-                preview.update(directory, 5000)
-                while preview.audio_sound is None and time.monotonic() - started < 5:
-                    now = 5000 + int((time.monotonic() - started) * 1000)
-                    preview.update(directory, now)
-                    time.sleep(0.01)
-                self.assertIsNotNone(preview.audio_sound)
-                self.assertTrue(channel.get_busy())
-                self.assertAlmostEqual(preview.audio_sound.get_length(), 0.4, delta=0.05)
-                self.assertTrue(any(preview.audio_sound.get_raw()))
-                preview.update(directory, now + 400)
-                self.assertAlmostEqual(pygame.mixer.music.get_volume(), 0, delta=0.01)
-                canvas = pygame.Surface((32, 16), pygame.SRCALPHA)
-                preview.draw(canvas, (16, 8), now + 400)
-                self.assertEqual(canvas.get_at((0, 8)), (0, 0, 0, 255))
-                self.assertGreater(canvas.get_at((8, 0)).a, 0)
-                video = preview.video
-                time.sleep(0.35)
-                self.assertAlmostEqual(channel.get_volume(), 0.5, delta=0.02)
-                preview.update(None, now + 401)
-                self.assertIsNone(preview.audio_sound)
-                self.assertTrue(preview.music_controlled)
-                self.assertTrue(channel.get_busy())
-                preview.update(None, now + 601)
-                self.assertAlmostEqual(pygame.mixer.music.get_volume(), 0.23, delta=0.02)
-                deadline = time.monotonic() + 0.75
-                while channel.get_busy() and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                self.assertFalse(channel.get_busy())
-                video.thread.join(timeout=3)
-                self.assertFalse(video.thread.is_alive())
-            finally:
-                preview.close()
-                channel.stop()
+    def test_primary_folder_and_fallback_selection_are_alphabetical(self):
+        names = ("02.jpg", "01.png", "04.webp", "03.jpeg", "05.PNG")
+        for name in names:
+            self.image(name, "red")
+        (self.images / "movie.mp4").touch()
+        (self.root / "preview_fallback.png").touch()
+        self.assertEqual([path.name for path in preview_paths(self.root)], sorted(names))
+        for path in self.images.iterdir():
+            path.unlink()
+        self.assertEqual(preview_paths(self.root), [])
+        self.images.rmdir()
+        (self.root / "preview.png").touch()
+        (self.root / "preview_old.gif").touch()
+        (self.root / "preview_b.JPEG").touch()
+        self.assertEqual([path.name for path in preview_paths(self.root)],
+                         ["preview_b.JPEG", "preview_fallback.png"])
+        self.assertEqual(preview_paths(self.root / "missing"), [])
 
-    def test_stopping_during_silent_start_cannot_leave_audio_looping(self):
-        if not pygame.mixer.get_init():
-            pygame.mixer.init(44100, -16, 2, 512)
-            self.addCleanup(pygame.mixer.quit)
-        channel = pygame.mixer.Channel(0)
-        sound = pygame.mixer.Sound(buffer=bytes(17640 * 4))
-        preview = VisualPreview(32, channel)
-        try:
-            channel.play(sound, loops=-1, fade_ms=200)
-            preview.audio_sound = sound
-            preview.clear_preview(0)
-            self.assertFalse(channel.get_busy())
-        finally:
-            channel.stop()
-            preview.close()
+    def test_cover_fit_crops_wide_and_tall_images_without_black_bars(self):
+        for size, box in (((30, 10), (10, 0, 20, 10)), ((10, 30), (0, 10, 10, 20))):
+            with self.subTest(size=size):
+                path = self.images / "cover.png"
+                image = self.Image.new("RGB", size, "red")
+                image.paste("lime", box)
+                image.save(path)
+                fitted = pygame.image.frombytes(load_preview_image(path, (8, 8)), (8, 8), "RGB")
+                self.assertEqual(fitted.get_at((4, 4))[:3], (0, 255, 0))
+                for point in ((0, 0), (7, 0), (0, 7), (7, 7)):
+                    self.assertGreater(fitted.get_at(point).g, 200)
 
-    def test_invalid_mp4_is_reported(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "preview.mp4"
-            path.write_bytes(b"not an mp4")
-            errors = io.StringIO()
-            with redirect_stderr(errors):
-                video = VideoPreview(path, 32)
-                video.thread.join(timeout=3)
-            self.assertFalse(video.thread.is_alive())
-            self.assertTrue(video.failed.is_set())
-            self.assertIsNone(video.take_frame())
-            self.assertIn("Preview unavailable", errors.getvalue())
+    def test_first_image_hold_crossfade_endpoints_and_loop(self):
+        self.image("01.png", "red")
+        self.image("02.png", "blue")
+        self.settle(0)
+        self.preview.update(str(self.root), 1499)
+        self.assertIsNone(self.preview.current)
+        self.preview.update(str(self.root), 1500)
+        self.assertEqual(self.pixel(1500), (255, 0, 0))
+        self.assertFalse(self.preview.animating(3999))
+        self.preview.update(str(self.root), 4000)
+        self.assertEqual(self.pixel(4000), (255, 0, 0))
+        self.assertTrue(self.preview.animating(4000))
+        self.preview.update(str(self.root), 4300)
+        middle = self.pixel(4300)
+        self.assertTrue(126 <= middle[0] <= 129 and 126 <= middle[2] <= 129, middle)
+        self.preview.update(str(self.root), 4600)
+        self.assertEqual(self.pixel(4600), (0, 0, 255))
+        self.assertFalse(self.preview.animating(4600))
+        self.preview.update(str(self.root), 4700)
+        self.preview.update(str(self.root), 7100)
+        self.preview.update(str(self.root), 7700)
+        self.assertEqual(self.pixel(7700), (255, 0, 0))
 
-    def test_mp4_loops_and_stops_when_focus_changes(self):
-        with tempfile.TemporaryDirectory() as directory:
-            self.write_video(Path(directory) / "preview.mp4", [(255, 0, 0), (0, 0, 255)], 5)
-            preview = VisualPreview(32)
-            seen = []
-            started = time.monotonic()
-            try:
-                preview.update(directory, 0)
-                preview.update(directory, 5000)
-                deadline = started + 3
-                previous = None
-                while time.monotonic() < deadline and len(seen) < 3:
-                    now = 5000 + int((time.monotonic() - started) * 1000)
-                    preview.update(directory, now)
-                    if preview.video_frame is not None:
-                        pixel = preview.video_frame.get_at((16, 16))
-                        current = "red" if pixel.r > pixel.b else "blue"
-                        if current != previous:
-                            seen.append(current)
-                            previous = current
-                    time.sleep(0.01)
-                self.assertEqual(seen, ["red", "blue", "red"])
-                video = preview.video
-                preview.update(None, now)
-                self.assertIsNone(preview.video_frame)
-                video.thread.join(timeout=3)
-                self.assertFalse(video.thread.is_alive())
-            finally:
-                preview.close()
+    def test_missing_and_single_image_are_static_without_reloading_during_draw(self):
+        self.settle(2000)
+        self.assertEqual(self.pixel(2000), (20, 30, 40))
+        self.preview.update(None, 2000)
+        self.image("only.png", "lime")
+        self.settle(2000)
+        self.settle(3500)
+        with patch.object(pygame.image, "load", side_effect=AssertionError("Loaded during draw")), \
+             patch.object(pygame.transform, "smoothscale", side_effect=AssertionError("Scaled during draw")), \
+             patch.object(self.preview.worker, "submit", side_effect=AssertionError("Reloaded cached image")):
+            self.preview.update(str(self.root), 20000)
+            self.assertEqual(self.pixel(20000), (0, 255, 0))
+            self.assertFalse(self.preview.animating(20000))
+
+    def test_bad_images_are_reported_once_and_valid_images_continue(self):
+        (self.images / "00.png").write_bytes(b"invalid image")
+        self.image("01.png", "red")
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            self.settle(0)
+            self.settle(1500)
+            self.preview.update(str(self.root), 5000)
+        self.assertEqual(self.pixel(5000), (255, 0, 0))
+        self.assertEqual(errors.getvalue().count("Preview unavailable:"), 1)
+        self.assertEqual([path.name for path in self.preview.paths], ["01.png"])
+
+    def test_focus_change_and_stop_reset_without_accepting_stale_worker_results(self):
+        self.image("01.png", "red")
+        self.settle(0)
+        self.settle(1500)
+        self.preview.update(None, 2000)
+        self.assertIsNone(self.preview.current)
+        self.assertEqual(len(self.preview.cache), 0)
+        stale = Future()
+        stale.set_running_or_notify_cancel()
+        fresh = Future()
+        fresh.set_result([])
+        with patch.object(self.preview.worker, "submit", side_effect=[stale, fresh]):
+            self.preview.update("old", 2000)
+            self.preview.update("new", 2001)
+            stale.set_result([self.images / "01.png"])
+            self.preview.update("new", 2002)
+        self.assertEqual(self.preview.paths, [])
+        self.assertIsNone(self.preview.current)
+        self.settle(3000)
+        self.settle(4500)
+        self.assertEqual(self.preview.index, 0)
+        self.assertEqual(self.pixel(4500), (255, 0, 0))
+
+    def test_cache_is_bounded_at_24_and_evicted_images_reload_when_looping(self):
+        for index in range(26):
+            self.image(f"{index:02}.png", (index, 0, 0))
+        with patch("helpers.visual_preview.load_preview_image", wraps=load_preview_image) as load:
+            self.settle(0)
+            self.settle(1500)
+            start = 1500
+            for _ in range(26):
+                self.settle(start + 100)
+                self.preview.update(str(self.root), start + 2500)
+                self.preview.update(str(self.root), start + 3100)
+                start += 3100
+                self.assertLessEqual(len(self.preview.cache), 24)
+            self.assertEqual(self.preview.index, 0)
+            first_loads = [call for call in load.call_args_list if call.args[0].name == "00.png"]
+            self.assertEqual(len(first_loads), 2)
+            self.assertEqual(len(self.preview.cache), 24)
+
+    def test_late_image_load_starts_a_full_fade_instead_of_skipping_it(self):
+        first, second = self.image("01.png", "red"), self.image("02.png", "blue")
+        self.preview.focus = str(self.root)
+        self.preview.paths = [first, second]
+        self.preview.cache[first] = pygame.image.frombytes(load_preview_image(first, (8, 8)), (8, 8), "RGB")
+        pending = Future()
+        with patch.object(self.preview.worker, "submit", return_value=pending):
+            self.preview.update(str(self.root), 1500)
+            self.preview.update(str(self.root), 5000)
+            self.assertEqual(self.pixel(5000), (255, 0, 0))
+            pending.set_result(load_preview_image(second, (8, 8)))
+            self.preview.update(str(self.root), 6000)
+            self.assertEqual(self.pixel(6000), (255, 0, 0))
+            self.assertTrue(self.preview.animating(6000))
+            self.preview.update(str(self.root), 6300)
+            self.assertTrue(126 <= self.pixel(6300)[2] <= 129)
+
+    def test_supported_formats_decode_and_transparency_is_composited(self):
+        for extension in (".png", ".jpg", ".jpeg", ".webp"):
+            with self.subTest(extension=extension):
+                path = self.root / ("preview_01" + extension)
+                self.Image.new("RGB", (20, 10), (240, 20, 30)).save(path)
+                image = pygame.image.frombytes(load_preview_image(path, (8, 8)), (8, 8), "RGB")
+                self.assertTrue(all(abs(actual - expected) <= 4 for actual, expected
+                                    in zip(image.get_at((4, 4))[:3], (240, 20, 30))))
+        path = self.root / "transparent.png"
+        self.Image.new("RGBA", (8, 8), (255, 0, 0, 0)).save(path)
+        image = pygame.image.frombytes(load_preview_image(path, (8, 8)), (8, 8), "RGB")
+        self.assertEqual(image.get_at((4, 4))[:3], (0, 0, 0))
+
+    def test_custom_timing_and_input_image_limits(self):
+        preview = VisualPreview(8, hold_sec=0.5, fade_sec=0.2)
+        self.addCleanup(preview.close)
+        first, second = self.image("01.png", "red"), self.image("02.png", "blue")
+        preview.focus = str(self.root)
+        preview.focus_since = -1500
+        preview.paths = [first, second]
+        for path in preview.paths:
+            preview.cache[path] = pygame.image.frombytes(load_preview_image(path, (8, 8)), (8, 8), "RGB")
+        preview.update(str(self.root), 0)
+        preview.update(str(self.root), 500)
+        self.assertTrue(preview.animating(500))
+        preview.update(str(self.root), 700)
+        self.assertEqual(preview.index, 1)
+        for hold, fade in ((0, 0.6), (2.5, 0), (float("inf"), 0.6)):
+            with self.subTest(hold=hold, fade=fade), self.assertRaises(ValueError):
+                VisualPreview(8, hold_sec=hold, fade_sec=fade)
+        with patch("helpers.visual_preview.MAX_IMAGE_BYTES", 1):
+            with self.assertRaisesRegex(ValueError, "16 MiB"):
+                load_preview_image(first, (8, 8))
+        with patch("helpers.visual_preview.MAX_IMAGE_PIXELS", 1):
+            with self.assertRaisesRegex(ValueError, "16 megapixels"):
+                load_preview_image(first, (8, 8))
 
 
 class BatteryTests(unittest.TestCase):

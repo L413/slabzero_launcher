@@ -13,6 +13,73 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SetupTests(unittest.TestCase):
+    def test_device_update_provisioning_grants_only_the_fixed_service(self):
+        script = r'''
+source "$1"
+WORK_DIR="$HOME/work"
+mkdir -p "$WORK_DIR"
+USER_NAME=device
+sudo() {
+    printf '%s\n' "$*" >> "$HOME/commands"
+    case "${@: -1}" in
+        /etc/sudoers.d/slabzero-update) cp "${@: -2:1}" "$HOME/sudoers" ;;
+        /etc/slabzero-updater.json) cp "${@: -2:1}" "$HOME/updater.json" ;;
+    esac
+}
+configure_device_updates
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            result = subprocess.run(
+                ["bash", "-c", script, "test", str(ROOT / "install.sh")],
+                env=dict(os.environ, HOME=directory), capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((home / "sudoers").read_text(),
+                             "device ALL=(root) NOPASSWD: /usr/bin/systemctl start slabzero-update.service\n")
+            self.assertEqual(json.loads((home / "updater.json").read_text()), {"user": "device"})
+            commands = (home / "commands").read_text()
+            self.assertIn("visudo -cf", commands)
+            self.assertIn("-o root -g root -m 644", commands)
+            self.assertIn("systemctl daemon-reload", commands)
+
+    def test_user_session_configuration_never_requests_privilege(self):
+        script = r'''
+source "$1"
+sudo() { echo "Unexpected privileged command" >&2; exit 99; }
+configure_user_session
+configure_user_session
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            result = subprocess.run(
+                ["bash", "-c", script, "test", str(ROOT / "install.sh")],
+                env=dict(os.environ, HOME=directory), capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((home / ".local/bin/slabzero-compositor").resolve(),
+                             ROOT / "scripts/compositor.sh")
+            profile = (home / ".bash_profile").read_text()
+            self.assertEqual(profile.count("# BEGIN SLABZERO SWAY AUTOSTART"), 1)
+
+    def test_system_session_configuration_does_not_touch_the_user_home(self):
+        script = r'''
+source "$1"
+WORK_DIR="$2/work"
+mkdir -p "$WORK_DIR"
+HOME="$2/untouched-home"
+USER_NAME=device
+sudo() { return 0; }
+configure_system_session
+[[ ! -e "$HOME" ]]
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(
+                ["bash", "-c", script, "test", str(ROOT / "install.sh"), directory],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_boot_splash_preserves_boot_arguments_and_is_idempotent(self):
         script = r'''
 source "$1"

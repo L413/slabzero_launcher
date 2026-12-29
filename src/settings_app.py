@@ -133,8 +133,10 @@ class SettingsApp:
                     self.notify("Already up to date")
             elif kind == "update":
                 if result:
-                    self.notify("Update downloaded; running installer")
-                    self.exit_code = INSTALL_EXIT
+                    managed = service.device_updates_enabled()
+                    self.notify("Device update installed; restarting" if managed
+                                else "Update downloaded; running installer")
+                    self.exit_code = RESTART_EXIT if managed else INSTALL_EXIT
                     self.running = False
                 else:
                     self.notify("Repository did not change; nothing to install")

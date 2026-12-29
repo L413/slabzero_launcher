@@ -10,6 +10,7 @@ import subprocess
 import signal
 import uuid
 import threading
+from functools import lru_cache
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = os.path.dirname(SCRIPT_DIR) if os.path.basename(SCRIPT_DIR) == "src" else SCRIPT_DIR
@@ -36,6 +37,7 @@ from helpers.cpu_profiles import apply_profile, is_radxa
 from helpers.battery_monitor import DischargeEstimator, format_runtime, is_low_battery, read_battery
 from helpers.library_state import load_library_state, save_library_state
 from helpers.menu_sounds import load_sfx, load_sfx_volumes, sound_paths
+from helpers.render_cache import CachedFont, filled_surface, rounded_panel
 from helpers.theme import color as theme_color
 from helpers.visual_preview import VisualPreview
 from helpers.warp_transition import play_warp as transition_warp
@@ -205,24 +207,29 @@ if IS_EMBEDDED:
 elif not IS_COMPOSITOR:
     os.environ.setdefault("SDL_VIDEO_CENTERED", "1")
 
-pygame.mixer.pre_init(44100, -16, 2, 2048 if IS_WSL else 512)
+AUDIO_FREQUENCY = 48000 if IS_COMPOSITOR else 44100
+AUDIO_BUFFER = 2048
+pulse_latency = os.environ.get("PULSE_LATENCY_MSEC")
+if IS_COMPOSITOR:
+    os.environ.setdefault("PULSE_LATENCY_MSEC", str(math.ceil(AUDIO_BUFFER * 1000 / AUDIO_FREQUENCY)))
+pygame.mixer.pre_init(AUDIO_FREQUENCY, -16, 2, AUDIO_BUFFER)
 pygame.init()
 pygame.joystick.init()
 pygame.font.init()
 
 if not pygame.mixer.get_init():
     try:
-        pygame.mixer.init()
+        pygame.mixer.init(AUDIO_FREQUENCY, -16, 2, AUDIO_BUFFER)
     except pygame.error as error:
         print(f"Audio unavailable; continuing without sound: {error}", file=sys.stderr)
+if IS_COMPOSITOR and pulse_latency is None:
+    os.environ.pop("PULSE_LATENCY_MSEC", None)
 
 preview_channel = None
-video_preview_channel = None
 if pygame.mixer.get_init():
     pygame.mixer.set_num_channels(10)
-    pygame.mixer.set_reserved(2)
-    video_preview_channel = pygame.mixer.Channel(0)
-    preview_channel = pygame.mixer.Channel(1)
+    pygame.mixer.set_reserved(1)
+    preview_channel = pygame.mixer.Channel(0)
 
 if IS_EMBEDDED:
     display_surface = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.FULLSCREEN)
@@ -246,10 +253,10 @@ def play_warp(screen, entering, center=None, duration_ms=260):
 
 clock = pygame.time.Clock()
 
-title_font = pygame.font.Font(None, 32)
-meta_font = pygame.font.Font(None, 20)
-stats_font = pygame.font.Font(None, 18)
-cat_font = pygame.font.Font(None, 28)
+title_font = CachedFont(pygame.font.Font(None, 32))
+meta_font = CachedFont(pygame.font.Font(None, 20))
+stats_font = CachedFont(pygame.font.Font(None, 18))
+cat_font = CachedFont(pygame.font.Font(None, 28))
 
 sfx_volumes = load_sfx_volumes("launcher")
 bgm_started = False
@@ -329,9 +336,8 @@ transition_logo = pygame.transform.smoothscale(transition_logo, (96, 96))
 def draw_shadow_text(surface, text, font, x, y, align="center", alpha=255, color=TEXT_WHITE):
     text_surf = font.render(text, True, color)
     shadow_surf = font.render(text, True, TEXT_SHADOW)
-    if alpha < 255:
-        text_surf.set_alpha(alpha)
-        shadow_surf.set_alpha(alpha)
+    text_surf.set_alpha(alpha)
+    shadow_surf.set_alpha(alpha)
     if align == "center":
         x -= text_surf.get_width() // 2
     elif align == "right":
@@ -394,7 +400,7 @@ def create_sleek_icon(size, text_char, alpha=255):
     return surf
 
 active_glow = pygame.Surface((200, 200), pygame.SRCALPHA)
-visual_preview = VisualPreview((SCREEN_WIDTH, SCREEN_HEIGHT), video_preview_channel, sfx_volumes["bgm"])
+visual_preview = VisualPreview((SCREEN_WIDTH, SCREEN_HEIGHT))
 for radius in range(98, 56, -2):
     pygame.draw.circle(active_glow, theme_color("accent", int((99 - radius) * 0.8)),
                        (100, 100), radius)
@@ -491,6 +497,9 @@ def scan_content_directory():
             final_cats.append({"id": "__favorites__", "title": "Favorites", "items": favorite_items})
         if recent_items:
             final_cats.append({"id": "__recent__", "title": "Recent", "items": recent_items})
+    for category in final_cats:
+        for item in category["items"]:
+            cached_icon_scale(item, (52, 52))
     return final_cats
 
 
@@ -506,6 +515,10 @@ if not categories:
         "active_icon": create_sleek_icon(ACTIVE_ICON_SIZE, "!", 255),
         "stats": {"total_time_seconds": 0, "launches": 0}
     }]}]
+
+for category in categories:
+    for item in category["items"]:
+        cached_icon_scale(item, (52, 52))
 
 cat_idx = 0
 item_indices = [0 for _ in categories]
@@ -703,6 +716,7 @@ def menu_button_rects(item):
     return [pygame.Rect(246, y, 308, 38) for y in (190, 236, 282)[:count]]
 
 
+@lru_cache(maxsize=256)
 def fit_text(text, font, width):
     if font.size(text)[0] <= width:
         return text
@@ -744,6 +758,8 @@ def compositor_update_audio(force=False):
         return
     compositor_audio_last_check = now
     audible = compositor_active if compositor_view in ("game", "overlay") else None
+    if not compositor_games:
+        return
     try:
         sync_game_audio(compositor_games, audible)
         compositor_audio_error = ""
@@ -1224,13 +1240,9 @@ def compositor_handle_events(events):
 
 
 def draw_app_modal(item, category, view, selection):
-    overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
-    overlay.fill(theme_color("text_on_accent", 135))
+    overlay = filled_surface((SCREEN_WIDTH, SCREEN_HEIGHT), theme_color("text_on_accent", 135))
     screen.blit(overlay, (0, 0))
-    panel = pygame.Surface((350, 290), pygame.SRCALPHA)
-    pygame.draw.rect(panel, theme_color("surface_dark", 235), panel.get_rect(), border_radius=24)
-    pygame.draw.rect(panel, theme_color("surface_light", 30), (2, 2, 346, 74), border_radius=22)
-    pygame.draw.rect(panel, theme_color("border", 145), panel.get_rect(), width=1, border_radius=24)
+    panel = modal_panel
     screen.blit(panel, (225, 95))
     screen.blit(cached_icon_scale(item, (52, 52)), (246, 112))
     draw_shadow_text(screen, fit_text(item["name"], title_font, 235),
@@ -1308,8 +1320,22 @@ def present_home_frame():
 # ==============================================================================
 running = True
 startup_music_pending = True
+frame_rate = 60
+foreground = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
+foreground_key = None
+modal_panel = rounded_panel((350, 290), theme_color("surface_dark", 235),
+                            theme_color("border", 145), 24).copy()
+pygame.draw.rect(modal_panel, theme_color("surface_light", 30), (2, 2, 346, 74), border_radius=22)
+pygame.draw.rect(modal_panel, theme_color("border", 145), modal_panel.get_rect(), width=1, border_radius=24)
+last_overlay_key = None
+blank_presented = False
+charging_glows = {}
+for alpha in range(35, 76):
+    glow = pygame.Surface((42, 26), pygame.SRCALPHA)
+    pygame.draw.ellipse(glow, theme_color("charge_glow", alpha), glow.get_rect())
+    charging_glows[alpha] = glow
 while running:
-    clock.tick(60)
+    clock.tick(frame_rate)
     current_time = pygame.time.get_ticks()
 
     if IS_COMPOSITOR:
@@ -1395,6 +1421,16 @@ while running:
     # --- 1. EVENT POLLING & WAKE LOGIC ---
     input_locked = current_time < input_lockout_until
     events = pygame.event.get()
+    # Ambient animation runs slowly; foreground/input animations remain at 60 Hz.
+    frame_rate = 15
+    active_events = any(
+        event.type not in (pygame.JOYAXISMOTION, pygame.MOUSEMOTION)
+        or (event.type == pygame.JOYAXISMOTION and event.axis in (0, 1)
+            and abs(event.value) > STICK_DEADZONE)
+        for event in events
+    )
+    if active_events or home_warp_pending or startup_music_pending:
+        frame_rate = 60
     joysticks = refresh_joysticks(joysticks, events)
     if input_locked:
         if IS_COMPOSITOR:
@@ -1412,6 +1448,7 @@ while running:
             library_notice_until = current_time + 10000
             print(library_notice, file=sys.stderr)
     if wizard is not None and not critical_warning:
+        frame_rate = 30
         visual_preview.update(None, current_time)
         last_input_time = current_time
         wizard.poll()
@@ -1449,10 +1486,21 @@ while running:
             compositor_handle_events(events)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             compositor_failure(error)
+        if compositor_view != "overlay":
+            last_overlay_key = None
         if compositor_view == "overlay" and compositor_active in compositor_games:
-            draw_compositor_overlay()
-            prepare_frame()
-            pygame.display.flip()
+            session = compositor_games[compositor_active]
+            overlay_key = (compositor_active, compositor_selection, compositor_submenu, compositor_option,
+                           compositor_confirm_close, compositor_volume, compositor_notice,
+                           session.closing, int(session.elapsed()) // 60, hud_last_update,
+                           datetime.datetime.now().strftime("%H:%M"))
+            if overlay_key != last_overlay_key or any(
+                event.type in (pygame.WINDOWEXPOSED, pygame.WINDOWSIZECHANGED) for event in events
+            ):
+                draw_compositor_overlay()
+                prepare_frame()
+                pygame.display.flip()
+                last_overlay_key = overlay_key
         continue
     for event in events:
         if IS_COMPOSITOR and not compositor_accept_menu_event(event):
@@ -1620,7 +1668,7 @@ while running:
     if action and not is_screensaver:
         if preview_channel and preview_channel.get_busy():
             preview_channel.stop()
-        if pygame.mixer.get_init() and not visual_preview.music_controlled:
+        if pygame.mixer.get_init():
             pygame.mixer.music.set_volume(sfx_volumes["bgm"])
         hover_start_time = current_time
         preview_tried = False
@@ -1891,40 +1939,43 @@ while running:
         if current_time - hover_start_time > 1500 and not preview_channel.get_busy():
             preview_tried = True
             cur_item = categories[cat_idx]["items"][item_indices[cat_idx]]
-            if not os.path.isfile(os.path.join(cur_item["dir"], "preview.mp4")):
-                for ext in [".ogg", ".mp3", ".wav"]:
-                    p_file = os.path.join(cur_item["dir"], f"preview{ext}")
-                    if os.path.exists(p_file):
-                        try:
-                            pygame.mixer.music.set_volume(sfx_volumes["bgm"] * (0.08 / 0.35))
-                            snd = pygame.mixer.Sound(p_file)
-                            preview_channel.play(snd)
-                        except Exception:
-                            pass
-                        break
+            for ext in [".ogg", ".mp3", ".wav"]:
+                p_file = os.path.join(cur_item["dir"], f"preview{ext}")
+                if os.path.exists(p_file):
+                    try:
+                        pygame.mixer.music.set_volume(sfx_volumes["bgm"] * (0.08 / 0.35))
+                        snd = pygame.mixer.Sound(p_file)
+                        preview_channel.play(snd)
+                    except (OSError, pygame.error) as error:
+                        print(f"Preview audio unavailable: {p_file}: {error}", file=sys.stderr)
+                    break
 
     # --------------------------------------------------------------------------
     # PHYSICS & RENDERING PIPELINE
     # --------------------------------------------------------------------------
     if is_blanked:
         visual_preview.update(None, current_time)
-        screen.fill(theme_color("text_on_accent"))
-        prepare_frame()
-        pygame.display.flip()
+        if not blank_presented:
+            screen.fill(theme_color("text_on_accent"))
+            prepare_frame()
+            pygame.display.flip()
+            blank_presented = True
         continue
+    if blank_presented:
+        blank_presented = False
+        foreground_key = None
 
     # --- SCREENSAVER RENDER BRANCH (Feature 9) ---
     if is_screensaver:
         visual_preview.update(None, current_time)
         aero.draw(screen, charging=bool(battery and (battery["external_power"] or
                   battery["status"].lower() == "charging")), night=night_active(system_config))
-        clock_panel = pygame.Surface((210, 70), pygame.SRCALPHA)
-        pygame.draw.rect(clock_panel, theme_color("surface", 120), clock_panel.get_rect(), border_radius=18)
-        pygame.draw.rect(clock_panel, theme_color("glass", 140), clock_panel.get_rect(), 1, border_radius=18)
+        clock_panel = rounded_panel((210, 70), theme_color("surface", 120), theme_color("glass", 140), 18)
         screen.blit(clock_panel, (295, 200))
         draw_shadow_text(screen, datetime.datetime.now().strftime("%H:%M"), title_font, 400, 221)
         draw_shadow_text(screen, "Press any button to resume", meta_font, SCREEN_WIDTH // 2, SCREEN_HEIGHT - 35, align="center", color=theme_color("text_muted"))
         if screensaver_snapshot is not None:
+            frame_rate = 60
             alpha = max(0, 255 - int((current_time - screensaver_start) * 255 / 1000))
             if alpha:
                 screensaver_snapshot.set_alpha(alpha)
@@ -1944,10 +1995,20 @@ while running:
     prev_scroll_y = scroll_y
     for i in range(len(categories)):
         target_scroll_x = item_indices[i] * SPACING_X
-        row_scroll_x[i] += (target_scroll_x - row_scroll_x[i]) * LERP_SPEED
+        if abs(target_scroll_x - row_scroll_x[i]) <= 0.5:
+            row_scroll_x[i] = target_scroll_x
+        else:
+            row_scroll_x[i] += (target_scroll_x - row_scroll_x[i]) * LERP_SPEED
+            frame_rate = 60
     
     target_scroll_y = cat_idx * SPACING_Y
-    scroll_y += (target_scroll_y - scroll_y) * LERP_SPEED
+    if abs(target_scroll_y - scroll_y) <= 0.5:
+        scroll_y = target_scroll_y
+    else:
+        scroll_y += (target_scroll_y - scroll_y) * LERP_SPEED
+        frame_rate = 60
+    if raw_direction:
+        frame_rate = 60
 
     charging = bool(battery and (battery["external_power"] or battery["status"].lower() == "charging"))
     aero.draw(screen, row_scroll_x[cat_idx] - prev_scroll_x, scroll_y - prev_scroll_y,
@@ -1956,12 +2017,31 @@ while running:
     active_cat = categories[cat_idx]
     active_item = active_cat["items"][item_indices[cat_idx]] if active_cat["items"] else None
     preview_dir = (active_item["dir"] if active_item and
-                   active_item.get("category", "").lower() != "system" else None)
+                   not modal_view and not is_dimmed else None)
     visual_preview.update(preview_dir, current_time)
     visual_preview.draw(screen, (SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2), current_time)
+    if visual_preview.animating(current_time):
+        frame_rate = 60
 
-    header = pygame.Surface((SCREEN_WIDTH, 62), pygame.SRCALPHA)
-    header.fill(theme_color("surface", 85))
+    now_str = datetime.datetime.now().strftime("%H:%M")
+    notice = library_notice if library_notice_until == 0 or current_time < library_notice_until else ""
+    key = (tuple(id(category) for category in categories), cat_idx, tuple(item_indices),
+           tuple(round(value) for value in row_scroll_x), round(scroll_y), modal_view, modal_selection,
+           modal_confirm_close, tuple((key, session.closing) for key, session in compositor_games.items()),
+           now_str, hud_last_update, critical_warning, critical_selection, notice, is_dimmed,
+           current_time // 1000,
+           int(35 + 20 * (1 + math.sin(current_time / 500))) if charging else None)
+    background_screen = screen
+    if key == foreground_key and not home_warp_pending and not startup_music_pending:
+        screen.blit(foreground, (0, 0))
+        prepare_frame()
+        pygame.display.flip()
+        continue
+    foreground_key = key
+    foreground.fill((0, 0, 0, 0))
+    screen = foreground
+
+    header = filled_surface((SCREEN_WIDTH, 62), theme_color("surface", 85))
     screen.blit(header, (0, 0))
     pygame.draw.line(screen, theme_color("border"), (20, 62), (780, 62))
     draw_shadow_text(screen, "SLAB ZERO", meta_font, 24, 16, align="left", color=theme_color("text"))
@@ -2035,16 +2115,12 @@ while running:
     hud_x = SCREEN_WIDTH - 20
 
     # 1. Clock
-    now_str = datetime.datetime.now().strftime("%H:%M")
     draw_shadow_text(screen, now_str, meta_font, hud_x, 20, align="right")
     hud_x -= (meta_font.size(now_str)[0] + 18)
 
     # 2. Battery
     if charging:
-        glow = pygame.Surface((42, 26), pygame.SRCALPHA)
-        pygame.draw.ellipse(glow, theme_color("charge_glow", int(35 + 20 * (1 + math.sin(current_time / 500)))),
-                            glow.get_rect())
-        screen.blit(glow, (hud_x - 33, 15))
+        screen.blit(charging_glows[key[-1]], (hud_x - 33, 15))
     pygame.draw.rect(screen, theme_color("glass"), (hud_x - 26, 22, 26, 12), width=1, border_radius=2)
     pygame.draw.rect(screen, theme_color("glass"), (hud_x, 25, 2, 6))
     if battery is not None:
@@ -2085,8 +2161,7 @@ while running:
                        modal_view, modal_selection)
 
     if critical_warning:
-        shade = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
-        shade.fill(theme_color("warning_shade", 190))
+        shade = filled_surface((SCREEN_WIDTH, SCREEN_HEIGHT), theme_color("warning_shade", 190))
         screen.blit(shade, (0, 0))
         panel = pygame.Rect(160, 155, 480, 170)
         pygame.draw.rect(screen, theme_color("surface"), panel, border_radius=18)
@@ -2125,10 +2200,11 @@ while running:
                          stats_font, 24, 420, align="left", color=theme_color("text_muted"))
 
     if is_dimmed:
-        dim_overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
-        dim_overlay.fill(theme_color("text_on_accent", 180))
+        dim_overlay = filled_surface((SCREEN_WIDTH, SCREEN_HEIGHT), theme_color("text_on_accent", 180))
         screen.blit(dim_overlay, (0, 0))
 
+    screen = background_screen
+    screen.blit(foreground, (0, 0))
     if home_warp_pending:
         present_home_frame()
     elif startup_music_pending and running:

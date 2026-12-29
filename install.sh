@@ -5,6 +5,7 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 USER_NAME="$(id -un)"
 MOONLIGHT_VERSION="v2.7.1"
 WORK_DIR=""
+SYSTEM_UPDATE=false
 trap 'if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then rm -rf -- "$WORK_DIR"; fi' EXIT
 trap 'echo "Setup failed at line $LINENO." >&2' ERR
 
@@ -138,10 +139,8 @@ configure_zram() {
     echo "Zram settings will take effect after reboot; existing swap was not restarted."
 }
 
-configure_session() {
-    local group
-    local -a groups=()
-    status "Configuring Sway and passwordless TTY1 autologin for $USER_NAME"
+configure_user_session() {
+    status "Configuring Sway for $USER_NAME"
     mkdir -p "$HOME/.config/sway" "$HOME/.local/bin"
     if ! cmp -s "$ROOT/config/sway/config" "$HOME/.config/sway/config"; then
         backup_file "$HOME/.config/sway/config"
@@ -181,6 +180,12 @@ PROFILE
             '/^# BEGIN SLABZERO SWAY AUTOSTART$/,/^# END SLABZERO SWAY AUTOSTART$/d' \
             "$HOME/.bash_profile"
     fi
+}
+
+configure_system_session() {
+    local group
+    local -a groups=()
+    status "Configuring passwordless TTY1 autologin for $USER_NAME"
     cat > "$WORK_DIR/autologin.conf" <<EOF
 [Service]
 ExecStart=
@@ -212,6 +217,30 @@ EOF
     sudo install -d -m 755 /etc/sudoers.d
     sudo install -m 440 -o root -g root \
         "$WORK_DIR/slabzero-power" /etc/sudoers.d/slabzero-power
+}
+
+configure_session() {
+    configure_user_session
+    configure_system_session
+}
+
+configure_device_updates() {
+    status "Enabling the protected device updater for $USER_NAME"
+    printf '{"user":"%s"}\n' "$USER_NAME" > "$WORK_DIR/device-updater.json"
+    printf '%s ALL=(root) NOPASSWD: /usr/bin/systemctl start slabzero-update.service\n' \
+        "$USER_NAME" > "$WORK_DIR/slabzero-update-sudoers"
+    sudo visudo -cf "$WORK_DIR/slabzero-update-sudoers"
+    sudo install -d -o root -g root -m 755 /usr/local/libexec /var/lib/slabzero-updater
+    sudo install -o root -g root -m 644 \
+        "$ROOT/scripts/device-updater.py" /usr/local/libexec/slabzero-device-updater.py
+    sudo install -o root -g root -m 644 \
+        "$ROOT/config/systemd/slabzero-update.service" /etc/systemd/system/slabzero-update.service
+    sudo install -o root -g root -m 644 \
+        "$WORK_DIR/device-updater.json" /etc/slabzero-updater.json
+    sudo install -d -o root -g root -m 755 /etc/sudoers.d
+    sudo install -o root -g root -m 440 \
+        "$WORK_DIR/slabzero-update-sudoers" /etc/sudoers.d/slabzero-update
+    sudo systemctl daemon-reload
 }
 
 configure_boot_splash() {
@@ -282,7 +311,9 @@ PY
     if [[ "$kind" == grub ]]; then
         sudo update-grub
     fi
-    touch "$HOME/.hushlogin"
+    if [[ "$SYSTEM_UPDATE" == false ]]; then
+        touch "$HOME/.hushlogin"
+    fi
     echo "Boot splash configured for the next reboot. Firmware output and early driver messages may still appear."
 }
 
@@ -320,29 +351,61 @@ restore_boot_services() {
     echo "Recorded boot services restored."
 }
 
+install_system() {
+    status "Installing Debian packages"
+    sudo apt-get update
+    sudo apt-get install -y sway xwayland seatd foot git python3 python3-pygame python3-pil python3-numpy python3-pip python3-venv python3-flask network-manager bluez \
+        default-jre alsa-utils grim pipewire pipewire-pulse wireplumber libspa-0.2-bluetooth pulseaudio-utils \
+        build-essential cmake pkg-config libopus-dev libevdev-dev libudev-dev libasound2-dev \
+        libavahi-client-dev uuid-dev libcurl4-openssl-dev libssl-dev libexpat1-dev \
+        libsdl2-dev libavcodec-dev libavutil-dev libdrm-dev libpulse-dev
+    install_moonlight
+    configure_zram
+}
+
 main() {
-    local optimize_boot=false restore_boot=false boot_splash=false
+    local optimize_boot=false restore_boot=false boot_splash=false enable_updates=false user_session=false
     case "${1:-}" in
         "") ;;
         --optimize-boot) optimize_boot=true ;;
         --restore-boot-services) restore_boot=true ;;
         --boot-splash) boot_splash=true ;;
-        *) echo "Usage: $0 [--optimize-boot|--restore-boot-services|--boot-splash]" >&2; exit 1 ;;
+        --enable-device-updates) enable_updates=true ;;
+        --user-session) user_session=true ;;
+        --system-update)
+            if [[ "$EUID" -ne 0 || "$#" -ne 2 ]]; then
+                echo "--system-update is reserved for the root-owned update service." >&2
+                exit 1
+            fi
+            SYSTEM_UPDATE=true
+            USER_NAME="$2"
+            ;;
+        *) echo "Usage: $0 [--optimize-boot|--restore-boot-services|--boot-splash|--enable-device-updates]" >&2; exit 1 ;;
     esac
-    if (($# > 1)); then
+    if (($# > 1)) && [[ "$SYSTEM_UPDATE" == false ]]; then
         echo "Only one option may be supplied." >&2
         exit 1
     fi
-    if [[ "$EUID" -eq 0 ]]; then
+    if [[ "$EUID" -eq 0 && "$SYSTEM_UPDATE" == false ]]; then
         echo "Run install.sh as the intended login user, not as root." >&2
-        exit 1
-    fi
-    if [[ "$(dpkg --print-architecture)" != arm64 ]] || ! supported_release; then
-        echo "This installer targets Debian 12/13 or Debian-based Armbian bookworm/trixie on arm64; no changes were made." >&2
         exit 1
     fi
     if [[ ! "$USER_NAME" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
         echo "Unsupported login name for the systemd autologin configuration." >&2
+        exit 1
+    fi
+    if [[ "$user_session" == true ]]; then
+        configure_user_session
+        return
+    fi
+    if [[ "$#" -eq 0 && -f /etc/systemd/system/slabzero-update.service ]]; then
+        sudo -n /usr/bin/systemctl start slabzero-update.service
+        configure_user_session
+        status "Protected system update complete."
+        return
+    fi
+    if [[ "$(dpkg --print-architecture)" != arm64 ]] || ! supported_release; then
+        echo "This installer targets Debian 12/13 or Debian-based Armbian bookworm/trixie on arm64; no changes were made." >&2
         exit 1
     fi
     if [[ ! -d /run/systemd/system ]]; then
@@ -354,16 +417,28 @@ main() {
         return
     fi
     WORK_DIR="$(mktemp -d)"
-    status "Installing Debian packages"
-    sudo apt-get update
-    sudo apt-get install -y sway xwayland seatd foot git python3 python3-pygame python3-pil python3-av python3-numpy python3-pip python3-venv python3-flask network-manager bluez \
-        default-jre alsa-utils grim pipewire pipewire-pulse wireplumber libspa-0.2-bluetooth pulseaudio-utils \
-        build-essential cmake pkg-config libopus-dev libevdev-dev libudev-dev libasound2-dev \
-        libavahi-client-dev uuid-dev libcurl4-openssl-dev libssl-dev libexpat1-dev \
-        libsdl2-dev libavcodec-dev libavutil-dev libdrm-dev libpulse-dev
-    install_moonlight
-    configure_zram
+    if [[ "$SYSTEM_UPDATE" == true ]]; then
+        sudo() {
+            if [[ "$1" == apt-get ]]; then
+                command apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "${@:2}"
+            else
+                command "$@"
+            fi
+        }
+        install_system
+        configure_system_session
+        configure_device_updates
+        if [[ -f /usr/share/plymouth/themes/slabzero/slabzero.plymouth ]]; then
+            configure_boot_splash
+        fi
+        status "Protected system installation complete."
+        return
+    fi
+    install_system
     configure_session
+    if [[ "$enable_updates" == true ]]; then
+        configure_device_updates
+    fi
     if [[ "$boot_splash" == true ]]; then
         configure_boot_splash
     fi

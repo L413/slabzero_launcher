@@ -32,7 +32,7 @@ shutdown and restart actions use this rule.
 Re-running the script preserves the autostart block and skips an already-built
 Moonlight version.
 
-Packages include `python3-pygame`, `python3-pil`, `python3-av`, `python3-numpy`, and
+Packages include `python3-pygame`, `python3-pil`, `python3-numpy`, and
 `python3-flask` from apt, plus `python3-pip` and `python3-venv`. Debian 13
 enforces PEP 668: use apt for system Python packages, or create a virtual
 environment with `python3 -m venv .venv` for additional pip packages; the
@@ -44,6 +44,36 @@ user-session service availability may require adjustment.
 Menu transitions use NumPy for the radial ripple; without it they fall back to
 a zoom. Separate app processes hand off through black rather than crossfading
 directly between their frames.
+
+### Idle performance
+
+The menu keeps its animated Aero background at 15 FPS while idle, and uses
+60 FPS for scrolling, held navigation, slideshow crossfades and transitions.
+Bubble movement follows elapsed time, so lowering the render rate does not
+slow the animation. Foreground text, icons and panels are reused until their
+displayed state changes; the clock/FPS readout refreshes at most once a second.
+A blanked screen is presented once, and static game overlays redraw only on
+input or a status change. Controller deadzone noise does not keep the menu at
+60 FPS. All launcher/transition loops use sleeping
+`Clock.tick`, not a busy-loop tick.
+
+The mixer uses a 2048-sample buffer: 48 kHz in Sway (the usual PipeWire graph
+rate), 44.1 kHz in direct/desktop mode. Sway requests matching PulseAudio
+latency without changing global PipeWire configuration. The bundled WAV files
+are 44.1 kHz; SDL converts them for the 48 kHz output. Game audio-stream
+polling runs only when games exist. Image slideshows do not play
+audio or change the music volume. Images are cover-fitted off the UI thread,
+not while drawing, with at most 24 scaled surfaces cached for the selected app.
+
+A four-second, warmed-up idle profile with dummy SDL video/audio on the
+development host measured about 29% CPU before optimization and 7% afterward,
+with font renders falling from about 6370 to fewer than 20. This is not a Radxa
+or PipeWire measurement: verify the 10–15% idle target on the board with
+`top -p <launcher-pid>` after startup/scrolling settle, and inspect PipeWire
+separately with `pw-top`. Slideshow crossfades and games are not idle.
+If the device's actual PipeWire graph is not 48 kHz, inspect its configuration
+before changing the mixer rate; thermal improvement depends on the board,
+drivers, cooling and other running processes.
 
 When Armbian's zram service is enabled or active, the installer preserves its
 other settings and sets `ZRAM_PERCENTAGE=50` in
@@ -72,13 +102,75 @@ or cellular modems. The script records which services it disabled; restore
 them with `./install.sh --restore-boot-services`. Neither option stops a
 service immediately. These steps do not guarantee a particular boot time.
 
+### Passwordless controller-only updates
+
+After this revision has been published to the repository's `main` branch,
+enable the protected updater **once over SSH or with a keyboard**, logged in
+as the normal launcher user:
+
+```sh
+cd ~/slabzero_launcher
+git pull --ff-only
+./install.sh --enable-device-updates
+```
+
+This initial setup still requires your sudo password. It cannot safely grant
+itself administrator access without that authorization. No password is saved.
+Restart the launcher after setup. Subsequent **Settings > System & Power >
+Check for Updates** operations need only controller confirmation, not a keyboard
+or password. Settings stays visible while installation runs and restarts the
+launcher on success. A normal `./install.sh` also delegates its system work to
+the protected service once enabled. Explicit administrative options such as
+enabling the boot splash still require normal authorization.
+
+The only new passwordless command is:
+
+```sh
+sudo -n /usr/bin/systemctl start slabzero-update.service
+```
+
+The root-owned unit runs `/usr/local/libexec/slabzero-device-updater.py` with
+isolated Python, no terminal input, and a clean environment. Each run downloads
+a fresh copy of **`https://github.com/L413/slabzero_launcher.git`, branch `main`**
+into a private temporary directory under root-owned
+`/var/lib/slabzero-updater/`. It never executes the user's checkout, user Git
+hooks/configuration, or a caller-supplied repository or script as root.
+System installation cannot access home directories. Sway configuration and
+other home-directory setup run separately as the launcher user.
+Already-enabled SlabZero Plymouth themes are refreshed during system updates.
+
+**Trust boundary:** enabling this feature trusts the code published to that
+upstream branch (and the installer's package/build sources) with administrator
+access. It does not grant passwordless shells, arbitrary installer execution,
+or arbitrary `systemctl` operations. The trusted configuration, updater,
+service and sudoers rule are root-owned; editing the working checkout does not
+change the privileged source.
+
+After system installation succeeds, Settings fast-forwards the user checkout
+to the exact installed revision. Local conflicts or divergence are reported,
+not overwritten; a failed system install does not advance the user checkout.
+Package/system changes are not transactional and are not automatically rolled
+back on failure. Do not power off during an update. Logs are available over SSH
+with `sudo journalctl -u slabzero-update.service`; resolve the error and retry
+from Settings. Failed user-session setup remains retryable even if the Git
+revision is already current. Its success marker is stored in
+`~/.local/state/slabzero/device-update-revision`. The service has a one-hour
+timeout.
+
+To revoke passwordless updates, wait for any active update to finish, then
+remove `/etc/sudoers.d/slabzero-update` and
+`/etc/systemd/system/slabzero-update.service` with sudo and run
+`sudo systemctl daemon-reload`. This leaves the existing power-action rule
+unchanged. Ordinary installs then use normal sudo authorization again.
+
 ### Graphical Linux boot screen
 
 Run `./install.sh --boot-splash` on the device, then reboot. This opts into a
 Plymouth splash with the SlabZero logo on black during Linux startup, rather
 than changing the launcher's own "Starting up" screen. It installs Plymouth,
 selects the included theme, and rebuilds all installed initramfs images.
-Run the same option after updating to refresh the installed boot theme.
+Run the same option after updating to refresh the installed boot theme, unless
+protected device updates are enabled (those refresh it automatically).
 
 Automatic configuration supports Armbian's `/boot/armbianEnv.txt` and Debian
 GRUB installations with `update-grub`. It preserves unrelated boot arguments,
@@ -133,17 +225,40 @@ that entry. The direct-DRM `-platform rk` backend requires a compatible
 Rockchip kernel/userspace and a separate session with Sway stopped. Actual
 PokeMMO and Moonlight compatibility depends on the device's graphics drivers.
 
-Place `preview.mp4`, `preview.gif` (animated), or `preview.png` in an app's
-folder to show it behind the carousel. MP4 clips start after 5 seconds of focus;
-GIF/PNG previews appear after 1.5 seconds. MP4 takes precedence and may be up
-to 80 seconds long; longer or unreadable clips fall
-back to the normal background. Clips have black bars where needed, and their
-audio plays at half volume, crossfading with launcher music. The preview fades
-out when focus changes. Silent clips leave the music playing.
-Video is decoded using PyAV (`python3-av`) and displayed at up to 10 FPS.
-Low-resolution clips reduce CPU use. GIF/PNG decoding uses Pillow
-(`python3-pil`); files over 16 MiB, dimensions over 2048 pixels, and frames
-after the first 90 are not used.
+Place `.png`, `.jpg`, `.jpeg`, or `.webp` images in an app's `previews/`
+directory to show an alphabetically sorted slideshow behind the carousel:
+
+```text
+content/Games/example/
+  app.json
+  previews/
+    01-title.png
+    02-gameplay.jpg
+    03-map.webp
+```
+
+If `previews/` does not exist, the launcher instead looks for matching
+`preview_*.png/jpg/jpeg/webp` files directly in the app directory. An existing
+but empty `previews/` directory does not use the fallback. With no valid images,
+the normal background/art stays visible. Videos, GIF animation and the former
+single `preview.png` convention are no longer used.
+
+After 1.5 seconds of focus, the first image appears fully visible as soon as
+it is loaded. Each image holds for 2.5 seconds, crossfades to the next over
+0.6 seconds, and loops back to the first. Selection changes, opening an app
+menu, leaving the launcher, dimming or blanking the screen reset the slideshow.
+Changing `HOLD_SEC`, `FADE_SEC`, and `START_DELAY_SEC` at the top of
+`helpers/visual_preview.py` adjusts the timings (or pass `hold_sec`/`fade_sec`
+to `VisualPreview`).
+
+Pillow loads and center-crops each image to cover the 800x480 preview rectangle,
+preserving aspect ratio without black bars. A single worker preloads the next
+image; drawing only blits cached surfaces. The cache is bounded to 24 surfaces
+(about 35 MiB at 800x480), not 24 source images; longer slideshows load evicted
+images again when needed. Files over 16 MiB or 16 megapixels and unreadable
+images are skipped with a diagnostic. Slideshows are silent and leave launcher
+music unchanged; optional standalone `preview.ogg/mp3/wav` audio remains
+separate from the slideshow.
 
 ### Settings
 
@@ -202,6 +317,9 @@ Settings are stored in `config/settings_config.json`. Update checks fetch
 remote Git metadata first. When a change is available, Settings asks for
 confirmation, performs a fast-forward-only `git pull`, and opens a terminal to
 run `install.sh` so package and system configuration changes are applied.
+With the optional protected updater enabled, it instead installs system
+changes through the fixed-upstream service and fast-forwards to that exact
+revision without opening a terminal or requesting a password.
 Git refuses changes that would overwrite conflicting local files; commit or
 back up local changes before updating.
 Generated Python caches, captured screenshots, uploads and config backups are

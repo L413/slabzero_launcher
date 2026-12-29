@@ -267,19 +267,122 @@ class SettingsServicesTests(unittest.TestCase):
             self.assertEqual(controller_support.button_for_event(event, []), 1)
 
     def test_update_uses_fast_forward_only(self):
-        with patch.object(service, "run", side_effect=["old", "", "new"]) as run:
+        with patch.object(service, "device_updates_enabled", return_value=False), \
+             patch.object(service, "run", side_effect=["old", "", "new"]) as run:
             self.assertTrue(service.update_repository())
         self.assertEqual(run.call_args_list[1].args[0], ["git", "-C", str(ROOT), "pull", "--ff-only"])
         self.assertEqual(run.call_args_list[1].kwargs["timeout"], 120)
-        with patch.object(service, "run", side_effect=["same", "", "same"]):
+        with patch.object(service, "device_updates_enabled", return_value=False), \
+             patch.object(service, "run", side_effect=["same", "", "same"]):
             self.assertFalse(service.update_repository())
 
     def test_update_check_fetches_and_compares_upstream_without_pulling(self):
-        with patch.object(service, "run", side_effect=["", "old", "new"]) as run:
+        with patch.object(service, "device_updates_enabled", return_value=False), \
+             patch.object(service, "run", side_effect=["", "old", "new"]) as run:
             self.assertTrue(service.check_for_updates())
         self.assertEqual(run.call_args_list[0].args[0],
                          ["git", "-C", str(ROOT), "fetch", "--quiet", "origin"])
         self.assertNotIn("pull", [call.args[0][3] for call in run.call_args_list if len(call.args[0]) > 3])
+
+    def test_protected_update_uses_service_then_exact_installed_revision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            revision = Path(directory) / "revision"
+            revision.write_text("a" * 40 + "\n")
+            with patch.object(service, "device_updates_enabled", return_value=True), \
+                 patch.object(service, "DEVICE_UPDATE_REVISION", revision), \
+                 patch.object(service, "DEVICE_USER_REVISION", Path(directory) / "user-applied"), \
+                 patch.object(service, "run", side_effect=["", "old", "", "", "a" * 40, ""]) as run:
+                self.assertTrue(service.update_repository())
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(commands[0],
+                             ["sudo", "-n", "/usr/bin/systemctl", "start", "slabzero-update.service"])
+            self.assertEqual(commands[2][-2:],
+                             ["https://github.com/L413/slabzero_launcher.git", "refs/heads/main"])
+            self.assertEqual(commands[3][-3:], ["merge", "--ff-only", "a" * 40])
+            self.assertEqual(commands[5], ["bash", str(ROOT / "install.sh"), "--user-session"])
+            self.assertEqual(len([command for command in commands if command[0] == "sudo"]), 1)
+
+    def test_protected_update_failure_or_bad_revision_never_merges_local_code(self):
+        with patch.object(service, "device_updates_enabled", return_value=True), \
+             patch.object(service, "run", side_effect=RuntimeError("service failed")) as run:
+            with self.assertRaisesRegex(RuntimeError, "journalctl"):
+                service.update_repository()
+            self.assertEqual(run.call_count, 1)
+        with tempfile.TemporaryDirectory() as directory:
+            revision = Path(directory) / "revision"
+            revision.write_text("not-a-revision")
+            with patch.object(service, "device_updates_enabled", return_value=True), \
+                 patch.object(service, "DEVICE_UPDATE_REVISION", revision), \
+                 patch.object(service, "run") as run:
+                with self.assertRaisesRegex(RuntimeError, "revision is invalid"):
+                    service.update_repository()
+                self.assertEqual(run.call_count, 1)
+
+    def test_protected_update_check_uses_fixed_main_not_local_remote_configuration(self):
+        with patch.object(service, "device_updates_enabled", return_value=True), \
+             patch.object(service, "run", side_effect=["", "old", "new"]) as run:
+            self.assertTrue(service.check_for_updates())
+        self.assertEqual(run.call_args_list[0].args[0][-2:],
+                         ["https://github.com/L413/slabzero_launcher.git", "refs/heads/main"])
+        self.assertEqual(run.call_args_list[-1].args[0][-1], "FETCH_HEAD")
+
+    def test_protected_update_reoffers_same_revision_after_failed_user_setup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            applied = Path(directory) / "user-applied"
+            with patch.object(service, "device_updates_enabled", return_value=True), \
+                 patch.object(service, "DEVICE_USER_REVISION", applied), \
+                 patch.object(service, "run", side_effect=["", "same", "same"]):
+                self.assertTrue(service.check_for_updates())
+            applied.write_text("same\n")
+            with patch.object(service, "device_updates_enabled", return_value=True), \
+                 patch.object(service, "DEVICE_USER_REVISION", applied), \
+                 patch.object(service, "run", side_effect=["", "same", "same"]):
+                self.assertFalse(service.check_for_updates())
+
+    @unittest.skipUnless(shutil.which("git"), "requires Git")
+    def test_protected_update_with_real_git_preserves_local_commits(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                                     "GIT_TERMINAL_PROMPT": "0"}):
+            root = Path(directory)
+            remote, checkout = root / "remote", root / "checkout"
+            def git(*args):
+                return subprocess.run(["git", *map(str, args)], check=True, capture_output=True,
+                                      text=True).stdout.strip()
+            git("init", "--initial-branch=main", remote)
+            git("-C", remote, "config", "user.name", "Test")
+            git("-C", remote, "config", "user.email", "test@example.invalid")
+            (remote / "app.txt").write_text("initial")
+            git("-C", remote, "add", ".")
+            git("-C", remote, "commit", "-m", "initial")
+            git("clone", remote, checkout)
+            (remote / "app.txt").write_text("installed revision")
+            git("-C", remote, "commit", "-am", "installed")
+            installed = git("-C", remote, "rev-parse", "HEAD")
+            revision = root / "revision"
+            revision.write_text(installed)
+            original_run = service.run
+            def run(args, **kwargs):
+                if args[0] in ("sudo", "bash"):
+                    return ""
+                return original_run(args, **kwargs)
+            with patch.object(service, "ROOT", checkout), \
+                 patch.object(service, "DEVICE_UPDATE_REPOSITORY", str(remote)), \
+                 patch.object(service, "DEVICE_UPDATE_REVISION", revision), \
+                 patch.object(service, "DEVICE_USER_REVISION", root / "applied"), \
+                 patch.object(service, "device_updates_enabled", return_value=True), \
+                 patch.object(service, "run", side_effect=run):
+                self.assertTrue(service.update_repository())
+                self.assertEqual(git("-C", checkout, "rev-parse", "HEAD"), installed)
+                git("-C", checkout, "config", "user.name", "Test")
+                git("-C", checkout, "config", "user.email", "test@example.invalid")
+                (checkout / "app.txt").write_text("local customization")
+                git("-C", checkout, "commit", "-am", "local commit")
+                local = git("-C", checkout, "rev-parse", "HEAD")
+                with self.assertRaisesRegex(RuntimeError, "local commits were not overwritten"):
+                    service.update_repository()
+                self.assertEqual(git("-C", checkout, "rev-parse", "HEAD"), local)
+                self.assertEqual((checkout / "app.txt").read_text(), "local customization")
 
     def test_backup_includes_config_and_saves_without_following_symlinks(self):
         from zipfile import ZipFile
@@ -310,6 +413,20 @@ class SettingsServicesTests(unittest.TestCase):
 
 
 class SettingsUiTests(unittest.TestCase):
+    def test_protected_update_restarts_without_opening_a_terminal_installer(self):
+        app = settings_app.SettingsApp.__new__(settings_app.SettingsApp)
+        app.future = Mock()
+        app.future.result.return_value = True
+        app.future_kind = "update"
+        app.pending_query = None
+        app.notify = Mock()
+        app.running = True
+        with patch.object(service, "device_updates_enabled", return_value=True):
+            app.poll()
+        self.assertEqual(app.exit_code, settings_app.RESTART_EXIT)
+        self.assertFalse(app.running)
+        app.notify.assert_called_once_with("Device update installed; restarting")
+
     def test_update_requires_confirmation_before_running_installer_path(self):
         app = settings_app.SettingsApp.__new__(settings_app.SettingsApp)
         app.sounds = Mock()

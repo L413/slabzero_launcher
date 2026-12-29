@@ -1,0 +1,18 @@
+[Unit]
+Description=Install trusted SlabZero device updates
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/slabzero-device-updater.py
+Environment=DEBIAN_FRONTEND=noninteractive
+UMask=0077
+PrivateTmp=true
+ProtectHome=true
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=1h

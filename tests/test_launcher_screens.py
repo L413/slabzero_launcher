@@ -720,7 +720,7 @@ pygame.mixer.quit()
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_wsl_boot_uses_larger_audio_buffer(self):
+    def test_launcher_boot_uses_buffered_audio_matching_the_session(self):
         driver = r"""
 import collections, inspect, os, pygame, runpy, sys
 os.environ.update(SLABZERO_DESKTOP="1", SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
@@ -733,6 +733,8 @@ else:
     Uname = collections.namedtuple("Uname", "sysname nodename release version machine")
     os.uname = lambda: Uname(original_uname.sysname, original_uname.nodename,
                              "native-linux", original_uname.version, original_uname.machine)
+if sys.argv[2] == "compositor":
+    os.environ["SLABZERO_COMPOSITOR"] = "1"
 sys.path.insert(0, sys.argv[1])
 from helpers import cpu_profiles
 cpu_profiles.is_radxa = lambda: False
@@ -759,7 +761,7 @@ try:
 except SystemExit as error:
     if error.code not in (0, None): raise
 assert checked
-assert calls[0][0] == (44100, -16, 2, 2048 if sys.argv[2] == "wsl" else 512), calls
+assert calls[0][0] == (48000 if sys.argv[2] == "compositor" else 44100, -16, 2, 2048), calls
 """
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -768,7 +770,7 @@ assert calls[0][0] == (44100, -16, 2, 2048 if sys.argv[2] == "wsl" else 512), ca
             sfx = root / "assets" / "sfx"
             sfx.mkdir(parents=True)
             shutil.copyfile(ROOT / "assets" / "sfx" / "startup.wav", sfx / "startup.wav")
-            for mode in ("wsl", "native"):
+            for mode in ("wsl", "native", "compositor"):
                 with self.subTest(mode=mode):
                     result = subprocess.run([sys.executable, "-B", "-c", driver, str(root), mode],
                                             cwd=root, capture_output=True, text=True, timeout=15)
@@ -1281,6 +1283,60 @@ assert state["captured"]
                                     capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_image_slideshow_is_rendered_by_the_launcher_and_resets_for_app_menu(self):
+        driver = r'''
+import inspect, os, pygame, runpy, sys
+os.environ.update(SLABZERO_DESKTOP="1", SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
+sys.path.insert(0, sys.argv[1])
+from helpers import visual_preview, warp_transition
+visual_preview.START_DELAY_SEC = 0
+original_preview = visual_preview.VisualPreview
+visual_preview.VisualPreview = lambda size: original_preview(size, hold_sec=0.1, fade_sec=0.1)
+warp_transition.play_warp = lambda *args, **kwargs: None
+state = {"colors": set(), "menu": False, "done": False, "rates": set(), "volume": None}
+events = pygame.event.get
+def next_events():
+    result = events()
+    frame = inspect.currentframe().f_back
+    g = frame.f_globals
+    if frame.f_code.co_name != "<module>" or not g.get("running"):
+        return result
+    pixel = g["screen"].get_at((400, 150))[:3]
+    if pixel in ((255, 0, 0), (0, 0, 255)):
+        state["colors"].add(pixel)
+        volume = pygame.mixer.music.get_volume()
+        if state["volume"] is None:
+            state["volume"] = volume
+        assert volume == state["volume"], state
+    state["rates"].add(g["frame_rate"])
+    if len(state["colors"]) == 2 and not state["menu"]:
+        state["menu"] = True
+        result.append(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+    elif state["menu"] and g["modal_view"] == "menu" and g["visual_preview"].current is None:
+        state["done"] = True
+        result.append(pygame.event.Event(pygame.QUIT))
+    return result
+pygame.event.get = next_events
+try:
+    runpy.run_path(os.path.join(sys.argv[1], "launcher.py"), run_name="__main__")
+except SystemExit as error:
+    if error.code not in (0, None):
+        raise
+assert state["done"] and state["colors"] == {(255, 0, 0), (0, 0, 255)}, state
+assert 15 in state["rates"] and 60 in state["rates"], state
+'''
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prepare_power_test(root)
+            images = root / "content/Games/example/previews"
+            images.mkdir()
+            Image.new("RGB", (20, 10), "red").save(images / "01.png")
+            Image.new("RGB", (10, 20), "blue").save(images / "02.png")
+            result = subprocess.run([sys.executable, "-B", "-c", driver, str(root)], cwd=root,
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_home_back_is_ignored_but_closes_app_menu(self):
         driver = r"""
 import inspect
@@ -1305,7 +1361,8 @@ def events(*args, **kwargs):
     step = state["step"]
     if step == 0:
         if sys.argv[2] == "1":
-            g["compositor_games"] = {"background": object()}
+            from types import SimpleNamespace
+            g["compositor_games"] = {"background": SimpleNamespace(closing=False)}
             g["compositor_poll_games"] = lambda: None
             g["compositor_update_audio"] = lambda *a, **k: None
         g["hover_start_time"] = -123
@@ -2283,7 +2340,8 @@ def next_events():
         return result
     if state["step"] == 0:
         g["compositor_view"] = sys.argv[2]
-        g["compositor_games"] = {"game": object()}
+        from types import SimpleNamespace
+        g["compositor_games"] = {"game": SimpleNamespace(closing=False, elapsed=lambda: 0)}
         g["compositor_active"] = "game"
         g["compositor_poll_games"] = lambda: None
         g["compositor_update_audio"] = lambda *a, **k: None
