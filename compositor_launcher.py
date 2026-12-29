@@ -102,6 +102,14 @@ def run_launcher():
 
 
 def main():
+    if sys.argv[1:] == ["--controller-seat"]:
+        from helpers.controller_seat import run_controller_seat
+        try:
+            run_controller_seat()
+            return 0
+        except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"Cannot configure controller/touch-only input: {error}", file=sys.stderr)
+            return 1
     if sys.argv[1:] == ["--run-launcher"]:
         return run_launcher()
     if sys.argv[1:] in (["--toggle-overlay"], ["--screenshot"]):
@@ -115,11 +123,12 @@ def main():
             print(f"Cannot toggle the overlay: {error}", file=sys.stderr)
             return 1
     if sys.argv[1:]:
-        print("Usage: python3 compositor_launcher.py [--run-launcher|--toggle-overlay|--screenshot]", file=sys.stderr)
+        print("Usage: python3 compositor_launcher.py [--run-launcher|--controller-seat|--toggle-overlay|--screenshot]", file=sys.stderr)
         return 2
     command = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} --run-launcher"
     toggle_command = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} --toggle-overlay"
     screenshot_command = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} --screenshot"
+    seat_command = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} --controller-seat"
     is_wsl = bool(os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP")) or "microsoft" in os.uname().release.lower()
     centering, (display_width, display_height) = (
         start_wsl_centering() if is_wsl else (None, (0, 0))
@@ -135,6 +144,9 @@ default_border none
 default_floating_border none
 focus_follows_mouse no
 include ~/.config/sway/config.d/*
+seat seat0 fallback false
+exec {seat_command}
+exec_always swaymsg -t send_tick slabzero-controller-seat
 for_window [title="^Slab Zero - OS Environment$"] floating enable, move position 0 0
 for_window [title="^Slab Zero - Gallery$"] fullscreen enable, focus
 bindsym --no-repeat F12 exec {toggle_command}

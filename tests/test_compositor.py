@@ -5,6 +5,10 @@ import shutil
 import signal
 import socket
 import subprocess
+import struct
+import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -14,9 +18,150 @@ from helpers.compositor import (
     GameSession, game_arguments, get_volume, set_volume, should_start_compositor, sway_command,
     sync_game_audio, window_for_pid, window_for_process_group, window_is_visible, workspace_for_window,
 )
+from helpers import controller_seat
 
 
 class CompositorTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("sway"), "Sway is unavailable")
+    def test_real_sway_monitor_and_game_cursor_requests_without_pointer_capability(self):
+        def stop(process):
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryFile() as log:
+            runtime = Path(directory)
+            runtime.chmod(0o700)
+            env = dict(os.environ, HOME=directory, XDG_RUNTIME_DIR=directory,
+                       WLR_BACKENDS="headless", WLR_RENDERER="pixman", WLR_HEADLESS_OUTPUTS="1")
+            for name in ("SWAYSOCK", "WAYLAND_DISPLAY", "DISPLAY"):
+                env.pop(name, None)
+            root = Path(__file__).resolve().parents[1]
+            validated = subprocess.run(["sway", "--validate", "-c", str(root / "config/sway/config")],
+                                       env=env, capture_output=True, text=True, timeout=5)
+            self.assertEqual(validated.returncode, 0, validated.stdout + validated.stderr)
+            config = runtime / "sway.conf"
+            config.write_text("xwayland disable\noutput * mode 800x480\nseat seat0 fallback false\n"
+                              "exec_always swaymsg -t send_tick slabzero-controller-seat\n")
+            compositor = subprocess.Popen(["sway", "-c", str(config)], env=env,
+                                          stdout=log, stderr=subprocess.STDOUT)
+            monitor = None
+            try:
+                deadline = time.monotonic() + 5
+                sockets = []
+                while time.monotonic() < deadline:
+                    if compositor.poll() is not None:
+                        log.seek(0)
+                        self.fail(log.read(8192).decode(errors="replace"))
+                    sockets = list(runtime.glob("sway-ipc.*.sock"))
+                    if sockets:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(sockets, "Sway did not start")
+                session_env = dict(env, SWAYSOCK=str(sockets[0]))
+                monitor = subprocess.Popen(
+                    [sys.executable, "-B", str(root / "compositor_launcher.py"), "--controller-seat"],
+                    env=session_env, stdout=log, stderr=subprocess.STDOUT)
+                time.sleep(0.15)
+                if monitor.poll() is not None:
+                    log.seek(0)
+                    self.fail(log.read(8192).decode(errors="replace"))
+                wayland_socket = next(path for path in runtime.glob("wayland-*") if path.is_socket())
+                game = subprocess.run(
+                    [sys.executable, "-B", "-c",
+                     "import pygame; pygame.display.init(); pygame.display.set_mode((800,480)); "
+                     "pygame.mouse.set_visible(True); pygame.display.flip(); "
+                     "pygame.event.pump(); pygame.time.wait(100); pygame.quit()"],
+                    env=dict(session_env, WAYLAND_DISPLAY=wayland_socket.name, SDL_VIDEODRIVER="wayland"),
+                    capture_output=True, text=True, timeout=5)
+                self.assertEqual(game.returncode, 0, game.stdout + game.stderr)
+                subprocess.run(["swaymsg", "reload"], env=session_env,
+                               capture_output=True, text=True, check=True, timeout=2)
+                time.sleep(0.1)
+                self.assertIsNone(monitor.poll())
+                seats = subprocess.run(["swaymsg", "-r", "-t", "get_seats"], env=session_env,
+                                       capture_output=True, text=True, check=True, timeout=2)
+                self.assertEqual(json.loads(seats.stdout)[0]["capabilities"] & 1, 0)
+                stop(compositor)
+                self.assertEqual(monitor.wait(timeout=3), 0)
+            finally:
+                if monitor is not None:
+                    stop(monitor)
+                stop(compositor)
+
+    def test_controller_seat_attaches_keyboard_and_touch_on_startup_and_hotplug_without_polling(self):
+        def packet(data):
+            payload = json.dumps(data).encode()
+            return b"i3-ipc" + struct.pack("=II", len(payload), 2) + payload
+        stream = io.BytesIO(packet({"success": True}) + packet({
+            "change": "added", "input": {"type": "touch", "identifier": "touch2"}})
+            + packet({"first": False, "payload": "slabzero-controller-seat"})
+            + packet({"change": "exit"}))
+        keyboard = {"type": "keyboard", "identifier": "keyboard"}
+        touch = {"type": "touch", "identifier": "touch"}
+        mouse = {"type": "pointer", "identifier": "mouse"}
+        with patch.object(controller_seat.socket, "socket") as make_socket, \
+             patch.object(controller_seat.subprocess, "run", side_effect=[
+                 Mock(stdout=json.dumps([keyboard, touch, mouse])),
+                 Mock(stdout=json.dumps([keyboard, touch, mouse, {
+                     "type": "touch", "identifier": "touch2"}])),
+                 Mock(stdout=json.dumps([keyboard, touch, mouse, {
+                     "type": "touch", "identifier": "touch2"}]))]) as run, \
+             patch.object(controller_seat, "sway_command") as command, \
+             patch.dict(os.environ, {"SWAYSOCK": "/test-sway"}):
+            connection = make_socket.return_value.__enter__.return_value
+            connection.makefile.return_value = stream
+            controller_seat.run_controller_seat()
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual([call.args[0] for call in command.call_args_list], [
+            "seat seat0 fallback false", 'seat seat0 attach "keyboard"', 'seat seat0 attach "touch"',
+            'seat seat0 attach "touch2"', "seat seat0 fallback false",
+            'seat seat0 attach "keyboard"', 'seat seat0 attach "touch"',
+            'seat seat0 attach "touch2"'])
+        connection.connect.assert_called_once_with("/test-sway")
+        connection.sendall.assert_called_once()
+        self.assertEqual(connection.settimeout.call_args.args, (None,))
+
+    def test_controller_seat_excludes_shared_pointer_identifiers_and_resets_stale_attachments(self):
+        devices = [{"type": "keyboard", "identifier": "hybrid"},
+                   {"type": "pointer", "identifier": "hybrid"},
+                   {"type": "touchpad", "identifier": "trackpad"},
+                   {"type": "tablet_tool", "identifier": "tablet"},
+                   {"type": "keyboard", "identifier": "keys"}]
+        with patch.object(controller_seat.subprocess, "run", return_value=Mock(
+                stdout=json.dumps(devices))), \
+             patch.object(controller_seat, "sway_command") as command, \
+             patch("sys.stderr", new_callable=io.StringIO):
+            attached = {"hybrid"}
+            controller_seat.attach_inputs(attached)
+        self.assertEqual([call.args[0] for call in command.call_args_list],
+                         ["reload", 'seat seat0 attach "keys"'])
+        self.assertEqual(attached, {"keys"})
+
+    def test_controller_seat_reports_invalid_or_truncated_subscription_data(self):
+        for data in (b"i3", b"badipc" + struct.pack("=II", 2, 2) + b"{}",
+                     b"i3-ipc" + struct.pack("=II", 10, 2) + b"{}"):
+            with self.subTest(data=data), self.assertRaises(RuntimeError):
+                controller_seat.receive_event(io.BytesIO(data))
+        payload = b'{"success":true}'
+        with patch.object(controller_seat.socket, "socket") as make_socket, \
+             patch.object(controller_seat, "sway_command"), \
+             patch.object(controller_seat, "attach_inputs"), \
+             patch.dict(os.environ, {"SWAYSOCK": "/test-sway"}):
+            connection = make_socket.return_value.__enter__.return_value
+            connection.makefile.return_value = io.BytesIO(
+                b"i3-ipc" + struct.pack("=II", len(payload), 2) + payload)
+            with self.assertRaisesRegex(RuntimeError, "closed before shutdown"):
+                controller_seat.run_controller_seat()
+        with patch("compositor_launcher.sys.argv", ["compositor_launcher.py", "--controller-seat"]), \
+             patch.object(controller_seat, "run_controller_seat", side_effect=OSError("socket unavailable")), \
+             patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(main(), 1)
+        self.assertIn("socket unavailable", stderr.getvalue())
+
     def test_explicit_launcher_close_bypasses_relaunch_and_keeps_desktop(self):
         from helpers.launcher_control import CLOSE_LAUNCHER_EXIT
         with patch("compositor_launcher.subprocess.run", return_value=Mock(
@@ -131,6 +276,8 @@ class CompositorTests(unittest.TestCase):
         self.assertEqual(main(), 0)
         self.assertIn("bindsym --no-repeat F12 exec ", configs[0])
         self.assertIn("bindsym --no-repeat Print exec ", configs[0])
+        self.assertIn("seat seat0 fallback false", configs[0])
+        self.assertIn("--controller-seat", configs[0])
 
     @patch("compositor_launcher.select.select")
     @patch("compositor_launcher.subprocess.Popen")

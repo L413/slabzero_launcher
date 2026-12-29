@@ -238,9 +238,23 @@ Then run `sudo plymouth-set-default-theme -r` and
 `sudo update-initramfs -u -k all`. Remove `~/.hushlogin` if you want the MOTD back
 (only if it was created by this setup).
 
-The cursor is hidden in the launcher and bundled system menus, including
-Sway sessions. Games retain control of their own cursor; no compositor-wide
-cursor hiding is applied.
+The handheld Sway session is controller/touch-only: physical mouse, touchpad and tablet
+pointer devices are not attached to its input seat, so applications and games
+cannot bring back the system cursor through mouse movement or a cursor change.
+Keyboard and touchscreen devices are attached at startup, on hot-plug and after
+configuration reloads; gamepads remain handled directly by SDL.
+Devices sharing a keyboard and pointer
+identifier are excluded together. The input monitor blocks on Sway events
+instead of polling. This applies to both installed and manually started SlabZero
+Sway sessions, not other desktops; restart the Sway session after updating.
+Games that draw a cursor inside their own graphics, or applications that create
+software virtual-pointer devices, need their own cursor/input settings.
+The launcher and bundled system menus also hide their SDL cursor.
+
+Web File Manager opens connected gamepads and refreshes them on hot-plug.
+Press any button (including the D-pad), a key, or tap the screen to stop the
+server and return. Server shutdown uses bounded waits, including forced cleanup,
+and also runs if the menu encounters an error.
 
 ### Games
 

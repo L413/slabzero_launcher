@@ -29,7 +29,8 @@ os.environ["SLABZERO_DESKTOP"] = "1"
 platform.system = lambda: "Windows"
 sys.path.insert(0, sys.argv[1])
 state = {"seen": set(), "frame": 0, "step": 0, "pads": [], "sounds": [], "key": None, "warps": 0,
-         "rates": set(), "measuring": False, "renders": 0, "flips": 0, "idle_at": None}
+         "rates": set(), "measuring": False, "renders": 0, "flips": 0, "idle_at": None,
+         "opened": 0, "terminated": 0, "killed": 0, "waits": [], "menu_error": None}
 import time
 begun = time.monotonic()
 original_clock = pygame.time.Clock
@@ -65,7 +66,10 @@ if sys.argv[3] == "sounds":
 class Pad:
     def __init__(self, instance_id, name, x, y):
         self.instance_id, self.name, self.axes = instance_id, name, (x, y)
-    def init(self): pass
+        self.opened = False
+    def init(self):
+        self.opened = True
+        state["opened"] += 1
     def get_instance_id(self): return self.instance_id
     def get_name(self): return self.name
     def get_numaxes(self): return 2
@@ -74,6 +78,8 @@ class Pad:
 
 pygame.joystick.get_count = lambda: len(state["pads"])
 pygame.joystick.Joystick = lambda index: state["pads"][index]
+if sys.argv[3] in ("web-pad", "web-shutdown", "web-hat"):
+    state["pads"].append(Pad(1, "Built-in", 0, 0))
 font_class = pygame.font.Font
 class RecordingFont:
     def __init__(self, *args, **kwargs):
@@ -88,9 +94,19 @@ pygame.font.Font = RecordingFont
 
 class FakeProcess:
     def poll(self): return None
-    def terminate(self): pass
-    def wait(self, timeout=None): return 0
+    def terminate(self): state["terminated"] += 1
+    def kill(self): state["killed"] += 1
+    def wait(self, timeout=None):
+        state["waits"].append(timeout)
+        if sys.argv[3] == "web-shutdown" and not state["killed"]:
+            raise subprocess.TimeoutExpired("web-server", timeout)
+        return 0
 subprocess.Popen = lambda *args, **kwargs: FakeProcess()
+if sys.argv[3] == "web-error":
+    from helpers.aero_theme import AeroBackground
+    def fail_draw(*args):
+        raise RuntimeError("Injected menu draw failure")
+    AeroBackground.draw = fail_draw
 original_events = pygame.event.get
 def events(*args, **kwargs):
     result = original_events(*args, **kwargs)
@@ -98,7 +114,19 @@ def events(*args, **kwargs):
         assert not pygame.mouse.get_visible()
     state["frame"] += 1
     state["key"] = None
-    if sys.argv[3] == "idle":
+    if sys.argv[3].startswith("web-"):
+        mode = sys.argv[3]
+        if mode == "web-hotplug" and state["frame"] == 1:
+            state["pads"].append(Pad(1, "Hot-plugged", 0, 0))
+            result.append(pygame.event.Event(pygame.JOYDEVICEADDED, device_index=0))
+        elif state["frame"] >= 2:
+            if mode in ("web-pad", "web-hotplug", "web-shutdown") and state["pads"][0].opened:
+                result.append(pygame.event.Event(pygame.JOYBUTTONDOWN, button=1, instance_id=1))
+            elif mode == "web-hat":
+                result.append(pygame.event.Event(pygame.JOYHATMOTION, hat=0, value=(1, 0), instance_id=1))
+            elif mode == "web-touch":
+                result.append(pygame.event.Event(pygame.FINGERDOWN, touch_id=1, finger_id=1, x=0.5, y=0.5))
+    elif sys.argv[3] == "idle":
         if not state["measuring"] and time.monotonic() - begun >= 6:
             state["measuring"] = True
             state["start"] = time.monotonic()
@@ -144,11 +172,18 @@ try:
 except SystemExit as exc:
     if exc.code not in (0, None):
         raise
+except RuntimeError as exc:
+    if sys.argv[3] != "web-error":
+        raise
+    state["menu_error"] = str(exc)
 print("RESULT:" + json.dumps({"seen": sorted(state["seen"]), "step": state["step"],
                               "sounds": state["sounds"], "warps": state["warps"],
                               "rates": sorted(state["rates"]), "renders": state["renders"],
                               "flips": state["flips"], "idle_at": state["idle_at"],
-                              "cpu": state.get("cpu")}))
+                              "cpu": state.get("cpu"), "opened": state["opened"],
+                              "terminated": state["terminated"], "killed": state["killed"],
+                              "waits": state["waits"], "menu_error": state["menu_error"],
+                              "frame": state["frame"]}))
 """
 
 MANAGER_DRIVER = r"""
@@ -227,6 +262,33 @@ print("RESULT:" + json.dumps({"seen": sorted(state["seen"]), "scans": state["sca
 
 
 class SystemAppScreenTests(unittest.TestCase):
+    def test_web_manager_exits_with_existing_and_hotplugged_controllers(self):
+        for mode in ("web-pad", "web-hotplug"):
+            with self.subTest(mode=mode):
+                result = self.run_app(Path("content/System/web_manager/run.py"), mode)
+                self.assertGreaterEqual(result["opened"], 1, result)
+                self.assertEqual(result["frame"], 2, result)
+                self.assertEqual(result["terminated"], 1, result)
+
+    def test_web_manager_exits_with_dpad_or_touch(self):
+        for mode in ("web-hat", "web-touch"):
+            with self.subTest(mode=mode):
+                result = self.run_app(Path("content/System/web_manager/run.py"), mode)
+                self.assertEqual(result["frame"], 2, result)
+                self.assertEqual(result["terminated"], 1, result)
+
+    def test_web_manager_bounds_shutdown_and_cleans_up_after_menu_failure(self):
+        for mode in ("web-shutdown", "web-error"):
+            with self.subTest(mode=mode):
+                result = self.run_app(Path("content/System/web_manager/run.py"), mode)
+                self.assertEqual(result["terminated"], 1, result)
+                self.assertIn("exit", result["sounds"], result)
+                if mode == "web-shutdown":
+                    self.assertEqual(result["killed"], 1, result)
+                    self.assertEqual(result["waits"], [1, 1], result)
+                else:
+                    self.assertEqual(result["menu_error"], "Injected menu draw failure", result)
+
     def test_five_second_idle_boundary_and_input_noise(self):
         import pygame
         from helpers.frame_pacing import MenuFramePacer, activity_frame_rate

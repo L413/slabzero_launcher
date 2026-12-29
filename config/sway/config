@@ -3,6 +3,9 @@ default_border none
 default_floating_border none
 focus_follows_mouse no
 include ~/.config/sway/config.d/*
+seat seat0 fallback false
+exec ~/.local/bin/slabzero-compositor --controller-seat
+exec_always swaymsg -t send_tick slabzero-controller-seat
 set $mod Mod4
 
 for_window [title="^Slab Zero - Gallery$"] fullscreen enable, focus
