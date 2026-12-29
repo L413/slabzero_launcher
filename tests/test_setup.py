@@ -13,6 +13,21 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SetupTests(unittest.TestCase):
+    def test_initial_session_setup_always_provisions_protected_updates(self):
+        script = r'''
+source "$1"
+configure_user_session() { echo user; }
+configure_system_session() { echo system; }
+configure_device_updates() { echo updater; }
+configure_session
+'''
+        result = subprocess.run(
+            ["bash", "-c", script, "test", str(ROOT / "install.sh")],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["user", "system", "updater"])
+
     def test_device_update_provisioning_grants_only_the_fixed_service(self):
         script = r'''
 source "$1"

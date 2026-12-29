@@ -434,6 +434,75 @@ print("RESULT:" + json.dumps(state["items"]))
 
 
 class LauncherScreenTests(unittest.TestCase):
+    def test_legacy_settings_update_exit_never_opens_interactive_installer(self):
+        driver = r'''
+import inspect, os, pygame, runpy, subprocess, sys
+os.environ.update(SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy",
+                  SLABZERO_DESKTOP="1", SLABZERO_COMPOSITOR=sys.argv[2])
+sys.path.insert(0, sys.argv[1])
+state = {"step": 0, "calls": 0}
+original_events = pygame.event.get
+original_run = subprocess.run
+def legacy_settings(args, **kwargs):
+    assert args == "settings-test", args
+    state["calls"] += 1
+    return subprocess.CompletedProcess(args, 77)
+def no_restart(*args):
+    raise AssertionError("Legacy update must not restart into an installer")
+def events(*args, **kwargs):
+    result = original_events(*args, **kwargs)
+    frame = inspect.currentframe().f_back
+    g = frame.f_globals
+    if frame.f_code.co_name != "<module>" or not g.get("running"):
+        return result
+    if g["current_time"] > 7000:
+        raise AssertionError((state, g["startup_music_pending"], g["modal_view"],
+                              [[item["name"] for item in category["items"]]
+                               for category in g["categories"]]))
+    if state["step"] == 0:
+        if g["current_time"] < g["input_lockout_until"] or g["startup_music_pending"]:
+            return result
+        for index, category in enumerate(g["categories"]):
+            for item_index, item in enumerate(category["items"]):
+                if item["name"] == "Settings":
+                    g["cat_idx"] = index
+                    g["item_indices"][index] = item_index
+        subprocess.run = legacy_settings
+        os.execv = no_restart
+        g["play_launch_transition"] = lambda *args: None
+        result.append(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+        state["step"] = 1
+    elif state["step"] == 1 and state["calls"]:
+        assert "--enable-device-updates" in g["library_notice"], g["library_notice"]
+        assert state["calls"] == 1
+        subprocess.run = original_run
+        state["step"] = 2
+    elif state["step"] == 2 and g["current_time"] >= g["input_lockout_until"]:
+        result.append(pygame.event.Event(pygame.QUIT))
+        state["step"] = 3
+    return result
+pygame.event.get = events
+try:
+    runpy.run_path(os.path.join(sys.argv[1], "launcher.py"), run_name="__main__")
+except SystemExit as error:
+    assert error.code in (0, None), error
+assert state["step"] == 3, state
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prepare_power_test(root)
+            settings = root / "content/System/settings"
+            settings.mkdir()
+            (settings / "app.json").write_text(
+                json.dumps({"name": "Settings", "exec": "settings-test"}))
+            for compositor in ("0", "1"):
+                with self.subTest(compositor=compositor):
+                    result = subprocess.run(
+                        [sys.executable, "-B", "-c", driver, str(root), compositor],
+                        cwd=root, capture_output=True, text=True, timeout=15,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_returning_from_app_plays_resume(self):
         driver = r"""
 import inspect, os, pygame, runpy, subprocess, sys

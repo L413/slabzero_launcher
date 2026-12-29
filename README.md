@@ -122,9 +122,10 @@ service immediately. These steps do not guarantee a particular boot time.
 
 ### Passwordless controller-only updates
 
-After this revision has been published to the repository's `main` branch,
-enable the protected updater **once over SSH or with a keyboard**, logged in
-as the normal launcher user:
+Fresh full installations automatically provision the protected updater.
+For an existing device where `systemctl show slabzero-update.service -p LoadState`
+reports `not-found`, enable it **once over SSH or with a keyboard**, logged in
+as the normal launcher user, after updating the checkout:
 
 ```sh
 cd ~/slabzero_launcher
@@ -134,6 +135,8 @@ git pull --ff-only
 
 This initial setup still requires your sudo password. It cannot safely grant
 itself administrator access without that authorization. No password is saved.
+`--enable-device-updates` installs only the protected updater and its permission
+rule; it does not reinstall packages or rebuild Moonlight.
 Restart the launcher after setup. Subsequent **Settings > System & Power >
 Check for Updates** operations need only controller confirmation, not a keyboard
 or password. Settings stays visible while installation runs and restarts the
@@ -395,11 +398,12 @@ and Settings to apply changes. All named keys are required.
 
 Settings are stored in `config/settings_config.json`. Update checks fetch
 remote Git metadata first. When a change is available, Settings asks for
-confirmation, performs a fast-forward-only `git pull`, and opens a terminal to
-run `install.sh` so package and system configuration changes are applied.
-With the optional protected updater enabled, it instead installs system
-changes through the fixed-upstream service and fast-forwards to that exact
-revision without opening a terminal or requesting a password.
+confirmation, installs system changes through the protected fixed-upstream
+service, and fast-forwards to that exact revision without opening a terminal
+or requesting a password. If the protected updater has not been provisioned,
+Settings reports the one-time SSH setup command instead of opening an
+interactive installer. A missing or denied permission is reported; there is
+no fallback to password-prompting administrator commands.
 Device-local settings are preserved automatically during an update, and Settings
 does not save new options while the update is running. Git still refuses updates
 that would overwrite other conflicting local files; commit or back those up

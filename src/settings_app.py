@@ -29,7 +29,6 @@ CATEGORIES = ("Wi-Fi", "Display", "Audio", "Moonlight", "Controller Test", "Syst
 SIDEBAR_SPACING = 50
 RESTART_EXIT = 75
 SETUP_EXIT = 76
-INSTALL_EXIT = 77
 
 
 class SettingsApp:
@@ -164,10 +163,8 @@ class SettingsApp:
                     self.notify("Already up to date")
             elif kind == "update":
                 if result:
-                    managed = service.device_updates_enabled()
-                    self.notify("Device update installed; restarting" if managed
-                                else "Update downloaded; running installer")
-                    self.exit_code = RESTART_EXIT if managed else INSTALL_EXIT
+                    self.notify("Device update installed; restarting")
+                    self.exit_code = RESTART_EXIT
                     self.running = False
                 else:
                     self.notify("Repository did not change; nothing to install")
@@ -508,7 +505,7 @@ class SettingsApp:
         if action == "update":
             self.submit("update_check", service.check_for_updates)
         elif action == "install update":
-            self.submit("update", service.update_repository)
+            self.submit("update", service.update_repository, True)
         elif action == "disconnect Wi-Fi":
             self.submit("wifi_disconnect", service.disconnect_wifi, self.confirm_data)
         elif action == "forget Bluetooth device":

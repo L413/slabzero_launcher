@@ -421,8 +421,11 @@ def _preserve_device_settings():
         print(f"Device settings preserved; backup: {backup}", file=sys.stderr)
 
 
-def update_repository():
+def update_repository(require_managed=False):
     managed = device_updates_enabled()
+    if require_managed and not managed:
+        raise RuntimeError("Protected updater is not installed. Run ./install.sh "
+                           "--enable-device-updates once over SSH as the launcher user.")
     if managed:
         try:
             run(["sudo", "-n", "/usr/bin/systemctl", "start", "slabzero-update.service"], timeout=3700)

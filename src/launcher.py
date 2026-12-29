@@ -1854,22 +1854,10 @@ while running:
                     if is_system and target_name == "settings" and result.returncode == 76:
                         wizard_requested = True
                     if is_system and target_name == "settings" and result.returncode == 77:
-                        if IS_COMPOSITOR:
-                            subprocess.run(
-                                [
-                                    "foot", "-T", "Slab Zero Update", "--",
-                                    "bash", "-c",
-                                    'cd "$1" && ./install.sh; status=$?; '
-                                    'printf "\\nInstaller exited with %s. Press Enter to return.\\n" "$status"; '
-                                    'read -r; exit "$status"',
-                                    "slabzero-update", BASE_DIR,
-                                ],
-                                check=False,
-                            )
-                        else:
-                            subprocess.run([os.path.join(BASE_DIR, "install.sh")], cwd=BASE_DIR,
-                                           check=False)
-                        os.execv(sys.executable, [sys.executable, os.path.join(BASE_DIR, "launcher.py")])
+                        library_notice = ("Enable protected updates once over SSH: "
+                                          "./install.sh --enable-device-updates")
+                        library_notice_until = pygame.time.get_ticks() + 15000
+                        print(library_notice, file=sys.stderr)
                 finally:
                     if preserve_display:
                         try:

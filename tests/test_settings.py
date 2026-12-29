@@ -306,6 +306,13 @@ class SettingsServicesTests(unittest.TestCase):
              patch.object(service, "run", side_effect=["same", "", "", "same"]):
             self.assertFalse(service.update_repository())
 
+    def test_controller_update_without_provisioning_never_downloads_or_runs_installer(self):
+        with patch.object(service, "device_updates_enabled", return_value=False), \
+             patch.object(service, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "--enable-device-updates"):
+                service.update_repository(require_managed=True)
+            run.assert_not_called()
+
     def test_update_check_fetches_and_compares_upstream_without_pulling(self):
         with patch.object(service, "device_updates_enabled", return_value=False), \
              patch.object(service, "run", side_effect=["", "old", "new"]) as run:
@@ -832,7 +839,22 @@ class SettingsUiTests(unittest.TestCase):
         self.assertFalse(app.running)
         app.notify.assert_called_once_with("Device update installed; restarting")
 
-    def test_update_requires_confirmation_before_running_installer_path(self):
+    def test_missing_protected_updater_keeps_settings_open_and_reports_setup(self):
+        app = settings_app.SettingsApp.__new__(settings_app.SettingsApp)
+        app.future = Mock()
+        app.future.result.side_effect = RuntimeError(
+            "Protected updater is not installed. Run ./install.sh --enable-device-updates once over SSH.")
+        app.future_kind = "update"
+        app.pending_query = None
+        app.notify = Mock()
+        app.running = True
+        app.exit_code = 0
+        app.poll()
+        self.assertTrue(app.running)
+        self.assertEqual(app.exit_code, 0)
+        self.assertIn("--enable-device-updates", app.notify.call_args.args[0])
+
+    def test_update_requires_confirmation_before_running_protected_update(self):
         app = settings_app.SettingsApp.__new__(settings_app.SettingsApp)
         app.sounds = Mock()
         app.submit = Mock()
@@ -843,7 +865,7 @@ class SettingsUiTests(unittest.TestCase):
         app.confirm = "install update"
         app.submit.reset_mock()
         app.confirm_action()
-        app.submit.assert_called_once_with("update", service.update_repository)
+        app.submit.assert_called_once_with("update", service.update_repository, True)
 
     def test_launcher_behavior_settings_persist_and_apply_autostart(self):
         with tempfile.TemporaryDirectory() as directory:

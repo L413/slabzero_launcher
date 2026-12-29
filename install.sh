@@ -222,6 +222,7 @@ EOF
 configure_session() {
     configure_user_session
     configure_system_session
+    configure_device_updates
 }
 
 configure_device_updates() {
@@ -417,6 +418,11 @@ main() {
         return
     fi
     WORK_DIR="$(mktemp -d)"
+    if [[ "$enable_updates" == true ]]; then
+        configure_device_updates
+        status "Protected updater enabled. Restart the launcher to use controller-only updates."
+        return
+    fi
     if [[ "$SYSTEM_UPDATE" == true ]]; then
         sudo() {
             if [[ "$1" == apt-get ]]; then
@@ -436,9 +442,6 @@ main() {
     fi
     install_system
     configure_session
-    if [[ "$enable_updates" == true ]]; then
-        configure_device_updates
-    fi
     if [[ "$boot_splash" == true ]]; then
         configure_boot_splash
     fi
