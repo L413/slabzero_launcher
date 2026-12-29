@@ -10,6 +10,7 @@ import subprocess
 import signal
 import uuid
 import threading
+import atexit
 from functools import lru_cache
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -32,6 +33,7 @@ if should_start_compositor(IS_WSL, os.environ):
 import pygame
 from helpers.app_icons import AppIconLoader, cached_icon_scale, draw_visible_icon
 from helpers.controller_support import button_for_event, refresh_joysticks, reload_button_preferences
+from helpers.display_power import DisplayPower
 from helpers.aero_theme import AeroBackground, copy_frame_to_display, night_active
 from helpers.cpu_profiles import apply_profile, is_radxa
 from helpers.battery_monitor import (
@@ -47,6 +49,7 @@ from helpers.theme import color as theme_color
 from helpers.version import read_version
 from helpers.visual_preview import VisualPreview
 from helpers.warp_transition import play_warp as transition_warp
+from helpers.wake_input import WakeInputFilter, wake_input
 from helpers.wifi_status import draw_wifi_icon, read_wifi_status
 
 # ==============================================================================
@@ -1339,6 +1342,17 @@ def present_home_frame():
 # MAIN EVENT LOOP
 # ==============================================================================
 running = True
+display_power = DisplayPower()
+atexit.register(display_power.wake)
+wake_filter = WakeInputFilter(STICK_DEADZONE)
+
+
+def terminate_launcher(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+signal.signal(signal.SIGTERM, terminate_launcher)
+signal.signal(signal.SIGINT, terminate_launcher)
 startup_music_pending = True
 frame_rate = system_config["launcher_fps"]
 foreground = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
@@ -1395,7 +1409,10 @@ while running:
         elif not critical_dismissed:
             critical_warning = True
             if is_screensaver or is_blanked or is_dimmed:
-                apply_hardware_brightness(SYSTEM_BRIGHTNESS)
+                if is_blanked:
+                    display_power.wake()
+                else:
+                    apply_hardware_brightness(SYSTEM_BRIGHTNESS)
                 is_screensaver = is_blanked = is_dimmed = False
                 last_input_time = current_time
 
@@ -1441,6 +1458,17 @@ while running:
     # --- 1. EVENT POLLING & WAKE LOGIC ---
     input_locked = current_time < input_lockout_until
     events = pygame.event.get()
+    wake_filter.deadzone = STICK_DEADZONE
+    if is_blanked and any(wake_input(event) for event in events):
+        display_power.wake()
+        if is_screensaver and resume_sfx:
+            resume_sfx.play()
+        is_screensaver = is_dimmed = is_blanked = False
+        last_input_time = current_time
+        active_held_dir = None
+        events = wake_filter.consume_wake_events(events)
+    else:
+        events = wake_filter.filter(events)
     frame_rate = activity_frame_rate(system_config, last_input_time, current_time)
     active_events = any(meaningful_input(event, STICK_DEADZONE) for event in events)
     if active_events or home_warp_pending or startup_music_pending:
@@ -1573,12 +1601,13 @@ while running:
     # Directional Hold State
     raw_direction = None
     keys = pygame.key.get_pressed()
-    if not input_locked and keys[pygame.K_RIGHT]: raw_direction = "RIGHT"; input_detected = True
-    elif not input_locked and keys[pygame.K_LEFT]: raw_direction = "LEFT"; input_detected = True
-    elif not input_locked and keys[pygame.K_DOWN]: raw_direction = "DOWN"; input_detected = True
-    elif not input_locked and keys[pygame.K_UP]: raw_direction = "UP"; input_detected = True
+    direction_locked = input_locked or wake_filter.blocks_direction
+    if not direction_locked and keys[pygame.K_RIGHT]: raw_direction = "RIGHT"; input_detected = True
+    elif not direction_locked and keys[pygame.K_LEFT]: raw_direction = "LEFT"; input_detected = True
+    elif not direction_locked and keys[pygame.K_DOWN]: raw_direction = "DOWN"; input_detected = True
+    elif not direction_locked and keys[pygame.K_UP]: raw_direction = "UP"; input_detected = True
 
-    if not input_locked and not raw_direction and joysticks:
+    if not direction_locked and not raw_direction and joysticks:
         for joy in joysticks:
             if joy.get_numhats() > 0:
                 hx, hy = joy.get_hat(0)
@@ -1588,7 +1617,7 @@ while running:
                 elif hy == 1: raw_direction = "UP"
                 if raw_direction: break
 
-    if not input_locked and not raw_direction and joysticks:
+    if not direction_locked and not raw_direction and joysticks:
         for joy in joysticks:
             if joy.get_numaxes() >= 2:
                 ax_x = joy.get_axis(0)
@@ -1639,8 +1668,10 @@ while running:
     idle_ms = current_time - last_input_time
     if critical_warning:
         last_input_time = current_time
-    elif idle_ms > IDLE_BLANK_MS and not is_blanked:
-        apply_hardware_brightness(0)
+    elif idle_ms >= IDLE_BLANK_MS and not is_blanked:
+        if is_dimmed:
+            apply_hardware_brightness(SYSTEM_BRIGHTNESS)
+        display_power.sleep()
         is_blanked = True
         is_dimmed = True
     elif idle_ms > SCREENSAVER_IDLE_MS and not is_screensaver and not is_blanked:
@@ -2236,6 +2267,7 @@ while running:
         startup_music_pending = False
         start_bgm()
 
+display_power.wake()
 visual_preview.update(None, pygame.time.get_ticks())
 if shutdown_sfx:
     if pygame.mixer.get_init():

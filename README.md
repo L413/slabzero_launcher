@@ -429,6 +429,11 @@ launcher and shared system-app controls. Select **Test controller** to test
 all buttons without activating settings; press Start or Esc to leave test mode.
 Use left/right on that row to choose a connected controller. Brightness and sleep settings are
 retained; applying brightness requires write access to the backlight device.
+At full sleep timeout the launcher powers off Sway outputs and, when available
+and writable, the hardware backlight. Keyboard, controller, mouse or touch
+input wakes the display without activating the menu. Sway and backlight errors
+are reported in the launcher log; backlight control requires device permissions.
+HDMI power-off depends on the display and driver supporting Sway output power.
 
 On a Radxa Zero 3, the setup wizard appears automatically until completed.
 It can also be reopened through **Maintenance > Run Setup Wizard**. Connect
@@ -670,8 +675,8 @@ pauses while a game runs. Startup and shutdown transitions wait for their sounds
 
 On the home screen, connected charging power adds bright bubbles and a pulsing
 battery glow. After three minutes without input, a bubble-and-clock screensaver
-fades in; the configured sleep timeout can blank the screen sooner. Press a
-button to wake it. The startup animation does not replace the startup sound.
+fades in; the configured sleep timeout can power off the display sooner. Input
+wakes it without activating the menu. The startup animation does not replace the startup sound.
 
 Settings > Display offers a scheduled Night Mode. Enable it and adjust its
 24-hour start and end times with left/right in 30-minute increments; equal times
