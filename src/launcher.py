@@ -39,6 +39,7 @@ from helpers.battery_monitor import (
 )
 from helpers.library_state import load_library_state, save_library_state
 from helpers.menu_sounds import load_sfx, load_sfx_volumes, sound_paths
+from helpers.frame_pacing import activity_frame_rate, meaningful_input
 from helpers.render_cache import CachedFont, filled_surface, rounded_panel
 from helpers.settings_store import load_settings
 from helpers.theme import color as theme_color
@@ -1427,15 +1428,12 @@ while running:
     # --- 1. EVENT POLLING & WAKE LOGIC ---
     input_locked = current_time < input_lockout_until
     events = pygame.event.get()
-    frame_rate = system_config["idle_fps"]
-    active_events = any(
-        event.type not in (pygame.JOYAXISMOTION, pygame.MOUSEMOTION)
-        or (event.type == pygame.JOYAXISMOTION and event.axis in (0, 1)
-            and abs(event.value) > STICK_DEADZONE)
-        for event in events
-    )
+    frame_rate = activity_frame_rate(system_config, last_input_time, current_time)
+    active_events = any(meaningful_input(event, STICK_DEADZONE) for event in events)
     if active_events or home_warp_pending or startup_music_pending:
         frame_rate = system_config["launcher_fps"]
+    if active_events:
+        last_input_time = current_time
     joysticks = refresh_joysticks(joysticks, events)
     if input_locked:
         if IS_COMPOSITOR:

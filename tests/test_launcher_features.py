@@ -199,7 +199,7 @@ class WarpTransitionTests(unittest.TestCase):
             self.assertEqual(screen.get_at((40, 24))[:3], (0, 0, 0))
             presenter.present(screen)
             presenter.present(screen)
-            warp.assert_called_once_with(screen, entering=True)
+            warp.assert_called_once_with(screen, entering=True, fps=60)
             self.assertEqual(flip.call_count, 2)
 
 

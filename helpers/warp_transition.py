@@ -102,7 +102,8 @@ def play_warp(screen, entering, center=None, duration_ms=260, presenter=None, fp
 
 
 class WarpPresenter:
-    def __init__(self, screen=None):
+    def __init__(self, screen=None, fps=60):
+        self.fps = fps
         self.pending = os.environ.get("SLABZERO_LAUNCHER_PARENT") == "1"
         if self.pending and screen is not None:
             screen.fill((0, 0, 0))
@@ -111,6 +112,6 @@ class WarpPresenter:
     def present(self, screen):
         if self.pending:
             self.pending = False
-            play_warp(screen, entering=True)
+            play_warp(screen, entering=True, fps=self.fps)
         else:
             pygame.display.flip()

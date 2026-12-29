@@ -1,4 +1,5 @@
 import json
+import importlib.util
 import io
 import os
 from pathlib import Path
@@ -27,7 +28,25 @@ os.environ["SDL_AUDIODRIVER"] = "dummy"
 os.environ["SLABZERO_DESKTOP"] = "1"
 platform.system = lambda: "Windows"
 sys.path.insert(0, sys.argv[1])
-state = {"seen": set(), "frame": 0, "step": 0, "pads": [], "sounds": [], "key": None, "warps": 0}
+state = {"seen": set(), "frame": 0, "step": 0, "pads": [], "sounds": [], "key": None, "warps": 0,
+         "rates": set(), "measuring": False, "renders": 0, "flips": 0, "idle_at": None}
+import time
+begun = time.monotonic()
+original_clock = pygame.time.Clock
+class Clock:
+    def __init__(self): self.clock = original_clock()
+    def tick(self, rate=0):
+        state["rates"].add(rate)
+        if rate == 5 and state["idle_at"] is None:
+            state["idle_at"] = pygame.time.get_ticks()
+        return self.clock.tick(rate)
+    def __getattr__(self, name): return getattr(self.clock, name)
+pygame.time.Clock = Clock
+original_flip = pygame.display.flip
+def flip():
+    if state["measuring"]: state["flips"] += 1
+    return original_flip()
+pygame.display.flip = flip
 from helpers import menu_sounds, warp_transition
 original_warp = warp_transition.play_warp
 def record_warp(*args, **kwargs):
@@ -61,6 +80,7 @@ class RecordingFont:
         self.font = font_class(*args, **kwargs)
     def render(self, text, *args, **kwargs):
         state["seen"].add(text)
+        if state["measuring"]: state["renders"] += 1
         return self.font.render(text, *args, **kwargs)
     def __getattr__(self, name):
         return getattr(self.font, name)
@@ -78,7 +98,16 @@ def events(*args, **kwargs):
         assert not pygame.mouse.get_visible()
     state["frame"] += 1
     state["key"] = None
-    if sys.argv[3] == "sounds":
+    if sys.argv[3] == "idle":
+        if not state["measuring"] and time.monotonic() - begun >= 6:
+            state["measuring"] = True
+            state["start"] = time.monotonic()
+            state["cpu_start"] = time.process_time()
+        elif state["measuring"] and time.monotonic() - state["start"] >= 2:
+            state["cpu"] = 100 * (time.process_time() - state["cpu_start"]) / (
+                time.monotonic() - state["start"])
+            result.append(pygame.event.Event(pygame.QUIT))
+    elif sys.argv[3] == "sounds":
         if state["frame"] < 3:
             return result
         keys = (pygame.K_DOWN, pygame.K_RETURN, pygame.K_ESCAPE)
@@ -116,7 +145,10 @@ except SystemExit as exc:
     if exc.code not in (0, None):
         raise
 print("RESULT:" + json.dumps({"seen": sorted(state["seen"]), "step": state["step"],
-                              "sounds": state["sounds"], "warps": state["warps"]}))
+                              "sounds": state["sounds"], "warps": state["warps"],
+                              "rates": sorted(state["rates"]), "renders": state["renders"],
+                              "flips": state["flips"], "idle_at": state["idle_at"],
+                              "cpu": state.get("cpu")}))
 """
 
 MANAGER_DRIVER = r"""
@@ -195,6 +227,87 @@ print("RESULT:" + json.dumps({"seen": sorted(state["seen"]), "scans": state["sca
 
 
 class SystemAppScreenTests(unittest.TestCase):
+    def test_five_second_idle_boundary_and_input_noise(self):
+        import pygame
+        from helpers.frame_pacing import MenuFramePacer, activity_frame_rate
+        settings = {"idle_fps": 7, "launcher_fps": 37, "deadzone": 0.55}
+        self.assertEqual(activity_frame_rate(settings, 100, 5099), 37)
+        self.assertEqual(activity_frame_rate(settings, 100, 5100), 7)
+        self.assertEqual(activity_frame_rate(settings, 100, 5100, animating=True), 37)
+        with patch("pygame.time.get_ticks", return_value=100):
+            pacer = MenuFramePacer(settings)
+        with patch("pygame.time.get_ticks", return_value=5100):
+            noise = [pygame.event.Event(pygame.JOYAXISMOTION, axis=0, value=0.03),
+                     pygame.event.Event(pygame.MOUSEMOTION, pos=(0, 0)),
+                     pygame.event.Event(pygame.JOYHATMOTION, value=(0, 0))]
+            self.assertEqual(pacer.rate(noise), 7)
+            self.assertEqual(pacer.rate([pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RIGHT)]), 37)
+        with patch("pygame.time.get_ticks", return_value=10100):
+            self.assertEqual(pacer.rate(), 7)
+            self.assertEqual(pacer.rate(active=True), 37)
+
+    def test_bundled_menus_idle_at_five_fps_without_repeated_font_rendering(self):
+        for folder, filename in (("file_manager", "run.py"), ("web_manager", "run.py"),
+                                 ("gallery", "app.py")):
+            with self.subTest(app=folder):
+                result = self.run_app(Path("content") / "System" / folder / filename, "idle")
+                self.assertEqual(result["rates"], [5, 30], result)
+                self.assertGreaterEqual(result["idle_at"], 5000, result)
+                self.assertLess(result["idle_at"], 5500, result)
+                self.assertLessEqual(result["flips"], 14, result)
+                self.assertEqual(result["renders"], 0, result)
+
+    def test_wifi_handover_is_staged_and_rejects_missing_credentials(self):
+        spec = importlib.util.spec_from_file_location(
+            "wifi_handover", ROOT / "scripts/configure-wifi-networkmanager.py")
+        handover = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(handover)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            netplan = root / "etc/netplan"
+            netplan.mkdir(parents=True)
+            generator = root / "usr/libexec/netplan/generate"
+            generator.parent.mkdir(parents=True)
+            generator.touch()
+            original = b"network:\n  version: 2\n"
+            config = netplan / "50-cloud-init.yaml"
+            config.write_bytes(original)
+            calls = []
+            def command(args):
+                calls.append(args)
+                if args[0] == "netplan":
+                    staging = Path(args[args.index("--root-dir") + 1])
+                    if args[1] == "get":
+                        if args[-1].endswith("access-points"):
+                            return "Example: {}"
+                        if args[-1].endswith("renderer"):
+                            return "NetworkManager"
+                        return "null"
+                return ""
+            with patch.object(handover, "command", side_effect=command):
+                backup = handover.prepare_handover(root)
+            self.assertEqual((backup / "etc/netplan/50-cloud-init.yaml").read_bytes(), original)
+            self.assertEqual(backup.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(config.read_bytes(), original)
+            override = netplan / "99-slabzero-wifi.yaml"
+            self.assertEqual(override.stat().st_mode & 0o777, 0o600)
+            self.assertIn(b"NetworkManager", override.read_bytes())
+            self.assertEqual(calls[-1], ["systemctl", "enable", "NetworkManager.service"])
+            self.assertTrue(all("--root-dir" in call for call in calls[:-1]))
+            prepared = config.read_bytes()
+            with patch.object(handover, "command", return_value="null"):
+                with self.assertRaisesRegex(RuntimeError, "no Wi-Fi credentials"):
+                    handover.prepare_handover(root)
+            self.assertEqual(config.read_bytes(), prepared)
+            def invalid_staging(args):
+                if args[0] == str(generator):
+                    raise RuntimeError("Invalid staged config")
+                return command(args)
+            with patch.object(handover, "command", side_effect=invalid_staging):
+                with self.assertRaisesRegex(RuntimeError, "Invalid staged config"):
+                    handover.prepare_handover(root)
+            self.assertEqual(config.read_bytes(), prepared)
+
     def test_launcher_started_system_apps_warp_in_once(self):
         with patch.dict(os.environ, {"SLABZERO_LAUNCHER_PARENT": "1"}):
             for folder in ("file_manager", "web_manager"):

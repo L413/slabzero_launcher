@@ -567,12 +567,27 @@ class ConnectivityServicesTests(unittest.TestCase):
         for radio, devices, message in (
                 ("disabled", "wlan0:wifi:unavailable", ""),
                 ("enabled", "", "No Wi-Fi adapter"),
-                ("enabled", "wlan0:wifi:unmanaged", "NetworkManager must manage")):
+                ("enabled", "wlan0:wifi:unmanaged", "next-boot Wi-Fi setup")):
             with self.subTest(devices=devices), patch.object(service, "is_wsl", return_value=False), \
+                 patch.object(service.shutil, "which", return_value=None), \
                  patch.object(service, "run", side_effect=[radio, devices]) as run:
                 state = service.scan_wifi()
                 self.assertIn(message, state.error)
                 self.assertEqual(run.call_count, 2)
+
+    def test_unmanaged_wifi_displays_external_connection_without_changing_ownership(self):
+        with patch.object(service, "is_wsl", return_value=False), \
+             patch.object(service.shutil, "which", return_value="/usr/bin/tool"), \
+             patch.object(service, "run", side_effect=[
+                 "enabled", "wlan0:wifi:unmanaged",
+                 "Connected to aa:bb:cc:dd:ee:ff\n\tSSID: Home Wi-Fi\n",
+                 '[{"addr_info": [{"family": "inet", "local": "192.168.1.8"}]}]',
+             ]) as run:
+            state = service.scan_wifi()
+        self.assertEqual((state.ssid, state.ip), ("Home Wi-Fi", "192.168.1.8"))
+        self.assertIn("next-boot", state.error)
+        self.assertEqual(run.call_count, 4)
+        self.assertFalse(state.networks)
 
     def test_saved_wifi_reuses_credentials_and_radio_actions_are_scoped(self):
         network = dict(ssid="Home", security="WPA2", uuid="saved-uuid", device="wlan0")
@@ -864,7 +879,7 @@ class SettingsUiTests(unittest.TestCase):
                 try:
                     app.draw()
                     app.draw()
-                    warp.assert_called_once_with(app.screen, entering=True)
+                    warp.assert_called_once_with(app.screen, entering=True, fps=30)
                 finally:
                     app.worker.shutdown(wait=True, cancel_futures=True)
                     pygame.quit()

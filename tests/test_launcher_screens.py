@@ -1309,7 +1309,7 @@ def next_events():
             state["volume"] = volume
         assert volume == state["volume"], state
     state["rates"].add(g["frame_rate"])
-    if len(state["colors"]) == 2 and not state["menu"]:
+    if len(state["colors"]) == 2 and 5 in state["rates"] and not state["menu"]:
         state["menu"] = True
         result.append(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
     elif state["menu"] and g["modal_view"] == "menu" and g["visual_preview"].current is None:

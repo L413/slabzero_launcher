@@ -131,7 +131,24 @@ def scan_wifi(rescan=True):
         addresses = run(["nmcli", "-g", "IP4.ADDRESS", "device", "show", state.device]).splitlines()
         state.ip = addresses[0].split("/")[0] if addresses else "Unavailable"
     if device[2] == "unmanaged":
-        state.error = f"{state.device} is unmanaged; NetworkManager must manage this Wi-Fi adapter"
+        state.ssid = "Managed outside NetworkManager"
+        state.error = f"{state.device} unmanaged: use next-boot Wi-Fi setup (README)"
+        if shutil.which("iw"):
+            try:
+                link = run(["iw", "dev", state.device, "link"])
+                for line in link.splitlines():
+                    if line.lstrip().startswith("SSID: "):
+                        state.ssid = line.lstrip()[6:]
+            except RuntimeError as error:
+                print(f"Cannot read externally managed Wi-Fi: {error}", file=sys.stderr)
+        if shutil.which("ip"):
+            try:
+                addresses = json.loads(run(["ip", "-j", "address", "show", "dev", state.device]))
+                state.ip = next((address["local"] for item in addresses
+                                 for address in item.get("addr_info", [])
+                                 if address.get("family") == "inet"), "Unavailable")
+            except (RuntimeError, ValueError, KeyError, TypeError) as error:
+                print(f"Cannot read externally managed Wi-Fi address: {error}", file=sys.stderr)
         return state
     if not state.enabled:
         return state

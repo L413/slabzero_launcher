@@ -16,6 +16,8 @@ from helpers import bluetooth_audio, file_drop
 from helpers.controller_support import button_for_event, refresh_joysticks, reload_button_preferences
 from helpers.cpu_profiles import PROFILES, apply_profile
 from helpers.menu_sounds import MenuSounds, keyboard_sound
+from helpers.frame_pacing import MenuFramePacer
+from helpers.render_cache import CachedFont, filled_surface
 from helpers.settings_store import FPS_LIMITS, load_settings, save_settings
 from helpers.theme import color as theme_color
 from helpers.warp_transition import WarpPresenter
@@ -38,9 +40,9 @@ class SettingsApp:
         pygame.mouse.set_visible(False)
         self.warp_presenter = WarpPresenter(self.screen)
         pygame.display.set_caption("Slab Zero - Settings")
-        self.font = pygame.font.Font(None, 25)
-        self.small = pygame.font.Font(None, 20)
-        self.title_font = pygame.font.Font(None, 32)
+        self.font = CachedFont(pygame.font.Font(None, 25))
+        self.small = CachedFont(pygame.font.Font(None, 20))
+        self.title_font = CachedFont(pygame.font.Font(None, 32))
         self.aero = AeroBackground()
         self.sounds = MenuSounds()
         self.clock = pygame.time.Clock()
@@ -54,6 +56,8 @@ class SettingsApp:
         self.scroll = 0
         self.highlight_y = 75.0
         self.highlight_panel = False
+        self.highlight_animating = False
+        self.frame_rate = 30
         self.osk = None
         self.osk_target = None
         self.confirm = None
@@ -96,6 +100,8 @@ class SettingsApp:
             self.settings_error = str(error)
             self.notify(f"Cannot load settings: {error}")
         self.submit("wifi", service.scan_wifi)
+        self.pacer = MenuFramePacer(self.settings)
+        self.warp_presenter.fps = self.pacer.settings["launcher_fps"]
 
     def notify(self, message):
         self.toast = message
@@ -656,7 +662,10 @@ class SettingsApp:
         if self.highlight_panel != self.panel or self.scroll != previous_scroll:
             self.highlight_y = float(target_y)
             self.highlight_panel = self.panel
-        self.highlight_y += (target_y - self.highlight_y) * 0.3
+        self.highlight_y += (target_y - self.highlight_y) * (1 - 0.7 ** (60 / self.frame_rate))
+        self.highlight_animating = abs(target_y - self.highlight_y) > 0.5
+        if not self.highlight_animating:
+            self.highlight_y = float(target_y)
         highlight = pygame.Rect(260 if self.panel else 15, round(self.highlight_y),
                                 row_width if self.panel else 220, 43 if self.panel else 45)
         draw_glass_row(self.screen, highlight, True)
@@ -686,8 +695,7 @@ class SettingsApp:
         if self.osk:
             self.osk.draw(self.screen, self.font, self.small)
         if self.confirm:
-            shade = pygame.Surface((800, 480), pygame.SRCALPHA)
-            shade.fill(theme_color("text_on_accent", 185))
+            shade = filled_surface((800, 480), theme_color("text_on_accent", 185))
             self.screen.blit(shade, (0, 0))
             draw_glass_row(self.screen, (145, 165, 510, 150), True)
             title = "Install update now?" if self.confirm == "install update" else f"Confirm {self.confirm}?"
@@ -743,12 +751,17 @@ class SettingsApp:
     def run(self):
         try:
             while self.running:
-                self.clock.tick(60)
                 self.poll()
-                if time.monotonic() >= self.next_info:
+                if self.category == 5 and time.monotonic() >= self.next_info:
                     self.info = service.system_info()
                     self.next_info = time.monotonic() + 3
                 events = pygame.event.get()
+                if self.settings is not None:
+                    self.pacer.settings = self.settings
+                    self.warp_presenter.fps = self.settings["launcher_fps"]
+                self.frame_rate = self.pacer.rate(
+                    events, active=self.highlight_animating or self.testing_controller)
+                self.clock.tick(self.frame_rate)
                 self.joysticks = refresh_joysticks(self.joysticks, events)
                 for event in events:
                     if event.type == pygame.QUIT:

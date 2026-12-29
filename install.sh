@@ -354,7 +354,7 @@ restore_boot_services() {
 install_system() {
     status "Installing Debian packages"
     sudo apt-get update
-    sudo apt-get install -y sway xwayland seatd foot git python3 python3-pygame python3-pil python3-numpy python3-pip python3-venv python3-flask network-manager bluez \
+    sudo apt-get install -y sway xwayland seatd foot git python3 python3-pygame python3-pil python3-numpy python3-pip python3-venv python3-flask network-manager bluez iw \
         default-jre alsa-utils grim pipewire pipewire-pulse wireplumber libspa-0.2-bluetooth pulseaudio-utils \
         build-essential cmake pkg-config libopus-dev libevdev-dev libudev-dev libasound2-dev \
         libavahi-client-dev uuid-dev libcurl4-openssl-dev libssl-dev libexpat1-dev \

@@ -47,11 +47,16 @@ directly between their frames.
 
 ### Idle performance
 
-The menu keeps its animated Aero background at 5 FPS while idle, and uses
-30 FPS for scrolling, held navigation, slideshow crossfades and transitions.
+The launcher and bundled Settings, File Manager, Gallery and Web Manager
+stay at the normal rate for five seconds after input, then drop to 5 FPS
+while idle. Scrolling, held navigation, slideshow crossfades and transitions
+use the normal rate (30 FPS by default).
 Change **System & Power > Idle FPS** (1-15) and **Launcher FPS** (1-60) with
 left/right in Settings. Changes are saved and applied when returning to the
 launcher; older configurations automatically receive the 5/30 FPS defaults.
+System apps use the same saved limits, cached fonts and glass panels.
+Gallery thumbnails load on selection/refresh rather than while drawing,
+and Web Manager checks its server process at most once a second.
 Bubble movement follows elapsed time, so lowering the render rate does not
 slow the animation. Foreground text, icons and panels are reused until their
 displayed state changes; the clock/FPS readout refreshes at most once a second.
@@ -78,7 +83,9 @@ An unreadable temperature sensor displays `--°C`, not a simulated cool value.
 
 A four-second, warmed-up idle profile with dummy SDL video/audio on the
 development host measured about 29% CPU before optimization and 7% afterward,
-with font renders falling from about 6370 to fewer than 20. This is not a Radxa
+with font renders falling from about 6370 to fewer than 20. The optimized
+Settings, File Manager, Gallery and Web Manager measured about 1.4–1.7% CPU
+at 5 FPS on that host after the inactivity delay. This is not a Radxa
 or PipeWire measurement: verify the 10–15% idle target on the board with
 `top -p <launcher-pid>` after startup/scrolling settle, and inspect PipeWire
 separately with `pw-top`. Slideshow crossfades and games are not idle.
@@ -299,6 +306,38 @@ adapter, and the logged-in user must have permission to change connections.
 An unmanaged adapter or failed scan is reported rather than silently showing
 an offline device. Enterprise/EAP networks require a preconfigured
 NetworkManager profile; the password keyboard configures personal networks.
+
+#### Unmanaged Wi-Fi on Netplan / networkd images
+
+If `wlan0` is connected but NetworkManager reports reason 77 (unmanaged via
+udev), and `networkctl status wlan0` identifies
+`/run/systemd/network/10-netplan-wlan0.network`, networkd currently owns it.
+Settings can display the external SSID/IP when `iw`/`ip` are available, but
+cannot change that connection until ownership is corrected.
+
+Do not stop networkd or run `netplan apply` while relying on Wi-Fi SSH.
+For an existing **Netplan `wifis.wlan0` connection with saved access-points**,
+run this one-time setup from the updated checkout through SSH:
+
+```sh
+sudo python3 scripts/configure-wifi-networkmanager.py
+```
+
+It validates the modified configuration in an isolated directory, preserves
+the existing Wi-Fi credentials and IP settings, and backs up configuration
+privately under `/var/backups/slabzero-wifi/`. It changes only the `wlan0`
+renderer, adds a wlan0-only udev/NetworkManager override, and enables
+NetworkManager for boot. It does **not** apply Netplan, reload udev, restart
+networking or disable networkd; other interfaces retain their existing renderer.
+Reboot when ready and reconnect SSH (the DHCP address may change). The Wi-Fi
+menu should then show and control the connection. This is deliberately not a
+passwordless menu action.
+
+If credentials are outside Netplan or the configuration matches other
+interfaces, the script refuses the migration: use Ethernet/a console for a
+manual handover. If reconnection fails after reboot, restore the backed-up
+files from Ethernet/a console and remove the paths listed in the backup's
+`created-files.txt`, then reboot.
 
 Display changes are applied to all Sway outputs and written to
 `~/.config/sway/config.d/display.conf` only after Sway accepts them. Restart

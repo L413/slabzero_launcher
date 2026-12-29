@@ -74,7 +74,8 @@ def events(*args, **kwargs):
         return result
     if frame.f_code.co_name == "<module>" and frame.f_globals.get("running"):
         g = frame.f_globals
-        if state["start"] is None and not g["startup_music_pending"] and time.monotonic() - begun > 3:
+        if (state["start"] is None and not g["startup_music_pending"]
+                and g["current_time"] - g["last_input_time"] >= 5500):
             state["start"] = time.monotonic()
             state["cpu_start"] = time.process_time()
             if sys.argv[2] == "blank":

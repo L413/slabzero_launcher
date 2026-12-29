@@ -268,9 +268,10 @@ sys.path.insert(0, sys.argv[1])
 from helpers import warp_transition
 warps = []
 original = warp_transition.play_warp
-def warp(screen, entering):
+def warp(screen, entering, fps=60):
     warps.append(entering)
-    original(screen, entering)
+    assert fps == 30
+    original(screen, entering, fps=fps)
 warp_transition.play_warp = warp
 events = pygame.event.get
 def get_events():

@@ -3,6 +3,7 @@ import random
 from datetime import datetime
 
 import pygame
+from helpers.render_cache import filled_surface, rounded_panel
 from helpers.theme import color as theme_color
 
 
@@ -80,7 +81,7 @@ class AeroBackground:
 
     def draw(self, surface, delta_x=0, delta_y=0, charging=False, night=False):
         now = pygame.time.get_ticks()
-        steps = min(6, max(0, (now - self.last_draw) * 60 / 1000)) if self.last_draw is not None else 1
+        steps = min(60, max(0, (now - self.last_draw) * 60 / 1000)) if self.last_draw is not None else 1
         self.last_draw = now
         surface.blit(self.night_background if night else self.base_background, (0, 0))
         self.wave_layer.fill(theme_color("transparent"))
@@ -138,8 +139,7 @@ class AeroBackground:
 
 def draw_header(surface, title, title_font, hint, hint_font):
     width = surface.get_width()
-    header = pygame.Surface((width, 60), pygame.SRCALPHA)
-    header.fill(theme_color("surface", 120))
+    header = filled_surface((width, 60), theme_color("surface", 120))
     surface.blit(header, (0, 0))
     pygame.draw.line(surface, theme_color("border"), (20, 59), (width - 20, 59))
     surface.blit(title_font.render(title, True, theme_color("text")), (24, 15))
@@ -152,10 +152,8 @@ def draw_glass_row(surface, rect, selected=False):
     screen_rect = pygame.Rect(0, 0, min(800, surface.get_width()), min(480, surface.get_height()))
     if not screen_rect.colliderect(rect):
         return False
-    panel = pygame.Surface(rect.size, pygame.SRCALPHA)
     color = theme_color("accent", 110) if selected else theme_color("surface_light", 130)
     border = theme_color("glass", 210) if selected else theme_color("border", 85)
-    pygame.draw.rect(panel, color, panel.get_rect(), border_radius=18)
-    pygame.draw.rect(panel, border, panel.get_rect(), width=1, border_radius=18)
+    panel = rounded_panel(tuple(rect.size), color, border, 18)
     surface.blit(panel, rect)
     return True

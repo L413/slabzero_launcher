@@ -9,6 +9,8 @@ from helpers.controller_support import button_for_event, button_is_pressed, refr
 from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header
 from helpers.storage_stats import content_sources, format_size as format_storage_size, scan_storage
 from helpers.menu_sounds import MenuSounds
+from helpers.frame_pacing import MenuFramePacer
+from helpers.render_cache import CachedFont, filled_surface
 from helpers.warp_transition import WarpPresenter
 
 # ==============================================================================
@@ -26,12 +28,14 @@ pygame.mouse.set_visible(False)
 warp_presenter = WarpPresenter(screen)
 pygame.display.set_caption("Slab Zero - Protected File Manager")
 clock = pygame.time.Clock()
+pacer = MenuFramePacer()
+warp_presenter.fps = pacer.settings["launcher_fps"]
 
 joysticks = refresh_joysticks([])
 
-font_title = pygame.font.Font(None, 28)
-font_body = pygame.font.Font(None, 22)
-font_hints = pygame.font.Font(None, 18)
+font_title = CachedFont(pygame.font.Font(None, 28))
+font_body = CachedFont(pygame.font.Font(None, 22))
+font_hints = CachedFont(pygame.font.Font(None, 18))
 aero = AeroBackground()
 
 COLOR_PANEL = (12, 61, 91)
@@ -216,7 +220,6 @@ def start_storage_scan():
 # ==============================================================================
 running = True
 while running:
-    clock.tick(60)
     current_time = pygame.time.get_ticks()
     action = None
 
@@ -287,6 +290,8 @@ while running:
                 break
     if not is_delete_held and view == "files":
         delete_requires_release = False
+    clock.tick(pacer.rate(events, active=bool(raw_dir or is_delete_held)))
+    current_time = pygame.time.get_ticks()
 
     # ==========================================================================
     # ACTION HANDLING & STATE
@@ -510,8 +515,7 @@ while running:
         modal_x = SCREEN_WIDTH // 2 - modal_w // 2
         modal_y = SCREEN_HEIGHT // 2 - modal_h // 2
 
-        overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
-        overlay.fill((0, 0, 0, 200))
+        overlay = filled_surface((SCREEN_WIDTH, SCREEN_HEIGHT), (0, 0, 0, 200))
         screen.blit(overlay, (0, 0))
 
         pygame.draw.rect(screen, (30, 66, 83), (modal_x, modal_y, modal_w, modal_h), border_radius=18)

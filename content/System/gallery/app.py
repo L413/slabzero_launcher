@@ -9,6 +9,8 @@ sys.path.insert(0, str(ROOT))
 from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header
 from helpers.controller_support import button_for_event, refresh_joysticks
 from helpers.menu_sounds import MenuSounds
+from helpers.frame_pacing import MenuFramePacer
+from helpers.render_cache import CachedFont, filled_surface
 from helpers.warp_transition import WarpPresenter
 
 
@@ -83,6 +85,8 @@ class Gallery:
             self.error = f"Cannot open {path.name}: {error}"
             self.fullscreen = False
             print(self.error, file=sys.stderr)
+        for visible_path in self.visible_files()[1]:
+            self.thumbnail(visible_path)
 
     def move(self, offset):
         if self.files:
@@ -157,7 +161,7 @@ def draw_gallery(screen, gallery, aero, title_font, font, small_font):
         for index, path in enumerate(visible):
             rect = thumbnail_rect(index)
             draw_glass_row(screen, rect, selected=start + index == gallery.selected)
-            image = gallery.thumbnail(path)
+            image = gallery.thumbnails.get(path)
             if image is not None:
                 screen.blit(image, image.get_rect(center=rect.center))
             else:
@@ -179,8 +183,7 @@ def draw_gallery(screen, gallery, aero, title_font, font, small_font):
         screen.blit(small_font.render(fit_text(gallery.error, small_font, 740), True, (255, 220, 195)),
                     (28, 449))
     if gallery.confirm_delete:
-        overlay = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
-        overlay.fill((0, 0, 0, 150))
+        overlay = filled_surface((WIDTH, HEIGHT), (0, 0, 0, 150))
         screen.blit(overlay, (0, 0))
         dialog = pygame.Rect(180, 155, 440, 165)
         pygame.draw.rect(screen, (9, 41, 75), dialog, border_radius=14)
@@ -206,17 +209,19 @@ def main():
     warp_presenter = WarpPresenter(screen)
     pygame.display.set_caption("Slab Zero - Gallery")
     clock = pygame.time.Clock()
-    title_font = pygame.font.Font(None, 30)
-    font = pygame.font.Font(None, 22)
-    small_font = pygame.font.Font(None, 18)
+    pacer = MenuFramePacer()
+    warp_presenter.fps = pacer.settings["launcher_fps"]
+    title_font = CachedFont(pygame.font.Font(None, 30))
+    font = CachedFont(pygame.font.Font(None, 22))
+    small_font = CachedFont(pygame.font.Font(None, 18))
     aero = AeroBackground()
     gallery = Gallery(SCREENSHOTS)
     joysticks = refresh_joysticks([])
     held_axes = set()
     running = True
     while running:
-        clock.tick(60)
         events = pygame.event.get()
+        clock.tick(pacer.rate(events))
         joysticks = refresh_joysticks(joysticks, events)
         for event in events:
             previous_selection = gallery.selected

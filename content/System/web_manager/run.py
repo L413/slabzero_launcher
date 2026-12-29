@@ -7,6 +7,8 @@ import pygame
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
 from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header
 from helpers.menu_sounds import MenuSounds
+from helpers.frame_pacing import MenuFramePacer
+from helpers.render_cache import CachedFont
 from helpers.warp_transition import WarpPresenter
 
 def get_local_ip():
@@ -27,9 +29,9 @@ screen = pygame.display.set_mode((800, 480))
 pygame.mouse.set_visible(False)
 warp_presenter = WarpPresenter(screen)
 pygame.display.set_caption("Web File Manager")
-font_large = pygame.font.Font(None, 36)
-font_small = pygame.font.Font(None, 24)
-font_hint = pygame.font.Font(None, 18)
+font_large = CachedFont(pygame.font.Font(None, 36))
+font_small = CachedFont(pygame.font.Font(None, 24))
+font_hint = CachedFont(pygame.font.Font(None, 18))
 aero = AeroBackground()
 
 # Start Flask server as a background subprocess
@@ -43,10 +45,15 @@ local_ip = get_local_ip()
 url_str = f"http://{local_ip}:8080"
 
 clock = pygame.time.Clock()
+pacer = MenuFramePacer()
+warp_presenter.fps = pacer.settings["launcher_fps"]
+next_server_check = 0
+server_stopped = False
 running = True
 
 while running:
-    for event in pygame.event.get():
+    events = pygame.event.get()
+    for event in events:
         if event.type == pygame.QUIT:
             running = False
         elif event.type in (pygame.KEYDOWN, pygame.JOYBUTTONDOWN):
@@ -66,7 +73,11 @@ while running:
     t3 = font_large.render(url_str, True, (255, 255, 255))
     t4 = font_small.render(f"Access code: {access_code}", True, (255, 255, 255))
     t5 = font_small.render("Press any button on the console to stop and return.", True, (195, 234, 243))
-    if proc.poll() is not None:
+    now = pygame.time.get_ticks()
+    if now >= next_server_check:
+        server_stopped = proc.poll() is not None
+        next_server_check = now + 1000
+    if server_stopped:
         t5 = font_small.render("Web installer stopped unexpectedly. Check the console log.", True, (255, 120, 120))
 
     screen.blit(t1, (400 - t1.get_width() // 2, 120))
@@ -76,7 +87,7 @@ while running:
     screen.blit(t5, (400 - t5.get_width() // 2, 340))
 
     warp_presenter.present(screen)
-    clock.tick(30)
+    clock.tick(pacer.rate(events))
 
 # Kill background server cleanly before exiting
 proc.terminate()
