@@ -40,6 +40,7 @@ from helpers.battery_monitor import (
     DischargeEstimator, format_runtime, is_low_battery, read_battery, read_external_power,
 )
 from helpers.library_state import load_library_state, save_library_state
+from helpers import music
 from helpers.launcher_control import CLOSE_LAUNCHER_EXIT, RESTART_LAUNCHER_EXIT
 from helpers.menu_sounds import load_sfx, load_sfx_volumes, sound_paths
 from helpers.frame_pacing import activity_frame_rate, meaningful_input
@@ -287,9 +288,15 @@ bgm_paused = False
 home_warp_pending = False
 home_warp_resume_audio = False
 
+bgm_yielded_to_music = False
+
 def start_bgm():
-    global bgm_started, bgm_paused
+    global bgm_started, bgm_paused, bgm_yielded_to_music
     if not pygame.mixer.get_init():
+        return
+    bgm_yielded_to_music = music.is_playing()
+    if bgm_yielded_to_music:
+        pause_bgm()
         return
     if bgm_started:
         if bgm_paused:
@@ -930,14 +937,61 @@ COMPOSITOR_MENUS = (
     ("Game", ("Resume game", "Return to launcher", "Close game")),
     ("Capture", ("Take screenshot",)),
     ("Sound", ("Volume",)),
+    ("Music", ("Play / Pause", "Previous", "Next", "Stop music")),
 )
+MUSIC_MENU = 3
+MUSIC_OPTIONS = ("play", "previous", "next", "stop")
+MUSIC_BUTTONS = {2: "music_play", 4: "music_previous", 5: "music_next"}  # X, L1, R1
+compositor_music = None
+compositor_music_checked = 0.0
+
+
+def compositor_refresh_music(force=False):
+    global compositor_music, compositor_music_checked
+    now = time.monotonic()
+    if force or now - compositor_music_checked >= 0.5:
+        compositor_music_checked = now
+        compositor_music = music.get_state()
+
+
+def compositor_music_action(name):
+    global compositor_notice
+    try:
+        if name == "play":
+            music.toggle_pause()
+        elif name == "previous":
+            music.previous_track()
+        elif name == "next":
+            music.next_track()
+        elif name == "stop":
+            music.stop()
+        else:
+            music.change_volume(5 if name == "louder" else -5)
+    except music.MusicError as error:
+        compositor_notice = str(error)
+        return
+    compositor_refresh_music(force=True)
+    if name in ("quieter", "louder"):
+        return
+    state = compositor_music
+    if name == "stop" or state is None:
+        compositor_notice = "Music stopped"
+    else:
+        compositor_notice = f"{'Paused' if state['status'] == 'paused' else 'Music'}: {state['title']}"
+
+
+def compositor_popup_height(index):
+    if index == 2:
+        return 100
+    if index == MUSIC_MENU:
+        return 238
+    return 59 + len(COMPOSITOR_MENUS[index][1]) * 27
 
 
 def compositor_overlay_height(index):
     if index is None:
         return 76
-    popup_height = 100 if index == 2 else 59 + len(COMPOSITOR_MENUS[index][1]) * 27
-    return 76 + popup_height + 12
+    return 76 + compositor_popup_height(index) + 12
 
 
 def compositor_button_rects():
@@ -950,18 +1004,18 @@ def compositor_button_rects():
 def compositor_popup_rect():
     if compositor_submenu is None:
         return None
-    x = max(10, min(570, compositor_button_rects()[compositor_submenu].centerx - 115))
-    count = len(COMPOSITOR_MENUS[compositor_submenu][1])
-    height = 100 if compositor_submenu == 2 else 59 + count * 27
-    return pygame.Rect(x, compositor_overlay_height(compositor_submenu) - 83 - height, 230, height)
+    width = 300 if compositor_submenu == MUSIC_MENU else 230
+    x = max(10, min(800 - width, compositor_button_rects()[compositor_submenu].centerx - width // 2))
+    height = compositor_popup_height(compositor_submenu)
+    return pygame.Rect(x, compositor_overlay_height(compositor_submenu) - 83 - height, width, height)
 
 
 def compositor_option_rects():
     popup = compositor_popup_rect()
     if popup is None:
         return []
-    start_y = popup.y + 32
-    return [pygame.Rect(popup.x + 8, start_y + index * 27, 214, 25)
+    start_y = popup.y + (106 if compositor_submenu == MUSIC_MENU else 32)
+    return [pygame.Rect(popup.x + 8, start_y + index * 27, popup.width - 16, 25)
             for index in range(len(COMPOSITOR_MENUS[compositor_submenu][1]))]
 
 
@@ -984,6 +1038,29 @@ def compositor_set_submenu(index):
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             compositor_volume = None
             compositor_failure(error)
+    elif index == MUSIC_MENU:
+        compositor_refresh_music(force=True)
+
+
+def draw_compositor_music(popup):
+    state = compositor_music
+    active = state if state and state["status"] != "stopped" else None
+    title = active["title"] if active else "Nothing playing"
+    artist = active["artist"] if active else "Start music from the Music app"
+    left = popup.x + 14
+    draw_shadow_text(screen, fit_text(title, meta_font, popup.width - 28), meta_font,
+                     left, popup.y + 35, align="left")
+    draw_shadow_text(screen, fit_text(artist, stats_font, popup.width - 28), stats_font,
+                     left, popup.y + 55, align="left", color=theme_color("text_muted"))
+    draw_shadow_text(screen, state["status"].title() if state else "Off", stats_font,
+                     left, popup.y + 75, align="left")
+    draw_shadow_text(screen, f"Music volume {state['volume']}%" if state else "Music volume --",
+                     stats_font, popup.right - 14, popup.y + 75, align="right")
+    track = pygame.Rect(left, popup.y + 95, popup.width - 28, 5)
+    pygame.draw.rect(screen, theme_color("text_on_accent"), track, border_radius=2)
+    if state:
+        pygame.draw.rect(screen, theme_color("accent_alt"),
+                         (track.x, track.y, track.width * state["volume"] // 100, track.height), border_radius=2)
 
 
 def draw_compositor_icon(index, rect, selected):
@@ -1003,6 +1080,12 @@ def draw_compositor_icon(index, rect, selected):
                                             (cx, cy - 10), (cx, cy + 10),
                                             (cx - 7, cy + 4), (cx - 12, cy + 4)])
         pygame.draw.arc(screen, color, (cx - 1, cy - 9, 15, 18), -0.9, 0.9, 2)
+    elif index == MUSIC_MENU:
+        pygame.draw.line(screen, color, (cx - 4, cy + 6), (cx - 4, cy - 8), 2)
+        pygame.draw.line(screen, color, (cx + 9, cy + 3), (cx + 9, cy - 11), 2)
+        pygame.draw.line(screen, color, (cx - 4, cy - 8), (cx + 9, cy - 11), 4)
+        pygame.draw.ellipse(screen, color, (cx - 11, cy + 3, 9, 7))
+        pygame.draw.ellipse(screen, color, (cx + 2, cy, 9, 7))
 
 
 def draw_compositor_overlay():
@@ -1032,8 +1115,12 @@ def draw_compositor_overlay():
             draw_shadow_text(screen, "Left / right to adjust", stats_font,
                              popup.centerx, popup.bottom - 20)
         else:
+            if compositor_submenu == MUSIC_MENU:
+                draw_compositor_music(popup)
             for index, (label, rect) in enumerate(zip(COMPOSITOR_MENUS[compositor_submenu][1],
                                                       compositor_option_rects())):
+                if compositor_submenu == MUSIC_MENU and index == 0 and compositor_music:
+                    label = "Pause" if compositor_music["status"] in ("playing", "loading") else "Play"
                 confirming = compositor_submenu == 0 and index == 2 and compositor_confirm_close
                 if confirming:
                     label = "Confirm force close" if session.closing else "Confirm close game"
@@ -1045,6 +1132,8 @@ def draw_compositor_overlay():
                 else:
                     draw_shadow_text(screen, label, meta_font, rect.x + 10, rect.y + 4, align="left")
             hint = "Unsaved progress may be lost" if compositor_confirm_close else "Select an action"
+            if compositor_submenu == MUSIC_MENU:
+                hint = "Left/right: volume   X: play   L1/R1: skip"
             draw_shadow_text(screen, hint, stats_font, popup.x + 12, popup.bottom - 18, align="left",
                              color=theme_color("accent_confirm") if compositor_confirm_close else theme_color("text_muted"))
     pygame.draw.line(screen, theme_color("border"), (0, bar_y), (800, bar_y), 2)
@@ -1166,6 +1255,8 @@ def compositor_handle_events(events):
                 action = "back"
             elif button == OVERLAY_BUTTON:
                 action = "resume"
+            else:
+                action = MUSIC_BUTTONS.get(button)
         elif event.type == pygame.JOYHATMOTION:
             if event.value[0]:
                 action = "right" if event.value[0] > 0 else "left"
@@ -1205,9 +1296,13 @@ def compositor_handle_events(events):
         elif (event.type == pygame.MOUSEMOTION and compositor_submenu == 2
               and compositor_slider_dragging and event.buttons[0]):
             compositor_set_volume_from_mouse(event.pos[0])
-        if action in ("left", "right"):
+        if action and action.startswith("music_"):
+            compositor_music_action(action.removeprefix("music_"))
+        elif action in ("left", "right"):
             if compositor_submenu == 2:
                 compositor_adjust_volume(-5 if action == "left" else 5)
+            elif compositor_submenu == MUSIC_MENU:
+                compositor_music_action("quieter" if action == "left" else "louder")
             elif compositor_submenu is None:
                 compositor_selection = (compositor_selection + (-1 if action == "left" else 1)) % len(COMPOSITOR_MENUS)
                 compositor_confirm_close = False
@@ -1247,6 +1342,10 @@ def compositor_handle_events(events):
                     submenu_open_sfx.play()
             elif compositor_submenu == 0 and compositor_option == 1:
                 compositor_show_home(play_resume=True)
+            elif compositor_submenu == MUSIC_MENU:
+                compositor_music_action(MUSIC_OPTIONS[compositor_option])
+                if minor_select_sfx:
+                    minor_select_sfx.play()
             elif compositor_submenu == 1:
                 compositor_screenshot()
                 if capture_sfx:
@@ -1348,6 +1447,7 @@ wake_filter = WakeInputFilter(STICK_DEADZONE)
 
 
 def terminate_launcher(signum, frame):
+    music.stop()
     raise SystemExit(128 + signum)
 
 
@@ -1403,6 +1503,8 @@ while running:
     if home_warp_pending or current_time - hud_last_update > 4000:
         update_hud_stats()
         hud_last_update = current_time
+        if bgm_yielded_to_music and not (IS_COMPOSITOR and compositor_view != "home"):
+            start_bgm()  # Menu music returns once the player pauses or finishes.
         if not is_low_battery(battery, system_config.get("critical_battery", 3)):
             critical_dismissed = False
             critical_warning = False
@@ -1534,7 +1636,12 @@ while running:
             last_overlay_key = None
         if compositor_view == "overlay" and compositor_active in compositor_games:
             session = compositor_games[compositor_active]
-            overlay_key = (compositor_active, compositor_selection, compositor_submenu, compositor_option,
+            music_key = None
+            if compositor_submenu == MUSIC_MENU:
+                compositor_refresh_music()
+                if compositor_music:
+                    music_key = tuple(compositor_music[name] for name in ("status", "url", "title", "volume"))
+            overlay_key = (music_key, compositor_active, compositor_selection, compositor_submenu, compositor_option,
                            compositor_confirm_close, compositor_volume, compositor_notice,
                            session.closing, int(session.elapsed()) // 60, hud_last_update,
                            datetime.datetime.now().strftime("%H:%M"))
@@ -1697,6 +1804,7 @@ while running:
             if select_sfx:
                 select_sfx.play()
             pause_bgm()
+            music.stop()
             show_transition_screen("Shutting down", "Closing the launcher", sound=shutdown_sfx)
             hide_terminal_console()
             try:
@@ -1838,6 +1946,7 @@ while running:
                         print(library_notice, file=sys.stderr)
                         start_bgm()
                         continue
+                music.stop()
                 pygame.quit()
                 sys.exit(0)
 
@@ -1971,6 +2080,7 @@ while running:
                     action = None
                     input_lockout_until = pygame.time.get_ticks() + 500
                 if is_system and target_name == "settings" and result.returncode == CLOSE_LAUNCHER_EXIT:
+                    music.stop()
                     pygame.quit()
                     sys.exit(CLOSE_LAUNCHER_EXIT)
 
@@ -1979,7 +2089,7 @@ while running:
         if current_time - hover_start_time > 1500 and not preview_channel.get_busy():
             preview_tried = True
             cur_item = categories[cat_idx]["items"][item_indices[cat_idx]]
-            for ext in [".ogg", ".mp3", ".wav"]:
+            for ext in [] if music.is_playing() else [".ogg", ".mp3", ".wav"]:
                 p_file = os.path.join(cur_item["dir"], f"preview{ext}")
                 if os.path.exists(p_file):
                     try:
@@ -2269,6 +2379,9 @@ while running:
 
 display_power.wake()
 visual_preview.update(None, pygame.time.get_ticks())
+# Under the compositor this exit may only be a relaunch; compositor_launcher.py decides.
+if not IS_COMPOSITOR:
+    music.stop()
 if shutdown_sfx:
     if pygame.mixer.get_init():
         pygame.mixer.music.stop()

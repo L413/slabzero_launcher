@@ -1,0 +1,7 @@
+{
+  "name": "Music",
+  "icon": "icon.png",
+  "exec": "python app.py",
+  "author": "System Utility",
+  "order": 5
+}

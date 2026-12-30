@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from helpers import music
 from helpers.compositor import sway_tree
 from helpers.launcher_control import CLOSE_LAUNCHER_EXIT
 from helpers.settings_store import load_settings
@@ -76,6 +77,7 @@ def run_launcher():
         started = time.monotonic()
         result = subprocess.run([sys.executable, str(ROOT / "launcher.py")], cwd=ROOT, check=False)
         if result.returncode == CLOSE_LAUNCHER_EXIT:
+            music.stop()
             return 0
         try:
             relaunch_on_close = load_settings()["relaunch_on_close"]
@@ -89,6 +91,7 @@ def run_launcher():
         print(f"Launcher exited with {result.returncode}; restarting in {delay}s", file=sys.stderr)
         time.sleep(delay)
         delay = min(delay * 2, 30)
+    music.stop()
     command = b"exit"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(5)

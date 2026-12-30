@@ -286,6 +286,43 @@ Press any button (including the D-pad), a key, or tap the screen to stop the
 server and return. Server shutdown uses bounded waits, including forced cleanup,
 and also runs if the menu encounters an error.
 
+### Music player
+
+**Music** (under System) searches YouTube Music for songs, artists and
+playlists. Audio plays in a background `mpv` controlled through
+`/tmp/slabzero_mpv.sock`, so it keeps playing after you leave the app, during
+games and emulators, and across launcher restarts from Settings. It stops only
+when you choose **Stop**, or shut down, reboot or exit the launcher. Menu
+background music and previews are silent while it plays.
+
+| Action | Controller | Keyboard |
+| --- | --- | --- |
+| Move / select / back | D-pad, A, B | arrows, Enter, Esc |
+| Search | X | X |
+| Play / pause | Y | Space |
+| Previous / next | L1 / R1 | `[` / `]` |
+| Music volume | Vol buttons on screen | `-` / `=` |
+
+In the [game overlay](#game-overlay-experimental), choose **Music** to see the
+track, artist and state, and use left/right for music volume. Anywhere in the
+overlay, X toggles play/pause and L1/R1 skip tracks. Music volume is separate
+from the system volume in **Sound**, which also affects music.
+
+Packages (all installed by `install.sh`): `mpv` and `python3-venv` from apt,
+plus `yt-dlp[default,deno]` and `ytmusicapi` from pip in
+`/opt/slabzero-music`. Rerun `./install.sh` while online to upgrade them, which
+is often the fix when YouTube changes and tracks stop playing. To install them
+by hand:
+
+```sh
+sudo apt-get install mpv python3-venv
+sudo python3 -m venv /opt/slabzero-music
+sudo /opt/slabzero-music/bin/pip install --upgrade "yt-dlp[default,deno]" ytmusicapi
+```
+
+Player errors are logged to `~/.cache/slabzero/mpv.log`. Searching and playback
+need a network connection.
+
 ### Games
 
 The launcher reads per-app `app.json` manifests under `content/Games/` and
@@ -293,6 +330,11 @@ includes entries for PokeMMO and Moonlight. Install the official Linux PokeMMO
 client separately at `~/PokeMMO/PokeMMO.sh` and provide its required game files
 according to the client instructions. Set `POKEMMO_DIR` before starting Sway
 to use another directory. Client and game files are not included.
+
+**Snake** is a built-in test game. Steer with the D-pad, stick or arrow keys;
+Start or Enter pauses; B or Esc pauses, then exits. After Game Over, press A,
+Start or Enter to restart. It never stops background music, and its high score
+is saved in `~/.local/share/slabzero/snake.json`.
 
 Game and system app manifests can set `"icon": "icon.png"` to an image path
 relative to the app directory. Missing or unreadable icons use
@@ -623,7 +665,7 @@ compositor session. Launch a compatible game from the library, such as
 or the PS5 controller's **Create** button (to the left of the touchpad) to
 open the translucent icon bar. Release the button before pressing it again to
 resume; holding it will not repeatedly toggle the menu. Choose Game, Capture,
-or Sound to open its menu;
+Sound, or [Music](#music-player) to open its menu;
 battery, Wi-Fi, playtime, storage, and time appear in the corners. The menu
 uses the launcher's sound effects when audio is available. Use the arrow keys
 and Enter, the controller, or the mouse; Escape

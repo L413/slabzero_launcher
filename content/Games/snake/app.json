@@ -1,0 +1,7 @@
+{
+  "name": "Snake",
+  "icon": "icon.png",
+  "exec": "python game.py",
+  "category": "Games",
+  "author": "Slab Zero"
+}

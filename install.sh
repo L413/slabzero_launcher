@@ -370,14 +370,27 @@ restore_boot_services() {
     echo "Recorded boot services restored."
 }
 
+install_music() {
+    status "Installing the music player (yt-dlp and ytmusicapi)"
+    # Debian's yt-dlp is too old for YouTube, so keep current releases in a private venv.
+    # The deno extra supplies the JavaScript runtime that yt-dlp needs for YouTube.
+    # Rerunning this upgrades them; failure (for example, offline) does not block setup.
+    if ! sudo sh -c 'umask 022 &&
+            python3 -m venv /opt/slabzero-music &&
+            /opt/slabzero-music/bin/pip install --no-cache-dir --upgrade "yt-dlp[default,deno]" ytmusicapi'; then
+        echo "Warning: the music player packages were not installed or upgraded; rerun install.sh while online." >&2
+    fi
+}
+
 install_system() {
     status "Installing Debian packages"
     sudo apt-get update
     sudo apt-get install -y sway swaybg xwayland seatd foot git python3 python3-pygame python3-pil python3-numpy python3-pip python3-venv python3-flask network-manager bluez iw \
-        default-jre alsa-utils grim pipewire pipewire-pulse wireplumber libspa-0.2-bluetooth pulseaudio-utils \
+        default-jre alsa-utils grim pipewire pipewire-pulse wireplumber libspa-0.2-bluetooth pulseaudio-utils mpv \
         build-essential cmake pkg-config libopus-dev libevdev-dev libudev-dev libasound2-dev \
         libavahi-client-dev uuid-dev libcurl4-openssl-dev libssl-dev libexpat1-dev \
         libsdl2-dev libavcodec-dev libavutil-dev libdrm-dev libpulse-dev
+    install_music
     install_moonlight
     configure_zram
 }
