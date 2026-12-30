@@ -1,5 +1,6 @@
 {
   "name": "PokeMMO",
+  "icon": "icon.png",
   "exec": "bash ../../../scripts/run-pokemmo.sh",
   "author": "PokeMMO",
   "category": "Games"

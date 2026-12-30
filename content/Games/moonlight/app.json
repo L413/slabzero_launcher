@@ -1,5 +1,6 @@
 {
   "name": "Moonlight",
+  "icon": "icon.png",
   "exec": "bash ../../../scripts/run-moonlight.sh",
   "author": "Moonlight",
   "category": "Games"
