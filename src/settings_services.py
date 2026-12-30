@@ -76,7 +76,7 @@ def set_launcher_autostart(enabled, path=None):
     return True
 
 
-def run(args, timeout=15):
+def run(args, timeout=15, *, raw=False):
     try:
         result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=True,
                                 env={**os.environ, "LC_ALL": "C"})
@@ -88,6 +88,8 @@ def run(args, timeout=15):
         raise RuntimeError(f"{args[0]} failed: {error.stderr.strip() or 'command failed'}") from error
     except OSError as error:
         raise RuntimeError(f"{args[0]} could not be started: {error}") from error
+    if raw:
+        return result.stdout
     return result.stdout.rstrip("\r\n") if args[0] == "nmcli" else result.stdout.strip()
 
 
@@ -423,6 +425,113 @@ def _preserve_device_settings():
         print(f"Device settings preserved; backup: {backup}", file=sys.stderr)
 
 
+@contextmanager
+def _preserve_device_runtime():
+    def runtime_path(relative):
+        relative_path = Path(relative)
+        if relative_path.is_absolute() or ".." in relative_path.parts:
+            raise RuntimeError(f"Invalid device runtime path: {relative}")
+        if any((ROOT / part).is_symlink()
+               for part in (relative_path, *relative_path.parents[:-1])):
+            raise RuntimeError(f"Cannot automatically update a symlinked runtime file: {relative}")
+        return ROOT / relative_path
+
+    patterns = [
+        ":(literal)config/library_state.json",
+        ":(glob)content/**/stats.json",
+        ":(glob)**/__pycache__/*.pyc",
+    ]
+    git = ["git", "-C", str(ROOT)]
+    status = run(git + ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", *patterns],
+                 raw=True)
+    if not status:
+        yield
+        return
+
+    files = []
+    for entry in status.rstrip("\0").split("\0"):
+        state, relative = entry[:2], entry[3:]
+        if state not in (" M", "??"):
+            raise RuntimeError(f"Device runtime file has staged, deleted, or unsupported changes: {relative}")
+        path = runtime_path(relative)
+        if not path.is_file():
+            raise RuntimeError(f"Cannot preserve runtime file: {relative}")
+        is_cache = path.suffix == ".pyc" and path.parent.name == "__pycache__"
+        files.append((relative, state == "??", is_cache, path.stat().st_mode & 0o777))
+
+    previous = run(git + ["stash", "list", "--format=%H"]).splitlines()
+    try:
+        run(git + ["stash", "push", "--all", "--message", "SlabZero device runtime",
+                   "--", *(f":(literal){relative}" for relative, _, _, _ in files)], timeout=30)
+    except RuntimeError as error:
+        entries = run(git + ["stash", "list", "--format=%H"]).splitlines()
+        if entries and (not previous or entries[0] != previous[0]):
+            raise RuntimeError(f"{error}\nDevice runtime stash retained: {entries[0]}") from error
+        raise
+    entries = run(git + ["stash", "list", "--format=%H"]).splitlines()
+    if not entries or (previous and entries[0] == previous[0]):
+        raise RuntimeError("Git did not create a device runtime stash")
+    stash = entries[0]
+    saved = []
+    backup = None
+    completed = False
+    try:
+        for relative, untracked, is_cache, mode in files:
+            if is_cache:
+                continue
+            source = f"{stash}{'^3' if untracked else ''}:{relative}"
+            try:
+                contents = subprocess.run(git + ["show", source], capture_output=True,
+                                          check=True, timeout=30).stdout
+            except (OSError, subprocess.SubprocessError) as error:
+                raise RuntimeError(f"Cannot read stashed device data {relative}: {error}") from error
+            if backup is None:
+                destination = DEVICE_USER_REVISION.parent / "update-backups"
+                destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+                backup = Path(tempfile.mkdtemp(prefix="runtime-", dir=destination))
+            backup_path = backup / relative
+            backup_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            backup_path.write_bytes(contents)
+            saved.append((relative, backup_path, mode))
+        yield
+        completed = True
+    except (OSError, ValueError, RuntimeError) as error:
+        raise RuntimeError(f"{error}\nDevice runtime stash retained: {stash}"
+                           + (f"\nDevice runtime backup: {backup}" if backup else "")) from error
+    finally:
+        for relative, backup_path, mode in saved:
+            temp = None
+            try:
+                path = runtime_path(relative)
+                if run(git + ["status", "--porcelain", "--", f":(literal){relative}"]):
+                    raise RuntimeError("device data changed during update")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile("wb", dir=path.parent, delete=False) as file:
+                    temp = file.name
+                    file.write(backup_path.read_bytes())
+                os.chmod(temp, mode)
+                os.replace(temp, path)
+            except (OSError, RuntimeError) as error:
+                raise RuntimeError(f"Cannot restore device data {relative}; backup: {backup}; "
+                                   f"stash retained: {stash}: {error}") from error
+            finally:
+                if temp and os.path.exists(temp):
+                    os.unlink(temp)
+        if completed:
+            try:
+                entries = run(git + ["stash", "list", "--format=%H"]).splitlines()
+                if entries and entries[0] == stash:
+                    run(git + ["stash", "drop", "stash@{0}"])
+                else:
+                    print(f"Device data restored; retaining stash {stash} because the stash list changed",
+                          file=sys.stderr)
+            except RuntimeError as error:
+                raise RuntimeError(f"Device data restored, but stash cleanup failed; "
+                                   f"backup: {backup}; stash: {stash}: {error}") from error
+        if backup:
+            print(f"Device runtime data preserved; backup: {backup}", file=sys.stderr)
+
+
 def read_update_progress():
     try:
         with DEVICE_UPDATE_PROGRESS.open(encoding="utf-8") as file:
@@ -460,7 +569,7 @@ def update_repository(require_managed=False):
         if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", revision):
             raise RuntimeError("The installed device revision is invalid")
     before = run(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
-    with _preserve_device_settings():
+    with _preserve_device_settings(), _preserve_device_runtime():
         if managed:
             run(["git", "-C", str(ROOT), "fetch", "--quiet",
                  DEVICE_UPDATE_REPOSITORY, "refs/heads/main"], timeout=120)

@@ -310,12 +310,12 @@ class SettingsServicesTests(unittest.TestCase):
 
     def test_update_uses_fast_forward_only(self):
         with patch.object(service, "device_updates_enabled", return_value=False), \
-             patch.object(service, "run", side_effect=["old", "", "", "new"]) as run:
+             patch.object(service, "run", side_effect=["old", "", "", "", "new"]) as run:
             self.assertTrue(service.update_repository())
-        self.assertEqual(run.call_args_list[2].args[0], ["git", "-C", str(ROOT), "pull", "--ff-only"])
-        self.assertEqual(run.call_args_list[2].kwargs["timeout"], 120)
+        self.assertEqual(run.call_args_list[3].args[0], ["git", "-C", str(ROOT), "pull", "--ff-only"])
+        self.assertEqual(run.call_args_list[3].kwargs["timeout"], 120)
         with patch.object(service, "device_updates_enabled", return_value=False), \
-             patch.object(service, "run", side_effect=["same", "", "", "same"]):
+             patch.object(service, "run", side_effect=["same", "", "", "", "same"]):
             self.assertFalse(service.update_repository())
 
     def test_controller_update_without_provisioning_never_downloads_or_runs_installer(self):
@@ -355,15 +355,15 @@ class SettingsServicesTests(unittest.TestCase):
             with patch.object(service, "device_updates_enabled", return_value=True), \
                  patch.object(service, "DEVICE_UPDATE_REVISION", revision), \
                  patch.object(service, "DEVICE_USER_REVISION", Path(directory) / "user-applied"), \
-                 patch.object(service, "run", side_effect=["", "old", "", "", "", "a" * 40, ""]) as run:
+                 patch.object(service, "run", side_effect=["", "old", "", "", "", "", "a" * 40, ""]) as run:
                 self.assertTrue(service.update_repository())
             commands = [call.args[0] for call in run.call_args_list]
             self.assertEqual(commands[0],
                              ["sudo", "-n", "/usr/bin/systemctl", "start", "slabzero-update.service"])
-            self.assertEqual(commands[3][-2:],
+            self.assertEqual(commands[4][-2:],
                              ["https://github.com/L413/slabzero_launcher.git", "refs/heads/main"])
-            self.assertEqual(commands[4][-3:], ["merge", "--ff-only", "a" * 40])
-            self.assertEqual(commands[6], ["bash", str(ROOT / "install.sh"), "--user-session"])
+            self.assertEqual(commands[5][-3:], ["merge", "--ff-only", "a" * 40])
+            self.assertEqual(commands[7], ["bash", str(ROOT / "install.sh"), "--user-session"])
             self.assertEqual(len([command for command in commands if command[0] == "sudo"]), 1)
 
     def test_protected_update_failure_or_bad_revision_never_merges_local_code(self):
@@ -465,6 +465,188 @@ class SettingsServicesTests(unittest.TestCase):
             with ZipFile(archive) as output:
                 self.assertEqual(set(output.namelist()),
                                  {"config/settings.json", "content/Games/game/saves/save.dat"})
+
+    @unittest.skipUnless(shutil.which("git"), "requires Git")
+    def test_update_preserves_runtime_data_and_replaces_generated_bytecode(self):
+        for managed, blocked in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(managed=managed, blocked=blocked), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                                         "GIT_TERMINAL_PROMPT": "0"}):
+                root = Path(directory)
+                remote, checkout = root / "remote", root / "checkout"
+
+                def git(*args):
+                    return subprocess.run(["git", *map(str, args)], check=True,
+                                          capture_output=True, text=True).stdout.strip()
+
+                git("init", "--initial-branch=main", remote)
+                git("-C", remote, "config", "user.name", "Test")
+                git("-C", remote, "config", "user.email", "test@example.invalid")
+                library = "config/library_state.json"
+                settings = "config/settings_config.json"
+                stats = "content/Games/doom/stats.json"
+                new_stats = "content/Games/new game/stats.json"
+                cache = "helpers/__pycache__/module.pyc"
+                for name, value in ((settings, '{"brightness": 80}'),
+                                    (library, "old library"), (stats, "old stats"),
+                                    (cache, "old bytecode"), ("app.txt", "old code"),
+                                    ("notes.txt", "old notes")):
+                    path = remote / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(value)
+                (remote / ".gitignore").write_text("__pycache__/\n")
+                git("-C", remote, "add", ".")
+                git("-C", remote, "add", "-f", cache)
+                git("-C", remote, "commit", "-m", "initial")
+                git("clone", remote, checkout)
+                initial = git("-C", checkout, "rev-parse", "HEAD")
+                (checkout / "notes.txt").write_text("previous stash")
+                git("-C", checkout, "stash", "push", "--", "notes.txt")
+                previous = git("-C", checkout, "stash", "list", "--format=%H")
+                (checkout / "notes.txt").write_text("unrelated edit")
+                (checkout / settings).write_text('{"brightness": 60}')
+                for name, value in ((library, "device library"), (stats, "device stats"),
+                                    (new_stats, "device new stats"), (cache, "device bytecode")):
+                    path = checkout / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(value)
+                for name, value in ((settings, '{"brightness": 75}'),
+                                    (library, "upstream library"), (stats, "upstream stats"),
+                                    (new_stats, "upstream new stats"), (cache, "upstream bytecode"),
+                                    ("app.txt", "new code")):
+                    path = remote / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(value)
+                git("-C", remote, "add", ".")
+                git("-C", remote, "commit", "-m", "update")
+                installed = git("-C", remote, "rev-parse", "HEAD")
+                revision = root / "revision"
+                revision.write_text(installed)
+                if blocked:
+                    (checkout / "app.txt").write_text("local code")
+                original_run = service.run
+
+                def run(args, **kwargs):
+                    if args[0] in ("sudo", "bash"):
+                        return ""
+                    return original_run(args, **kwargs)
+
+                with patch.object(service, "ROOT", checkout), \
+                     patch.object(service, "DEVICE_UPDATE_REPOSITORY", str(remote)), \
+                     patch.object(service, "DEVICE_UPDATE_REVISION", revision), \
+                     patch.object(service, "DEVICE_USER_REVISION", root / "state/applied"), \
+                     patch.object(service, "device_updates_enabled", return_value=managed), \
+                     patch.object(service, "run", side_effect=run):
+                    if blocked:
+                        with self.assertRaisesRegex(RuntimeError, "Device runtime stash retained"):
+                            service.update_repository()
+                        self.assertEqual(git("-C", checkout, "rev-parse", "HEAD"), initial)
+                        self.assertEqual((checkout / "app.txt").read_text(), "local code")
+                        self.assertIn(previous, git("-C", checkout, "stash", "list", "--format=%H"))
+                    else:
+                        self.assertTrue(service.update_repository())
+                        self.assertEqual(git("-C", checkout, "rev-parse", "HEAD"), installed)
+                        self.assertEqual((checkout / cache).read_text(), "upstream bytecode")
+                        self.assertEqual(git("-C", checkout, "stash", "list", "--format=%H"), previous)
+                    for name, value in ((library, "device library"), (stats, "device stats"),
+                                        (new_stats, "device new stats")):
+                        self.assertEqual((checkout / name).read_text(), value)
+                        backups = list((root / "state/update-backups").glob(f"runtime-*/{name}"))
+                        self.assertEqual(len(backups), 1)
+                        self.assertEqual(backups[0].read_text(), value)
+                    self.assertEqual(json.loads((checkout / settings).read_text())["brightness"], 60)
+                    self.assertEqual((checkout / "notes.txt").read_text(), "unrelated edit")
+                    if not blocked:
+                        for name in (library, stats, new_stats, cache):
+                            (remote / name).write_text("another upstream update")
+                        git("-C", remote, "commit", "-am", "another update")
+                        revision.write_text(git("-C", remote, "rev-parse", "HEAD"))
+                        self.assertTrue(service.update_repository())
+                        self.assertEqual((checkout / library).read_text(), "device library")
+                        self.assertEqual((checkout / stats).read_text(), "device stats")
+                        self.assertEqual((checkout / new_stats).read_text(), "device new stats")
+                        self.assertEqual((checkout / cache).read_text(), "another upstream update")
+                        self.assertEqual(git("-C", checkout, "stash", "list", "--format=%H"), previous)
+
+    @unittest.skipUnless(shutil.which("git"), "requires Git")
+    def test_runtime_preservation_refuses_staged_or_symlinked_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            path = root / "config/library_state.json"
+            path.parent.mkdir()
+            path.write_text("device data")
+            subprocess.run(["git", "-C", str(root), "add", str(path)], check=True)
+            with patch.object(service, "ROOT", root):
+                with self.assertRaisesRegex(RuntimeError, "staged"):
+                    with service._preserve_device_runtime():
+                        self.fail("staged data should block the update")
+                subprocess.run(["git", "-C", str(root), "rm", "--cached", "-q", str(path)], check=True)
+                path.unlink()
+                path.symlink_to(root / "elsewhere")
+                with self.assertRaisesRegex(RuntimeError, "symlinked"):
+                    with service._preserve_device_runtime():
+                        self.fail("symlinked data should block the update")
+
+    @unittest.skipUnless(shutil.which("git"), "requires Git")
+    def test_runtime_preservation_does_not_overwrite_concurrent_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkout = root / "checkout"
+
+            def git(*args):
+                return subprocess.run(["git", *map(str, args)], check=True,
+                                      capture_output=True, text=True).stdout.strip()
+
+            git("init", "--initial-branch=main", checkout)
+            git("-C", checkout, "config", "user.name", "Test")
+            git("-C", checkout, "config", "user.email", "test@example.invalid")
+            library = checkout / "config/library_state.json"
+            library.parent.mkdir()
+            library.write_text("original")
+            git("-C", checkout, "add", ".")
+            git("-C", checkout, "commit", "-m", "initial")
+            library.write_text("before update")
+            with patch.object(service, "ROOT", checkout), \
+                 patch.object(service, "DEVICE_USER_REVISION", root / "state/applied"):
+                with self.assertRaisesRegex(RuntimeError, "changed during update"):
+                    with service._preserve_device_runtime():
+                        library.write_text("changed during update")
+            self.assertEqual(library.read_text(), "changed during update")
+            backup = next((root / "state/update-backups").glob("runtime-*/config/library_state.json"))
+            self.assertEqual(backup.read_text(), "before update")
+            self.assertEqual(git("-C", checkout, "show", "stash@{0}:config/library_state.json"),
+                             "before update")
+
+    @unittest.skipUnless(shutil.which("git"), "requires Git")
+    def test_only_modified_tracked_bytecode_is_temporarily_stashed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.run(["git", "-C", str(root), *args], check=True,
+                                      capture_output=True, text=True).stdout.strip()
+
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            (root / ".gitignore").write_text("__pycache__/\n")
+            cache = root / "__pycache__/module.pyc"
+            cache.parent.mkdir()
+            cache.write_text("tracked")
+            git("add", ".gitignore")
+            git("add", "-f", "__pycache__/module.pyc")
+            git("commit", "-m", "initial")
+            cache.write_text("generated")
+            other = cache.parent / "other.pyc"
+            other.write_text("untracked ignored")
+            with patch.object(service, "ROOT", root):
+                with service._preserve_device_runtime():
+                    self.assertEqual(cache.read_text(), "tracked")
+                    self.assertEqual(other.read_text(), "untracked ignored")
+            self.assertEqual(cache.read_text(), "tracked")
+            self.assertEqual(other.read_text(), "untracked ignored")
+            self.assertEqual(git("stash", "list"), "")
 
     @unittest.skipUnless(shutil.which("git"), "requires Git")
     def test_real_updates_preserve_settings_stashes_and_unrelated_changes(self):

@@ -200,11 +200,17 @@ change the privileged source.
 After system installation succeeds, Settings fast-forwards the user checkout
 to the exact installed revision. Modified `config/settings_config.json` is
 backed up, temporarily stashed by itself, and restored with device values taking
-precedence over new defaults (including nested Moonlight settings). Backups are
-kept privately under `~/.local/state/slabzero/update-backups/`. Existing Git
-stashes and unrelated local edits are preserved. Staged settings changes,
-other local conflicts or divergence are reported, not discarded; a failed
-system install does not advance the user checkout.
+precedence over new defaults (including nested Moonlight settings). Modified
+library history and app `stats.json` files, including untracked statistics, are
+also backed up and restored. Modified tracked Python bytecode is temporarily
+stashed and replaced by the updated version; other untracked files are left
+alone. Backups are kept privately under
+`~/.local/state/slabzero/update-backups/`. Existing Git stashes and unrelated
+local edits are preserved. Staged, deleted, symlinked or concurrently modified
+runtime files, other local conflicts and divergence are reported, not
+discarded; a failed system install does not advance the user checkout. On
+failure, the runtime stash is retained for recovery. A device still running an
+older updater may need one manual checkout recovery to receive this fix.
 Package/system changes are not transactional and are not automatically rolled
 back on failure. Do not power off during an update. Logs are available over SSH
 with `sudo journalctl -u slabzero-update.service`; resolve the error and retry
