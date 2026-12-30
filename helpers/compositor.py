@@ -37,8 +37,19 @@ def sway_tree():
     return json.loads(result.stdout)
 
 
+NOW_PLAYING_TITLE = "Slab Zero - Now Playing"
+
+
+def card_has_focus(tree):
+    if tree.get("name") == NOW_PLAYING_TITLE and tree.get("focused"):
+        return True
+    return any(card_has_focus(child)
+               for child in tree.get("nodes", []) + tree.get("floating_nodes", []))
+
+
 def window_for_pid(tree, pid):
-    if tree.get("pid") == pid:
+    # The launcher's now-playing card shares its pid but is never the launcher window.
+    if tree.get("pid") == pid and tree.get("name") != NOW_PLAYING_TITLE:
         return tree["id"]
     for child in tree.get("nodes", []) + tree.get("floating_nodes", []):
         found = window_for_pid(child, pid)

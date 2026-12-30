@@ -72,7 +72,7 @@ class WakeInputFilter:
                         self._blocked(event)
                 elif event.type == pygame.JOYHATMOTION:
                     self.hats.add((getattr(event, "instance_id", getattr(event, "joy", None)),
-                                   event.hat))
+                                   getattr(event, "hat", 0)))
                 elif event.type == pygame.MOUSEBUTTONDOWN:
                     self.mouse_buttons.add(event.button)
                 elif event.type in (pygame.FINGERDOWN, pygame.FINGERMOTION):
@@ -102,7 +102,7 @@ class WakeInputFilter:
                     self.axes.discard(key)
                 return True
         if event.type == pygame.JOYHATMOTION:
-            key = (device, event.hat)
+            key = (device, getattr(event, "hat", 0))
             if key in self.hats:
                 if not any(event.value):
                     self.hats.discard(key)

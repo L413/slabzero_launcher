@@ -17,6 +17,7 @@ import time
 
 SOCKET_PATH = os.environ.get("SLABZERO_MPV_SOCKET", "/tmp/slabzero_mpv.sock")
 VENV = Path(os.environ.get("SLABZERO_MUSIC_VENV", "/opt/slabzero-music"))
+YTDL_WRAPPER = Path(__file__).resolve().with_name("ytdl_fast.py")
 IPC_TIMEOUT = 0.5
 DEFAULT_VOLUME = 70
 LOOP_MODES = ("off", "all", "one")
@@ -150,6 +151,7 @@ def _environment():
            if not key.startswith("PULSE_PROP")}
     # yt-dlp finds its JavaScript runtime (deno) on PATH.
     env["PATH"] = f"{VENV / 'bin'}{os.pathsep}{env.get('PATH', os.defpath)}"
+    env["SLABZERO_YTDLP"] = find_tool("yt-dlp") or "yt-dlp"
     return env
 
 
@@ -166,11 +168,11 @@ def start(extra_args=()):
         find_tool("mpv"), "--idle=yes", "--no-config", "--no-video", "--audio-display=no",
         "--no-input-terminal", "--msg-level=all=warn", f"--input-ipc-server={SOCKET_PATH}",
         "--ytdl=yes",
-        # YouTube rejects (403) the default clients' audio-only URLs. These clients' format 18
-        # streams download, and "default" stays as a fallback for when that changes.
+        # These are the fallback when ytdl_fast's quick lookup fails. YouTube rejects (403) the
+        # default clients' audio-only URLs; these clients' format 18 streams download.
         "--ytdl-format=18/bestaudio/best",
         "--ytdl-raw-options-append=extractor-args=youtube:player_client=web_music,tv_simply,default",
-        f"--script-opts=ytdl_hook-ytdl_path={find_tool('yt-dlp')}",
+        f"--script-opts=ytdl_hook-ytdl_path={YTDL_WRAPPER}",
         "--audio-client-name=slabzero-music", "--volume-max=100", f"--volume={prefs['volume']}",
         "--prefetch-playlist=yes", "--demuxer-max-bytes=24MiB", "--demuxer-max-back-bytes=8MiB",
         *extra_args,

@@ -9,7 +9,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
+from helpers import bluetooth_audio
 from helpers.settings_store import load_settings, save_settings
 from helpers.version import parse_version, read_version
 
@@ -229,6 +231,26 @@ def disconnect_wifi(device):
     run(["nmcli", "--wait", "15", "device", "disconnect", device], timeout=20)
 
 
+def toggle_bluetooth(device):
+    message = bluetooth_audio.toggle(device)
+    if device["connected"]:
+        return message
+    try:
+        if not bluetooth_audio.device_info(device["address"])["audio"]:
+            return message
+        # PipeWire creates the output a moment after BlueZ reports the connection.
+        for attempt in range(16):
+            try:
+                select_bluetooth_audio(device)
+                return message
+            except RuntimeError:
+                if attempt == 15:
+                    raise
+                time.sleep(0.5)
+    except (OSError, ValueError, RuntimeError) as error:
+        return f"{message}, but audio was not switched: {error}"
+
+
 def select_bluetooth_audio(device):
     address = device["address"].upper()
     sinks = json.loads(run(["pactl", "-f", "json", "list", "sinks"]))
@@ -247,6 +269,11 @@ def select_bluetooth_audio(device):
     run(["pactl", "set-default-sink", sink["name"]])
     for stream in streams:
         run(["pactl", "move-sink-input", str(stream["index"]), sink["name"]])
+    # Headphones can report zero volume on connect, which sounds like a dead link.
+    run(["pactl", "set-sink-mute", sink["name"], "0"])
+    channels = sink.get("volume", {}).values()
+    if channels and all(channel.get("value") == 0 for channel in channels):
+        run(["pactl", "set-sink-volume", sink["name"], "40%"])
 
 
 def query_display():

@@ -310,9 +310,13 @@ background music and previews are silent while it plays.
 | Music volume | Vol buttons on screen | `-` / `=` |
 
 In the [game overlay](#game-overlay-experimental), choose **Music** to see the
-track, artist and state, and use left/right for music volume. Anywhere in the
-overlay, X toggles play/pause and L1/R1 skip tracks. Music volume is separate
-from the system volume in **Sound**, which also affects music.
+player state and use left/right for music volume. Anywhere in the overlay, X
+toggles play/pause and L1/R1 skip tracks. Music volume is separate from the
+system volume in **Sound**, which also affects music.
+
+While something is queued, the home screen's top bar shows its title, artist and
+progress; long names scroll. The game overlay shows the same as a card floating
+at the top of the screen.
 
 Packages (all installed by `install.sh`): `mpv` and `python3-venv` from apt,
 plus `yt-dlp[default,deno]` and `ytmusicapi` from pip in
@@ -325,6 +329,11 @@ sudo apt-get install mpv python3-venv
 sudo python3 -m venv /opt/slabzero-music
 sudo /opt/slabzero-music/bin/pip install --upgrade "yt-dlp[default,deno]" ytmusicapi
 ```
+
+To start tracks sooner, `helpers/ytdl_fast.py` first asks YouTube as a client
+that needs no JavaScript solving, and runs the slower full lookup only if that
+fails. A player that is already running keeps its old settings until it is
+stopped or the device restarts.
 
 Player errors are logged to `~/.cache/slabzero/mpv.log`. Searching and playback
 need a network connection.
@@ -500,8 +509,10 @@ Pairing keeps a `NoInputNoOutput` agent active for controller-friendly Just Work
 devices; devices requiring confirmation or a PIN/passkey need pairing through
 the system's Bluetooth tools first.
 
-For connected headphones, choose **Use for audio** to set the PipeWire/PulseAudio
-output and move current playback streams to it. **Audio > Scan Bluetooth audio**
+Connecting headphones from the launcher selects them as the PipeWire/PulseAudio
+output and moves current playback streams to them, unmuting them and raising a
+zero volume to 40%. If they connected on their own, choose **Use for audio** to
+do the same. **Audio > Scan Bluetooth audio**
 remains a shortcut for audio devices. BlueZ, `bluetoothctl`, PipeWire/WirePlumber
 and the Bluetooth audio plugin must be available (included by the installer).
 Missing adapters, blocked power, pairing failures, and missing audio outputs

@@ -3,12 +3,13 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import tempfile
 import threading
 import unittest
 from unittest import mock
 
-from helpers import music
+from helpers import compositor, music, now_playing
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -97,6 +98,42 @@ class MusicControlTest(unittest.TestCase):
             self.assertIsNone(music.get_state())
             music.stop()
         self.assertEqual(player.commands, [])
+
+
+class NowPlayingTest(unittest.TestCase):
+    def test_only_long_text_scrolls_after_resting_and_then_loops(self):
+        self.assertEqual(now_playing.scroll_offset(100, 200, 99999), 0)
+        self.assertEqual(now_playing.scroll_offset(300, 200, now_playing.SCROLL_PAUSE_MS), 0)
+        self.assertEqual(now_playing.scroll_offset(300, 200, now_playing.SCROLL_PAUSE_MS + 1000),
+                         now_playing.SCROLL_SPEED)
+        period = now_playing.SCROLL_PAUSE_MS + (300 + now_playing.SCROLL_GAP) * 1000 // now_playing.SCROLL_SPEED
+        self.assertEqual(now_playing.scroll_offset(300, 200, period), 0)
+
+    def test_the_card_is_never_mistaken_for_the_launcher_window(self):
+        tree = {"nodes": [{"id": 1, "pid": 7, "name": compositor.NOW_PLAYING_TITLE},
+                          {"id": 2, "pid": 7, "name": "Slab Zero - OS Environment"}]}
+        self.assertEqual(compositor.window_for_pid(tree, 7), 2)
+
+
+class YtdlWrapperTest(unittest.TestCase):
+    def run_wrapper(self, fast_exit):
+        with tempfile.TemporaryDirectory() as directory:
+            fake = Path(directory) / "yt-dlp"
+            fake.write_text('#!/bin/sh\necho "$@"\n'
+                            f'case "$*" in *visionos*) exit {fast_exit};; esac\n')
+            fake.chmod(0o755)
+            return subprocess.run(
+                [str(music.YTDL_WRAPPER), "-J", "--format", "18", "--", "url"],
+                env=dict(os.environ, SLABZERO_YTDLP=str(fake)),
+                capture_output=True, text=True, check=True).stdout.splitlines()
+
+    def test_quick_lookup_options_override_but_stay_before_the_url(self):
+        self.assertEqual(self.run_wrapper(0), [
+            "-J --format 18 --format 234/233/18/bestaudio/best "
+            "--extractor-args youtube:player_client=visionos -- url"])
+
+    def test_failed_quick_lookup_reruns_the_original_command_alone(self):
+        self.assertEqual(self.run_wrapper(1), ["-J --format 18 -- url"])
 
 
 class SnakeRulesTest(unittest.TestCase):

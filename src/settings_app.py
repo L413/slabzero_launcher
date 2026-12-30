@@ -516,7 +516,7 @@ class SettingsApp:
             else:
                 self.submit("bluetooth_power", bluetooth_audio.set_power, not self.bluetooth_powered)
         elif key == "bluetooth_device":
-            self.submit("bluetooth_toggle", bluetooth_audio.toggle, data)
+            self.submit("bluetooth_toggle", service.toggle_bluetooth, data)
         elif key == "bluetooth_audio":
             self.submit("bluetooth_audio", service.select_bluetooth_audio, data)
         elif key == "bluetooth_forget":

@@ -69,7 +69,10 @@ def scan(on_device=None, discover=True):
         match = re.match(r"^Device ((?:[0-9A-F]{2}:){5}[0-9A-F]{2}) (.+)$", line, re.IGNORECASE)
         if match:
             devices.append(device_info(*match.groups()))
-    devices.sort(key=lambda item: (not item["connected"], not item["paired"], item["name"].lower()))
+    # Unnamed devices report their address (with dashes) as the alias; list them last.
+    devices.sort(key=lambda item: (
+        not item["connected"], not item["paired"],
+        item["name"].replace("-", ":").upper() == item["address"].upper(), item["name"].lower()))
     return BluetoothState(devices, powered)
 
 
@@ -163,13 +166,16 @@ def toggle(device, on_device=None):
         return f'Disconnected from {device["name"]}'
     command("power", "on")
     if not current["paired"]:
+        # Without this BlueZ can pair without bonding, so no link key is kept.
+        command("pairable", "on")
         pair_device(address)
         current = device_info(address, device["name"])
         if not current["paired"]:
             raise RuntimeError("Pairing did not complete: BlueZ does not report the device as paired")
     command("trust", address)
     if not current["connected"]:
-        command("--timeout", "20", "connect", address, timeout=25)
+        # No --timeout: bluetoothctl would stay open that long even after connecting.
+        command("connect", address, timeout=25)
     connected = device_info(address, device["name"])
     if not connected["connected"]:
         raise RuntimeError("Bluetooth device did not connect; check pairing mode and supported profiles")

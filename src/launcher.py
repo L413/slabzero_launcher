@@ -18,7 +18,7 @@ BASE_DIR = os.path.dirname(SCRIPT_DIR) if os.path.basename(SCRIPT_DIR) == "src" 
 sys.path.insert(0, BASE_DIR)
 
 from helpers.compositor import (
-    GameSession, get_volume, set_volume, should_start_compositor, sway_command, sway_tree,
+    GameSession, card_has_focus, get_volume, set_volume, should_start_compositor, sway_command, sway_tree,
     sync_game_audio, window_for_pid, window_for_process_group, window_is_visible, workspace_for_window,
 )
 
@@ -34,13 +34,13 @@ import pygame
 from helpers.app_icons import AppIconLoader, cached_icon_scale, draw_visible_icon
 from helpers.controller_support import button_for_event, refresh_joysticks, reload_button_preferences
 from helpers.display_power import DisplayPower
-from helpers.aero_theme import AeroBackground, copy_frame_to_display, night_active
+from helpers.aero_theme import AeroBackground, bubble_image, copy_frame_to_display, night_active
 from helpers.cpu_profiles import apply_profile, is_radxa
 from helpers.battery_monitor import (
     DischargeEstimator, format_runtime, is_low_battery, read_battery, read_external_power,
 )
 from helpers.library_state import load_library_state, save_library_state
-from helpers import music
+from helpers import music, now_playing
 from helpers.launcher_control import CLOSE_LAUNCHER_EXIT, RESTART_LAUNCHER_EXIT
 from helpers.menu_sounds import load_sfx, load_sfx_volumes, sound_paths
 from helpers.frame_pacing import activity_frame_rate, meaningful_input
@@ -394,13 +394,9 @@ def show_transition_screen(title, detail, duration_ms=1400, sound=None):
         screen.blit(bg_surface, (0, 0))
         center_x = SCREEN_WIDTH // 2
         if title == "Starting up":
-            orb = pygame.Surface((190, 190), pygame.SRCALPHA)
-            radius = int(55 + 12 * math.sin(min(elapsed / 2000, 1) * math.pi))
-            pygame.draw.circle(orb, theme_color("accent", 55), (95, 95), radius)
-            pygame.draw.circle(orb, theme_color("glass", 180), (95, 95), radius, 2)
-            pygame.draw.arc(orb, theme_color("specular", 180), (95-radius+8, 95-radius+8,
-                            radius*2-16, radius*2-16), 0.8, 2.4, 3)
-            screen.blit(orb, (center_x - 95, 60))
+            radius = int(58 + 8 * math.sin(min(elapsed / 2000, 1) * math.pi))
+            orb = bubble_image(radius * 2)
+            screen.blit(orb, orb.get_rect(center=(center_x, 155)))
         screen.blit(transition_logo, transition_logo.get_rect(center=(center_x, 155)))
         draw_shadow_text(screen, "S L A B   Z E R O", title_font, center_x, 225)
         draw_shadow_text(screen, title, cat_font, center_x, 280, color=theme_color("text"))
@@ -897,6 +893,7 @@ def compositor_screenshot():
     name = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f.png")
     path = os.path.join(directory, name)
     hide_overlay = compositor_view == "overlay"
+    now_playing_card.close()
     if hide_overlay:
         compositor_launcher_command("move scratchpad")
     try:
@@ -980,11 +977,39 @@ def compositor_music_action(name):
         compositor_notice = f"{'Paused' if state['status'] == 'paused' else 'Music'}: {state['title']}"
 
 
+now_playing_card = now_playing.FloatingCard(sway_command)
+now_playing_surface = pygame.Surface(now_playing.CARD_SIZE)
+now_playing_error = ""
+
+
+def compositor_show_now_playing():
+    """Float the current track at the top of the screen while the overlay is open."""
+    global now_playing_error
+    compositor_refresh_music()
+    state = now_playing.active(compositor_music)
+    try:
+        if state is None:
+            now_playing_card.close()
+            return
+        area = now_playing_surface.get_rect()
+        now_playing_surface.fill(theme_color("surface_dark"))
+        pygame.draw.rect(now_playing_surface, theme_color("border"), area, width=1)
+        now_playing.draw(now_playing_surface, area.inflate(-28, -14), state,
+                         meta_font, stats_font, pygame.time.get_ticks())
+        now_playing_card.show(now_playing_surface)
+        now_playing_error = ""
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, pygame.error) as error:
+        now_playing_card.close()
+        if str(error) != now_playing_error:
+            now_playing_error = str(error)
+            print(f"Cannot show the now-playing card: {error}", file=sys.stderr)
+
+
 def compositor_popup_height(index):
     if index == 2:
         return 100
     if index == MUSIC_MENU:
-        return 238
+        return 198
     return 59 + len(COMPOSITOR_MENUS[index][1]) * 27
 
 
@@ -1014,7 +1039,7 @@ def compositor_option_rects():
     popup = compositor_popup_rect()
     if popup is None:
         return []
-    start_y = popup.y + (106 if compositor_submenu == MUSIC_MENU else 32)
+    start_y = popup.y + (66 if compositor_submenu == MUSIC_MENU else 32)
     return [pygame.Rect(popup.x + 8, start_y + index * 27, popup.width - 16, 25)
             for index in range(len(COMPOSITOR_MENUS[compositor_submenu][1]))]
 
@@ -1043,20 +1068,14 @@ def compositor_set_submenu(index):
 
 
 def draw_compositor_music(popup):
+    # The track itself is shown by the floating card at the top of the screen.
     state = compositor_music
-    active = state if state and state["status"] != "stopped" else None
-    title = active["title"] if active else "Nothing playing"
-    artist = active["artist"] if active else "Start music from the Music app"
+    status = state["status"].title() if now_playing.active(state) else "Nothing playing"
     left = popup.x + 14
-    draw_shadow_text(screen, fit_text(title, meta_font, popup.width - 28), meta_font,
-                     left, popup.y + 35, align="left")
-    draw_shadow_text(screen, fit_text(artist, stats_font, popup.width - 28), stats_font,
-                     left, popup.y + 55, align="left", color=theme_color("text_muted"))
-    draw_shadow_text(screen, state["status"].title() if state else "Off", stats_font,
-                     left, popup.y + 75, align="left")
+    draw_shadow_text(screen, status, stats_font, left, popup.y + 35, align="left")
     draw_shadow_text(screen, f"Music volume {state['volume']}%" if state else "Music volume --",
-                     stats_font, popup.right - 14, popup.y + 75, align="right")
-    track = pygame.Rect(left, popup.y + 95, popup.width - 28, 5)
+                     stats_font, popup.right - 14, popup.y + 35, align="right")
+    track = pygame.Rect(left, popup.y + 55, popup.width - 28, 5)
     pygame.draw.rect(screen, theme_color("text_on_accent"), track, border_radius=2)
     if state:
         pygame.draw.rect(screen, theme_color("accent_alt"),
@@ -1236,7 +1255,13 @@ def compositor_handle_events(events):
             continue
         if compositor_view != "overlay":
             break
+        card = now_playing_card.window
+        if card is not None and getattr(event, "window", None) == card:
+            continue  # Card coordinates would otherwise hit the menu's buttons.
         if event.type == pygame.WINDOWFOCUSLOST:
+            if card is not None and card_has_focus(sway_tree()):
+                compositor_launcher_command("focus")  # Tapping the card must not leave the menu.
+                continue
             compositor_view = "game"
             continue
         action = None
@@ -1469,6 +1494,21 @@ modal_panel = rounded_panel((350, 290), theme_color("surface_dark", 235),
                             theme_color("border", 145), 24).copy()
 pygame.draw.rect(modal_panel, theme_color("surface_light", 30), (2, 2, 346, 74), border_radius=22)
 pygame.draw.rect(modal_panel, theme_color("border", 145), modal_panel.get_rect(), width=1, border_radius=24)
+home_now_playing_rect = None
+
+
+def draw_home_now_playing():
+    """Draw the current track in the top bar; drawn per frame so long text can scroll."""
+    global frame_rate
+    compositor_refresh_music()
+    state = now_playing.active(compositor_music)
+    if state is None or home_now_playing_rect is None or modal_view or critical_warning or is_dimmed:
+        return
+    if now_playing.draw(screen, home_now_playing_rect, state, stats_font, stats_font,
+                        pygame.time.get_ticks()):
+        frame_rate = max(frame_rate, min(30, system_config["launcher_fps"]))
+
+
 last_overlay_key = None
 blank_presented = False
 charging_glows = {}
@@ -1640,6 +1680,8 @@ while running:
                 prepare_frame()
                 pygame.display.flip()
         continue
+    if IS_COMPOSITOR and compositor_view != "overlay":
+        now_playing_card.close()
     if IS_COMPOSITOR and compositor_view != "home" and not critical_warning:
         visual_preview.update(None, current_time)
         last_input_time = current_time
@@ -1665,6 +1707,7 @@ while running:
             ):
                 compositor_present_overlay()
                 last_overlay_key = overlay_key
+            compositor_show_now_playing()
         continue
     for event in events:
         if IS_COMPOSITOR and not compositor_accept_menu_event(event):
@@ -2203,6 +2246,7 @@ while running:
     background_screen = screen
     if key == foreground_key and not home_warp_pending and not startup_music_pending:
         screen.blit(foreground, (0, 0))
+        draw_home_now_playing()
         prepare_frame()
         pygame.display.flip()
         continue
@@ -2327,6 +2371,11 @@ while running:
     # 5. Storage Free Indicator (Feature 13)
     draw_shadow_text(screen, storage_free_str, meta_font, hud_x, 20, align="right", color=theme_color("text_muted"))
 
+    # 6. Now playing fills whatever is left between the name and the status items.
+    left = 24 + meta_font.size("SLAB ZERO")[0] + 8 + (version_badge.get_width() if version_badge else 0) + 20
+    width = min(300, hud_x - meta_font.size(storage_free_str)[0] - 20 - left)
+    home_now_playing_rect = pygame.Rect(left, 8, width, 49) if width >= 80 else None
+
     pygame.draw.line(screen, theme_color("border"), (20, 440), (780, 440))
     draw_shadow_text(screen, "ARROWS  Navigate     ENTER / A  Open     ESC / B  Back",
                      stats_font, 24, 455, align="left", color=theme_color("text_muted"))
@@ -2381,6 +2430,7 @@ while running:
 
     screen = background_screen
     screen.blit(foreground, (0, 0))
+    draw_home_now_playing()
     if home_warp_pending:
         present_home_frame()
     elif startup_music_pending and running:

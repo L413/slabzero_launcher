@@ -1,10 +1,33 @@
 import math
+import os
 import random
+import sys
 from datetime import datetime
+from functools import lru_cache
 
 import pygame
 from helpers.render_cache import filled_surface, rounded_panel
 from helpers.theme import color as theme_color
+
+
+BUBBLE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                           "assets", "images", "bubble.png")
+
+
+@lru_cache(maxsize=1)
+def _bubble_source():
+    try:
+        return pygame.image.load(BUBBLE_PATH)
+    except (OSError, pygame.error) as error:
+        print(f"Cannot load bubble image: {error}", file=sys.stderr)
+        image = pygame.Surface((256, 256), pygame.SRCALPHA)
+        pygame.draw.circle(image, theme_color("glass", 115), (128, 128), 128, 8)
+        return image
+
+
+@lru_cache(maxsize=64)
+def bubble_image(diameter):
+    return pygame.transform.smoothscale(_bubble_source(), (diameter, diameter))
 
 
 def night_active(settings, now=None):
@@ -80,12 +103,7 @@ class AeroBackground:
         self.charging_bubbles = []
         for _ in range(30):
             radius = random.randint(5, 20)
-            image = pygame.Surface((radius * 2 + 2, radius * 2 + 2), pygame.SRCALPHA)
-            center = (radius + 1, radius + 1)
-            pygame.draw.circle(image, theme_color("accent_alt", 18), center, radius)
-            pygame.draw.circle(image, theme_color("glass", 115), center, radius, 1)
-            pygame.draw.arc(image, theme_color("specular", 190),
-                            (4, 4, radius * 2 - 6, radius * 2 - 6), 0.9, 2.4, 2)
+            image = bubble_image(radius * 2 + 2)
             self.bubbles.append({
                 "x": random.uniform(0, width), "y": random.uniform(0, height),
                 "radius": radius, "speed": random.uniform(0.18, 0.55),

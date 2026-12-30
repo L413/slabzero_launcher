@@ -84,6 +84,14 @@ class SettingsServicesTests(unittest.TestCase):
             self.assertEqual(command.call_args.args[0], "disconnect")
         self.assertTrue(bluetooth_audio.scan(on_device=False).mock)
 
+    def test_unnamed_bluetooth_devices_are_listed_after_named_ones(self):
+        with patch.object(bluetooth_audio, "command", side_effect=[
+                "Powered: yes",
+                "Device 59:4C:91:06:A4:51 59-4C-91-06-A4-51\nDevice AA:BB:CC:DD:EE:FF Zed Pad",
+                "Alias: 59-4C-91-06-A4-51", "Alias: Zed Pad"]):
+            state = bluetooth_audio.scan(on_device=True, discover=False)
+        self.assertEqual([item["name"] for item in state.devices], ["Zed Pad", "59-4C-91-06-A4-51"])
+
     def test_setup_wizard_saves_deadzone_favorites_and_default(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -899,8 +907,9 @@ class ConnectivityServicesTests(unittest.TestCase):
         pair.assert_called_once_with(device["address"])
         self.assertEqual(command.call_args_list, [
             call("power", "on"),
+            call("pairable", "on"),
             call("trust", device["address"]),
-            call("--timeout", "20", "connect", device["address"], timeout=25)])
+            call("connect", device["address"], timeout=25)])
         with patch.object(bluetooth_audio, "command") as command, \
              patch.object(bluetooth_audio, "pair_device"), \
              patch.object(bluetooth_audio, "device_info", return_value=device):
@@ -1007,13 +1016,36 @@ with open(os.environ["PAIR_TEST_DONE"], "w") as marker:
         sink = "bluez_output.AA_BB_CC_DD_EE_FF.1"
         with patch.object(service, "run", side_effect=[
                 '[{"name":"wired"},{"name":"' + sink + '","properties":{}}]',
-                '[{"index":7}]', "", ""]) as run:
+                '[{"index":7}]', "", "", ""]) as run:
             service.select_bluetooth_audio(device)
-        self.assertEqual(run.call_args_list[-2:], [
-            call(["pactl", "set-default-sink", sink]), call(["pactl", "move-sink-input", "7", sink])])
+        self.assertEqual(run.call_args_list[-3:], [
+            call(["pactl", "set-default-sink", sink]), call(["pactl", "move-sink-input", "7", sink]),
+            call(["pactl", "set-sink-mute", sink, "0"])])
+        for level, raised in ((0, True), (20000, False)):
+            listing = json.dumps([{"name": sink, "volume": {"front-left": {"value": level}}}])
+            with patch.object(service, "run", side_effect=[listing, "[]", "", "", ""]) as run:
+                service.select_bluetooth_audio(device)
+            self.assertEqual(call(["pactl", "set-sink-volume", sink, "40%"]) in run.call_args_list, raised)
         with patch.object(service, "run", return_value="[]"):
             with self.assertRaisesRegex(RuntimeError, "No Bluetooth audio output"):
                 service.select_bluetooth_audio(device)
+
+    def test_connecting_headphones_switches_audio_once_the_output_appears(self):
+        device = {"address": "AA:BB:CC:DD:EE:FF", "name": "Buds", "connected": False}
+        with patch.object(service.bluetooth_audio, "toggle", return_value="Connected to Buds"), \
+             patch.object(service.bluetooth_audio, "device_info", return_value={"audio": True}) as info, \
+             patch.object(service.time, "sleep"), \
+             patch.object(service, "select_bluetooth_audio",
+                          side_effect=[RuntimeError("not yet"), None]) as select:
+            self.assertEqual(service.toggle_bluetooth(device), "Connected to Buds")
+            self.assertEqual(select.call_count, 2)
+            select.side_effect = RuntimeError("no output")
+            self.assertIn("audio was not switched: no output", service.toggle_bluetooth(device))
+            select.reset_mock()
+            info.return_value = {"audio": False}
+            service.toggle_bluetooth(device)
+            service.toggle_bluetooth(dict(device, connected=True))
+            select.assert_not_called()
 
 
 class SettingsUiTests(unittest.TestCase):
