@@ -1,8 +1,10 @@
 from dataclasses import dataclass, field
 import os
 import re
+import selectors
 import shutil
 import subprocess
+import time
 
 from helpers.cpu_profiles import is_radxa
 
@@ -82,6 +84,71 @@ def set_power(enabled):
         raise RuntimeError("Bluetooth power did not change; check rfkill and the Bluetooth service")
 
 
+def pair_device(address, timeout=35):
+    if not ADDRESS.fullmatch(address):
+        raise ValueError("Invalid Bluetooth address")
+    if not shutil.which("bluetoothctl"):
+        raise RuntimeError("bluetoothctl is not installed")
+    try:
+        process = subprocess.Popen(
+            ["bluetoothctl", "--agent", "NoInputNoOutput"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            bufsize=0, env={**os.environ, "LC_ALL": "C", "TERM": "dumb"},
+        )
+    except OSError as error:
+        raise RuntimeError(f"Bluetooth pairing could not be started: {error}") from error
+
+    deadline = time.monotonic() + timeout
+    output = bytearray()
+    pairing_started = False
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise RuntimeError("Bluetooth pairing timed out; check the device and retry")
+                chunk = os.read(process.stdout.fileno(), 4096)
+                if not chunk:
+                    detail = ANSI.sub("", output.decode("utf-8", errors="replace")).strip()
+                    raise RuntimeError(f"Bluetooth pairing stopped unexpectedly: {detail or 'no response'}")
+                output.extend(chunk)
+                if len(output) > 65536:
+                    del output[:-32768]
+                text = ANSI.sub("", output.decode("utf-8", errors="replace"))
+                if re.search(r"(?im)(?:Failed to|Error:|No default controller|"
+                             r"Device .*not available|org\.bluez\.Error)", text):
+                    raise RuntimeError(f"Bluetooth pairing failed: {text.strip()}")
+                if re.search(r"(?i)(?:Request authorization|Request confirmation|Request passkey|Request PIN code|"
+                             r"Accept pairing \(yes/no\)|Enter PIN code|Enter passkey)", text):
+                    raise RuntimeError("Bluetooth pairing requires confirmation or a PIN; "
+                                       "use the system Bluetooth tools")
+                if not pairing_started and "Agent registered" in text:
+                    try:
+                        process.stdin.write(f"pair {address}\n".encode("ascii"))
+                        process.stdin.flush()
+                    except OSError as error:
+                        raise RuntimeError(f"Cannot start Bluetooth pairing: {error}") from error
+                    pairing_started = True
+                if pairing_started and "Pairing successful" in text:
+                    return
+    finally:
+        try:
+            process.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        process.stdout.close()
+
+
 def toggle(device, on_device=None):
     if on_device is None:
         on_device = is_radxa()
@@ -96,10 +163,10 @@ def toggle(device, on_device=None):
         return f'Disconnected from {device["name"]}'
     command("power", "on")
     if not current["paired"]:
-        command("--agent", "NoInputNoOutput", "--timeout", "30", "pair", address, timeout=35)
+        pair_device(address)
         current = device_info(address, device["name"])
         if not current["paired"]:
-            raise RuntimeError("Pairing did not complete; use pairing mode. PIN/passkey devices need system pairing")
+            raise RuntimeError("Pairing did not complete: BlueZ does not report the device as paired")
     command("trust", address)
     if not current["connected"]:
         command("--timeout", "20", "connect", address, timeout=25)

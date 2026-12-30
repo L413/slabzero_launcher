@@ -1,13 +1,21 @@
 import pygame
 
 
+# Sticks and triggers jitter while untouched; only a clear movement should wake.
+AXIS_WAKE_DELTA = 0.35
+# Powering off the output can itself generate pointer motion.
+MOUSE_SETTLE_MS = 2000
+INPUT_TYPES = (
+    pygame.KEYDOWN, pygame.KEYUP, pygame.TEXTINPUT, pygame.JOYBUTTONDOWN,
+    pygame.JOYBUTTONUP, pygame.JOYAXISMOTION, pygame.JOYHATMOTION,
+    pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP, pygame.MOUSEMOTION,
+    pygame.MOUSEWHEEL, pygame.FINGERDOWN, pygame.FINGERUP, pygame.FINGERMOTION,
+)
+
+
 def wake_input(event):
-    if event.type == pygame.JOYAXISMOTION:
-        return True
     if event.type == pygame.JOYHATMOTION:
         return any(event.value)
-    if event.type == pygame.MOUSEMOTION:
-        return True
     return event.type in (
         pygame.KEYDOWN, pygame.JOYBUTTONDOWN, pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP,
         pygame.MOUSEWHEEL, pygame.FINGERDOWN, pygame.FINGERUP, pygame.FINGERMOTION,
@@ -23,6 +31,26 @@ class WakeInputFilter:
         self.hats = set()
         self.mouse_buttons = set()
         self.fingers = set()
+        self.rest_axes = {}
+        self.slept_at = 0
+
+    def arm(self, now, joysticks):
+        self.slept_at = now
+        # Triggers rest at -1, so movement is measured from where each axis was.
+        self.rest_axes = {(joy.get_instance_id(), axis): joy.get_axis(axis)
+                          for joy in joysticks for axis in range(joy.get_numaxes())}
+
+    def wakes(self, event, now):
+        if event.type == pygame.JOYAXISMOTION:
+            key = (getattr(event, "instance_id", getattr(event, "joy", None)), event.axis)
+            return abs(event.value - self.rest_axes.get(key, 0)) > AXIS_WAKE_DELTA
+        if event.type == pygame.MOUSEMOTION:
+            return now - self.slept_at >= MOUSE_SETTLE_MS and any(event.rel)
+        return wake_input(event)
+
+    @staticmethod
+    def without_input(events):
+        return [event for event in events if event.type not in INPUT_TYPES]
 
     @property
     def blocks_direction(self):
@@ -30,7 +58,7 @@ class WakeInputFilter:
 
     def consume_wake_events(self, events):
         for event in events:
-            if wake_input(event):
+            if wake_input(event) or event.type == pygame.JOYAXISMOTION:
                 if event.type == pygame.KEYDOWN:
                     self.keys.add(event.key)
                 elif event.type == pygame.JOYBUTTONDOWN:
@@ -53,13 +81,7 @@ class WakeInputFilter:
                 self._blocked(event)
             if event.type in (pygame.MOUSEBUTTONUP, pygame.FINGERUP):
                 self._blocked(event)
-        input_types = (
-            pygame.KEYDOWN, pygame.KEYUP, pygame.TEXTINPUT, pygame.JOYBUTTONDOWN,
-            pygame.JOYBUTTONUP, pygame.JOYAXISMOTION, pygame.JOYHATMOTION,
-            pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP, pygame.MOUSEMOTION,
-            pygame.MOUSEWHEEL, pygame.FINGERDOWN, pygame.FINGERUP, pygame.FINGERMOTION,
-        )
-        return [event for event in events if event.type not in input_types]
+        return self.without_input(events)
 
     def _blocked(self, event):
         device = getattr(event, "instance_id", getattr(event, "joy", None))

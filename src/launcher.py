@@ -50,7 +50,7 @@ from helpers.theme import color as theme_color
 from helpers.version import read_version
 from helpers.visual_preview import VisualPreview
 from helpers.warp_transition import play_warp as transition_warp
-from helpers.wake_input import WakeInputFilter, wake_input
+from helpers.wake_input import WakeInputFilter
 from helpers.wifi_status import draw_wifi_icon, read_wifi_status
 
 # ==============================================================================
@@ -1569,7 +1569,12 @@ while running:
     input_locked = current_time < input_lockout_until
     events = pygame.event.get()
     wake_filter.deadzone = STICK_DEADZONE
-    if is_blanked and any(wake_input(event) for event in events):
+    wake_event = None
+    if is_blanked:
+        wake_event = next((event for event in events if wake_filter.wakes(event, current_time)), None)
+    if wake_event is not None:
+        print(f"Display woken by {pygame.event.event_name(wake_event.type)} {wake_event.dict}",
+              file=sys.stderr, flush=True)
         display_power.wake()
         if is_screensaver and resume_sfx:
             resume_sfx.play()
@@ -1577,6 +1582,8 @@ while running:
         last_input_time = current_time
         active_held_dir = None
         events = wake_filter.consume_wake_events(events)
+    elif is_blanked:
+        events = wake_filter.without_input(events)
     else:
         events = wake_filter.filter(events)
     frame_rate = activity_frame_rate(system_config, last_input_time, current_time)
@@ -1714,7 +1721,8 @@ while running:
     # Directional Hold State
     raw_direction = None
     keys = pygame.key.get_pressed()
-    direction_locked = input_locked or wake_filter.blocks_direction
+    # While asleep only wake events count, not polled stick positions.
+    direction_locked = input_locked or wake_filter.blocks_direction or is_blanked
     if not direction_locked and keys[pygame.K_RIGHT]: raw_direction = "RIGHT"; input_detected = True
     elif not direction_locked and keys[pygame.K_LEFT]: raw_direction = "LEFT"; input_detected = True
     elif not direction_locked and keys[pygame.K_DOWN]: raw_direction = "DOWN"; input_detected = True
@@ -1784,6 +1792,7 @@ while running:
     elif idle_ms >= IDLE_BLANK_MS and not is_blanked:
         if is_dimmed:
             apply_hardware_brightness(SYSTEM_BRIGHTNESS)
+        wake_filter.arm(current_time, joysticks)
         display_power.sleep()
         is_blanked = True
         is_dimmed = True

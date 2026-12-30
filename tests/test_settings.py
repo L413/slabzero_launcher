@@ -892,19 +892,85 @@ class ConnectivityServicesTests(unittest.TestCase):
     def test_bluetooth_pairing_registers_agent_and_trusts_before_connect(self):
         device = dict(address="AA:BB:CC:DD:EE:FF", name="Controller", paired=False, connected=False)
         with patch.object(bluetooth_audio, "command") as command, \
+             patch.object(bluetooth_audio, "pair_device") as pair, \
              patch.object(bluetooth_audio, "device_info", side_effect=[
                  device, dict(device, paired=True), dict(device, paired=True, connected=True, trusted=True)]):
             self.assertEqual(bluetooth_audio.toggle(device, on_device=True), "Connected to Controller")
+        pair.assert_called_once_with(device["address"])
         self.assertEqual(command.call_args_list, [
             call("power", "on"),
-            call("--agent", "NoInputNoOutput", "--timeout", "30", "pair", device["address"], timeout=35),
             call("trust", device["address"]),
             call("--timeout", "20", "connect", device["address"], timeout=25)])
         with patch.object(bluetooth_audio, "command") as command, \
+             patch.object(bluetooth_audio, "pair_device"), \
              patch.object(bluetooth_audio, "device_info", return_value=device):
             with self.assertRaisesRegex(RuntimeError, "Pairing did not complete"):
                 bluetooth_audio.toggle(device, on_device=True)
         self.assertFalse(any("connect" in args.args for args in command.call_args_list))
+
+    def test_bluetooth_pairing_keeps_agent_alive_and_reports_failures(self):
+        script = """\
+#!/usr/bin/python3
+import os
+import select
+import sys
+
+if sys.argv[1:] != ["--agent", "NoInputNoOutput"]:
+    raise SystemExit(2)
+mode = os.environ["PAIR_TEST_MODE"]
+if mode == "agent-error":
+    print("Failed to register agent: org.bluez.Error.Failed", flush=True)
+elif mode == "exit":
+    with open(os.environ["PAIR_TEST_DONE"], "w") as marker:
+        marker.write("closed")
+    raise SystemExit(1)
+elif mode != "timeout":
+    if select.select([sys.stdin], [], [], 0.05)[0]:
+        raise SystemExit(4)
+    sys.stdout.write("\\x1b[0;32mAgent reg")
+    sys.stdout.flush()
+    sys.stdout.write("istered\\x1b[0m\\n")
+    sys.stdout.flush()
+    if sys.stdin.readline() != "pair AA:BB:CC:DD:EE:FF\\n":
+        raise SystemExit(3)
+    if mode == "success":
+        print("Pairing successful", flush=True)
+    elif mode == "pair-error":
+        print("Failed to pair: org.bluez.Error.AuthenticationFailed", flush=True)
+    elif mode == "pin":
+        print("[agent] Enter PIN code:", flush=True)
+    elif mode == "confirmation":
+        print("[agent] Accept pairing (yes/no):", flush=True)
+extra = sys.stdin.read()
+with open(os.environ["PAIR_TEST_DONE"], "w") as marker:
+    marker.write("closed" + extra)
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / "bluetoothctl"
+            executable.write_text(script)
+            executable.chmod(0o755)
+            marker = Path(directory) / "done"
+            for mode, expected in (("success", None), ("agent-error", "Failed to register agent"),
+                                   ("pair-error", "AuthenticationFailed"),
+                                   ("pin", "confirmation or a PIN"),
+                                   ("confirmation", "confirmation or a PIN"),
+                                   ("exit", "stopped unexpectedly"), ("timeout", "timed out")):
+                with self.subTest(mode=mode), \
+                     patch.dict(os.environ, {"PATH": directory, "PAIR_TEST_MODE": mode,
+                                             "PAIR_TEST_DONE": str(marker)}):
+                    if marker.exists():
+                        marker.unlink()
+                    if expected:
+                        with self.assertRaisesRegex(RuntimeError, expected):
+                            bluetooth_audio.pair_device("AA:BB:CC:DD:EE:FF", timeout=0.5)
+                    else:
+                        bluetooth_audio.pair_device("AA:BB:CC:DD:EE:FF", timeout=2)
+                    self.assertEqual(marker.read_text(), "closed")
+        with patch.object(bluetooth_audio.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "not installed"):
+                bluetooth_audio.pair_device("AA:BB:CC:DD:EE:FF")
+        with self.assertRaisesRegex(ValueError, "Invalid Bluetooth address"):
+            bluetooth_audio.pair_device("AA:BB:CC:DD:EE:FF\nconfirm yes")
 
     def test_bluetooth_refresh_does_not_scan_and_stale_pairing_is_not_removed(self):
         device = dict(address="AA:BB:CC:DD:EE:FF", name="Controller", paired=False, connected=False)

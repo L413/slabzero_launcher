@@ -6,12 +6,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pygame
 
 from helpers.display_power import DisplayPower
-from helpers.wake_input import WakeInputFilter, wake_input
+from helpers.wake_input import WakeInputFilter
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -104,13 +104,33 @@ class WakeInputTests(unittest.TestCase):
         events = [
             pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN),
             pygame.event.Event(pygame.JOYBUTTONDOWN, button=0),
-            pygame.event.Event(pygame.JOYAXISMOTION, axis=3, value=0.8),
+            pygame.event.Event(pygame.JOYAXISMOTION, instance_id=4, axis=3, value=0.8),
             pygame.event.Event(pygame.MOUSEMOTION, rel=(1, 0)),
             pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1),
             pygame.event.Event(pygame.FINGERDOWN, x=0.5, y=0.5),
         ]
-        self.assertTrue(all(wake_input(event) for event in events))
-        self.assertTrue(wake_input(pygame.event.Event(pygame.JOYAXISMOTION, axis=0, value=0.1)))
+        guard = WakeInputFilter(0.55)
+        guard.arm(1000, [])
+        self.assertTrue(all(guard.wakes(event, 5000) for event in events))
+
+    def test_jitter_and_power_off_pointer_motion_do_not_wake(self):
+        joystick = Mock()
+        joystick.get_instance_id.return_value = 4
+        joystick.get_numaxes.return_value = 3
+        joystick.get_axis.side_effect = [0.05, -0.6, -1.0].__getitem__
+        guard = WakeInputFilter(0.55)
+        guard.arm(1000, [joystick])
+
+        def axis(number, value):
+            return pygame.event.Event(pygame.JOYAXISMOTION, instance_id=4, axis=number, value=value)
+
+        motion = pygame.event.Event(pygame.MOUSEMOTION, rel=(3, 0))
+        for event in (axis(0, 0.1), axis(1, -0.62), axis(2, -0.98), motion):
+            self.assertFalse(guard.wakes(event, 1500), event)
+        self.assertFalse(guard.wakes(pygame.event.Event(pygame.MOUSEMOTION, rel=(0, 0)), 5000))
+        self.assertTrue(guard.wakes(motion, 3000))
+        self.assertTrue(guard.wakes(axis(0, 0.9), 1500))
+        self.assertTrue(guard.wakes(axis(2, 0.0), 1500))
 
     def test_wake_batch_and_held_inputs_are_consumed_until_release(self):
         guard = WakeInputFilter(0.55)
@@ -190,13 +210,19 @@ def events():
     if state["step"] == 0:
         g["last_input_time"] = pygame.time.get_ticks() - g["IDLE_BLANK_MS"] - 100
         state["step"] = 1
-    elif state["step"] == 1 and g["is_blanked"]:
+    elif state["step"] == 1 and (g["is_blanked"] or state.get("jittered")):
         if sys.argv[3] == "quit":
             result.append(pygame.event.Event(pygame.QUIT))
             state["step"] = 3
             return result
         if sys.argv[3] != "wake":
             os.kill(os.getpid(), getattr(signal, sys.argv[3]))
+        if sys.argv[3] == "wake" and not state.get("jittered"):
+            result.append(pygame.event.Event(pygame.JOYAXISMOTION, instance_id=0, axis=2, value=0.1))
+            result.append(pygame.event.Event(pygame.MOUSEMOTION, pos=(1, 1), rel=(1, 1), buttons=(0, 0, 0)))
+            state["jittered"] = True
+            return result
+        assert g["is_blanked"], "jitter woke the display"
         result.append(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
         state["step"] = 2
     elif state["step"] == 2:

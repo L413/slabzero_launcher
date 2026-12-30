@@ -479,7 +479,9 @@ Use left/right on that row to choose a connected controller. Brightness and slee
 retained; applying brightness requires write access to the backlight device.
 At full sleep timeout the launcher powers off Sway outputs and, when available
 and writable, the hardware backlight. Keyboard, controller, mouse or touch
-input wakes the display without activating the menu. Sway and backlight errors
+input wakes the display without activating the menu. Small stick/trigger jitter
+and pointer motion in the first two seconds of sleep are ignored, and the input
+that woke the display is written to the launcher log. Sway and backlight errors
 are reported in the launcher log; backlight control requires device permissions.
 HDMI power-off depends on the display and driver supporting Sway output power.
 
@@ -494,9 +496,9 @@ as headphones, with explicit **Pair & connect**, **Connect**, **Disconnect**,
 and confirmed **Forget** actions. Put a new device in pairing mode before
 scanning. Existing devices/status are refreshed without repeatedly starting
 discovery, and connect/disconnect success is checked against BlueZ device state.
-Pairing registers a `NoInputNoOutput` agent for controller-friendly Just Works
-devices; devices requiring a PIN/passkey need pairing through the system's
-Bluetooth tools first.
+Pairing keeps a `NoInputNoOutput` agent active for controller-friendly Just Works
+devices; devices requiring confirmation or a PIN/passkey need pairing through
+the system's Bluetooth tools first.
 
 For connected headphones, choose **Use for audio** to set the PipeWire/PulseAudio
 output and move current playback streams to it. **Audio > Scan Bluetooth audio**
