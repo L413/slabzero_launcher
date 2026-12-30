@@ -1163,8 +1163,19 @@ def events(*args, **kwargs):
             def poll(self): return None
         class Session:
             process = Process()
+            item = {"name": "Example"}
+            closing = False
+            def elapsed(self): return 0
         g["compositor_games"]["game"] = Session()
         g["compositor_active"] = "game"
+        # The real overlay window is a short strip; it must be filled edge to edge, not shrunk.
+        window = g["display_surface"]
+        g["display_surface"] = pygame.Surface((800, 76))
+        g["compositor_submenu"] = None
+        g["compositor_present_overlay"]()
+        border = g["theme_color"]("border")[:3]
+        assert all(g["display_surface"].get_at((x, 0))[:3] == border for x in (0, 400, 799))
+        g["display_surface"] = window
         g["sway_tree"] = lambda: {"type": "workspace", "name": "game", "nodes": [
             {"id": 1, "pid": os.getpid()}, {"id": 2, "pid": 12345}]}
         g["sway_command"] = lambda command: None

@@ -1088,6 +1088,14 @@ def draw_compositor_icon(index, rect, selected):
         pygame.draw.ellipse(screen, color, (cx + 2, cy, 9, 7))
 
 
+def compositor_present_overlay():
+    draw_compositor_overlay()
+    # The window is only as tall as the overlay, so fit that strip, not the full canvas.
+    height = compositor_overlay_height(compositor_submenu)
+    copy_frame_to_display(display_surface, screen.subsurface((0, 0, SCREEN_WIDTH, height)))
+    pygame.display.flip()
+
+
 def draw_compositor_overlay():
     session = compositor_games[compositor_active]
     screen.fill(theme_color("surface_dark"))
@@ -1648,9 +1656,7 @@ while running:
             if overlay_key != last_overlay_key or any(
                 event.type in (pygame.WINDOWEXPOSED, pygame.WINDOWSIZECHANGED) for event in events
             ):
-                draw_compositor_overlay()
-                prepare_frame()
-                pygame.display.flip()
+                compositor_present_overlay()
                 last_overlay_key = overlay_key
         continue
     for event in events:
