@@ -112,7 +112,7 @@ RIPPLE_PIXELS = 2.5  # peak displacement in the quarter-size working image
 RIPPLE_LIGHT = 16    # crest highlight, so the wave still reads on a blurred image
 
 
-def _ease(progress):
+def ease(progress):
     return progress * progress * (3.0 - 2.0 * progress)
 
 
@@ -174,26 +174,6 @@ def _animate(screen, draw, total_ms, present, fps):
         clock.tick(fps)
 
 
-def play_morph(screen, outgoing, incoming, present, fps=30):
-    """Ripple and blur out, crossfade while blurred, then ripple and unblur in."""
-    source, target = BlurRipple(outgoing), BlurRipple(incoming)
-
-    def draw(elapsed):
-        if elapsed < EXIT_MS:
-            progress = elapsed / EXIT_MS
-            source.draw(screen, _ease(progress), progress)
-        elif elapsed < EXIT_MS + MORPH_MS:
-            screen.blit(source.blurred, (0, 0))
-            target.blurred.set_alpha(round(255 * _ease((elapsed - EXIT_MS) / MORPH_MS)))
-            screen.blit(target.blurred, (0, 0))
-            target.blurred.set_alpha(None)
-        else:
-            progress = min(1.0, (elapsed - EXIT_MS - MORPH_MS) / ENTER_MS)
-            target.draw(screen, 1 - _ease(progress), progress)
-
-    _animate(screen, draw, EXIT_MS + MORPH_MS + ENTER_MS, present, fps)
-
-
 def play_settle(screen, incoming, background, present, fps=30):
     """Ripple and unblur into a frame, lifting out of the background colour."""
     target = BlurRipple(incoming)
@@ -202,7 +182,7 @@ def play_settle(screen, incoming, background, present, fps=30):
 
     def draw(elapsed):
         progress = elapsed / ENTER_MS
-        target.draw(screen, 1 - _ease(progress), progress)
+        target.draw(screen, 1 - ease(progress), progress)
         if progress < 0.4:
             shade.set_alpha(round(255 * (1 - progress / 0.4)))
             screen.blit(shade, (0, 0))

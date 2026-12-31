@@ -44,7 +44,8 @@ from helpers.battery_monitor import (
 from helpers.library_state import load_library_state, save_library_state
 from helpers import moonlight_support, music, now_playing, overlay_ui, views
 from helpers.curtain import (
-    HOLD_OPACITY, PEEK_OPACITY, Curtain, Task, capture_screen, load_capture, unmix,
+    DONE as TRANSITION_DONE, HOLD_OPACITY, PEEK_OPACITY, Curtain, Task, Transition,
+    capture_screen, load_capture, unmix,
 )
 from helpers.launch_card import CENTER as CURTAIN_CENTER, ZOOM_MS as LAUNCH_ZOOM_MS, LaunchCard
 from helpers.launcher_control import CLOSE_LAUNCHER_EXIT, DIRECT_STREAM_EXIT, RESTART_LAUNCHER_EXIT
@@ -56,7 +57,7 @@ from helpers.settings_store import load_settings
 from helpers.theme import color as theme_color
 from helpers.version import read_version
 from helpers.visual_preview import VisualPreview
-from helpers.warp_transition import play_morph, play_settle
+from helpers.warp_transition import play_settle
 from helpers.warp_transition import play_warp as transition_warp
 from helpers.wake_input import WakeInputFilter
 from helpers.wifi_status import draw_wifi_icon, read_wifi_status
@@ -1061,6 +1062,9 @@ def compositor_resume(key):
     if session.process.poll() is not None:
         raise RuntimeError("The game has already exited")
     found = {}
+    from_home = compositor_view == "home"
+    if from_home and resume_sfx:
+        resume_sfx.play()
 
     def load(cancel=None):
         tree = sway_tree()
@@ -1112,7 +1116,7 @@ def compositor_resume(key):
     compositor_update_audio(force=True)
     pygame.event.clear(pygame.WINDOWFOCUSGAINED)
     restore_audio()
-    if resume_sfx:
+    if resume_sfx and not from_home:
         resume_sfx.play()
 
 
@@ -1969,7 +1973,7 @@ def draw_app_modal(item, category, view, selection):
 # ==============================================================================
 launch_card = None
 launch_card_started = 0
-home_return = None  # system app frame to morph from on the next home transition
+view_transition = None  # warp into or out of a system app, stepped by the main loop
 home_curtain = None  # covering curtain to lift on the next home transition
 
 
@@ -2012,19 +2016,39 @@ def live_home_frame():
 
 def fade_home():
     """Reveal the drawn home frame from the last system app, or after a game."""
-    global home_return, home_curtain
-    outgoing, home_return = home_return, None
+    global home_curtain
     curtain, home_curtain = home_curtain, None
     home = views.snapshot(screen)
+    # Keeps the background moving while it comes into focus.
+    incoming = live_home_frame if foreground_key is not None else home
+    if view_transition is not None:
+        view_transition.reveal(incoming)
+        show_transition_frame(0)  # replaces the sharp home frame just drawn
+        return
     if curtain is not None:
-        # Keeps the background moving while it comes into focus.
-        curtain.reveal(screen, live_home_frame if foreground_key is not None else home)
-    elif outgoing is None:
+        curtain.reveal(screen, incoming)
+    else:
         play_settle(screen, home, theme_color("surface_dark"), prepare_frame,
                     fps=system_config["launcher_fps"])
-    else:
-        play_morph(screen, outgoing, home, prepare_frame, fps=system_config["launcher_fps"])
     drop_transition_presses()
+
+
+def show_transition_frame(ms):
+    if view_transition.step(screen, ms):
+        prepare_frame()
+        pygame.display.flip()
+
+
+def run_view_transition():
+    """One pass of the main loop while a system app transition is playing."""
+    global view_transition, last_input_time
+    ms = clock.tick(system_config["launcher_fps"])
+    pump_curtain()
+    show_transition_frame(ms)
+    last_input_time = pygame.time.get_ticks()
+    if view_transition.state == TRANSITION_DONE:
+        view_transition = None
+        drop_transition_presses()
 
 
 # ==============================================================================
@@ -2042,49 +2066,81 @@ def report_view_error(item):
     library_notice_until = pygame.time.get_ticks() + 8000
 
 
+def remember_launch(item):
+    if library_state is not None:
+        recent = dict(library_state["recent"])
+        recent[app_key(item)] = time.time()
+        save_library_change(dict(library_state, recent=recent), "")
+
+
+def live_view_frame():
+    if active_view.running:
+        active_view.step([])
+    active_view.draw()
+    return screen
+
+
 def open_view(item):
-    """Run a bundled system app on the launcher's screen and morph into it."""
-    global active_view, active_view_item, active_view_started, foreground_key
-    global home_warp_pending, home_warp_resume_audio
-    outgoing = views.snapshot(screen)
+    """Warp out of home, then run a bundled system app on the launcher's screen."""
+    global view_transition
+
+    def load():
+        global active_view, active_view_item, active_view_started, foreground_key
+        global home_warp_pending, home_warp_resume_audio
+        remember_launch(item)
+        visual_preview.update(None, pygame.time.get_ticks())
+        visual_preview.clear()
+        release_memory()
+        foreground_key = None
+        view = None
+        try:
+            view = views.load_view(item["view"])(screen, MenuSounds())
+            view.draw()
+        except Exception:
+            report_view_error(item)
+            if view is not None:
+                view.close()
+            home_warp_pending, home_warp_resume_audio = True, False
+            return
+        active_view, active_view_item, active_view_started = view, item, time.time()
+        view_transition.reveal(live_view_frame)
+
+    # Nothing slow may happen here: the warp has to start on the next frame.
     pause_bgm()
-    visual_preview.update(None, pygame.time.get_ticks())
-    visual_preview.clear()
-    release_memory()
-    foreground_key = None
-    view = None
-    try:
-        view = views.load_view(item["view"])(screen, MenuSounds())
-        view.draw()
-    except Exception:
-        report_view_error(item)
-        if view is not None:
-            view.close()
-        home_warp_pending, home_warp_resume_audio = True, False
-        return
-    active_view, active_view_item, active_view_started = view, item, time.time()
-    play_morph(screen, outgoing, views.snapshot(screen), prepare_frame,
-               fps=system_config["launcher_fps"])
-    drop_transition_presses()
+    view_transition = Transition(views.snapshot(screen), load)
 
 
 def close_view():
-    global active_view, home_return, home_warp_resume_audio
-    view, active_view = active_view, None
-    home_return = views.snapshot(screen)
-    try:
-        view.close()
-    except Exception:
-        report_view_error(active_view_item)
-    record_app_launch(active_view_item["dir"], time.time() - active_view_started)
-    if active_view_item["name"].strip().lower() == "settings":
-        apply_settings_exit(view.exit_code)
-    refresh_after_app(lockout_ms=200)
-    home_warp_resume_audio = not wizard_requested
-    if view.exit_code == CLOSE_LAUNCHER_EXIT:
-        music.stop()
-        pygame.quit()
-        sys.exit(CLOSE_LAUNCHER_EXIT)
+    """Sound and warp first; the app is only shut down behind the blurred frame."""
+    global view_transition
+    if active_view.sounds.back:
+        active_view.sounds.back.stop()  # the app may have just played it for this press
+    if back_sfx:
+        back_sfx.play()
+
+    def load():
+        global active_view, home_warp_resume_audio
+        view, active_view = active_view, None
+        try:
+            view.close()
+        except Exception:
+            report_view_error(active_view_item)
+        record_app_launch(active_view_item["dir"], time.time() - active_view_started)
+        # These replace or end the process, which would cut the sound off.
+        if view.exit_code in (75, RESTART_LAUNCHER_EXIT, CLOSE_LAUNCHER_EXIT) and back_sfx:
+            deadline = pygame.time.get_ticks() + round(back_sfx.get_length() * 1000)
+            while back_sfx.get_num_channels() and pygame.time.get_ticks() < deadline:
+                pygame.time.wait(10)
+        if active_view_item["name"].strip().lower() == "settings":
+            apply_settings_exit(view.exit_code)
+        refresh_after_app(lockout_ms=200)
+        home_warp_resume_audio = False  # the back sound has already marked the return
+        if view.exit_code == CLOSE_LAUNCHER_EXIT:
+            music.stop()
+            pygame.quit()
+            sys.exit(CLOSE_LAUNCHER_EXIT)
+
+    view_transition = Transition(views.snapshot(screen), load)
 
 
 def release_active_view():
@@ -2215,6 +2271,16 @@ if IS_COMPOSITOR and moonlight_support.take_direct_status():
 home_toggle_requested = False
 while running:
     home_toggle_requested = False  # A request never outlives the frame that made it.
+    if view_transition is not None and not view_transition.awaiting_reveal:
+        try:
+            run_view_transition()
+        except Exception:
+            # Only a live view can fail here; leave it rather than the launcher.
+            if active_view is None:
+                raise
+            report_view_error(active_view_item)
+            close_view()
+        continue
     # A game owns the screen: wake only to check for exit, the overlay button and signals.
     game_in_front = IS_COMPOSITOR and compositor_view == "game"
     if IS_COMPOSITOR:
@@ -2791,10 +2857,6 @@ while running:
                 if IS_COMPOSITOR and compositor_games and is_system and not is_gallery:
                     compositor_failure(RuntimeError("Close running games before opening system apps"))
                     continue
-                if library_state is not None:
-                    recent = dict(library_state["recent"])
-                    recent[app_key(app_to_run)] = time.time()
-                    save_library_change(dict(library_state, recent=recent), "")
                 if app_to_run.get("view"):
                     open_view(app_to_run)
                     continue
@@ -2808,6 +2870,7 @@ while running:
                 # Under the compositor games get the loading curtain instead.
                 if not compositor_game or direct_drm:
                     play_launch_transition(app_to_run, center_x, center_y)
+                    remember_launch(app_to_run)
                 # Hand the RAM to the app; previews reload lazily on return.
                 visual_preview.clear()
                 views.font.cache_clear()
@@ -2839,6 +2902,10 @@ while running:
                         compositor_failure(error)
                         home_warp_pending = True
                         home_warp_resume_audio = False
+                    finally:
+                        # Saved afterwards so the write cannot delay the curtain.
+                        if not direct_drm:
+                            remember_launch(app_to_run)
                     continue
 
                 preserve_display = (

@@ -10,7 +10,7 @@ import threading
 import pygame
 
 from helpers.launch_card import ZOOM_MS
-from helpers.warp_transition import BlurRipple, np
+from helpers.warp_transition import ENTER_MS, EXIT_MS, MORPH_MS, BlurRipple, ease, np
 
 
 OUT_ANIM, HOLD_LOAD, CROSSFADE_IN, IN_DEBLUR, DONE = (
@@ -99,6 +99,67 @@ class Freeze:
             return data, self.frame
         finally:
             self.wanted.clear()
+
+
+class Transition:
+    """Warp out of one screen, load while it stays blurred, then warp into the next.
+
+    For work that must run on the launcher's own thread. The main loop calls step()
+    once per pass and flips whenever it returns True, so the fully blurred frame is
+    already on screen when load() blocks.
+    """
+
+    def __init__(self, outgoing, load):
+        self.source = BlurRipple(outgoing)
+        self.load = load
+        self.incoming = self.target = None
+        self.state = OUT_ANIM
+        self.elapsed = 0  # in the current state
+
+    @property
+    def awaiting_reveal(self):
+        """Loaded, but the incoming screen still has to be drawn by the caller."""
+        return self.state == HOLD_LOAD and self.load is None
+
+    def reveal(self, incoming):
+        """incoming is a surface, or a function drawing a live view's next frame."""
+        self.incoming = incoming
+        self.state, self.elapsed = CROSSFADE_IN, 0
+
+    def step(self, screen, ms):
+        """Advance and draw one frame; False if there is nothing new to show."""
+        if self.state == HOLD_LOAD:
+            if self.load is not None:
+                load, self.load = self.load, None
+                load()
+            return False
+        if self.state == DONE:
+            return False
+        self.elapsed += min(ms, MAX_STEP_MS)
+        if self.state == OUT_ANIM:
+            progress = min(1.0, self.elapsed / EXIT_MS)
+            self.source.draw(screen, ease(progress), progress)
+            if progress >= 1:
+                self.state, self.elapsed = HOLD_LOAD, 0
+            return True
+        if callable(self.incoming):
+            self.target = BlurRipple(self.incoming())
+        elif self.target is None:
+            self.target = BlurRipple(self.incoming)
+        if self.state == CROSSFADE_IN:
+            progress = min(1.0, self.elapsed / MORPH_MS)
+            screen.blit(self.source.blurred, (0, 0))
+            self.target.blurred.set_alpha(round(255 * ease(progress)))
+            screen.blit(self.target.blurred, (0, 0))
+            self.target.blurred.set_alpha(None)
+            if progress >= 1:
+                self.state, self.elapsed = IN_DEBLUR, 0
+        else:
+            progress = min(1.0, self.elapsed / ENTER_MS)
+            self.target.draw(screen, 1 - ease(progress), progress)
+            if progress >= 1:
+                self.state = DONE
+        return True
 
 
 class Curtain:

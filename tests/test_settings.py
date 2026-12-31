@@ -1547,7 +1547,7 @@ import runpy
 import sys
 root = sys.argv[1]
 original_get = pygame.event.get
-state = {"selected": False, "launched": False, "closed": False}
+state = {"selected": False, "launched": False, "closed": False, "back_sfx": False}
 def events():
     result = original_get()
     frame = inspect.currentframe().f_back
@@ -1571,6 +1571,13 @@ def events():
     if not state["launched"] and g.get("active_view") is not None:
         assert g["active_view"].screen is g["screen"]
         state["launched"] = True
+        class Back:
+            def play(self):
+                # On the press itself: the app is still up and nothing has been closed.
+                state["back_sfx"] = g["active_view"] is not None and g["view_transition"] is None
+            def get_num_channels(self):
+                return 0
+        g["back_sfx"] = Back()
         result.append(pygame.event.Event(pygame.JOYBUTTONDOWN, button=1))
     elif (state["launched"] and g["active_view"] is None
             and pygame.time.get_ticks() >= g["input_lockout_until"]):
