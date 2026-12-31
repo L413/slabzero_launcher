@@ -4,6 +4,8 @@ from pathlib import Path
 import re
 import tempfile
 
+from helpers import portal_hostname
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SETTINGS_FILE = ROOT / "config" / "settings_config.json"
@@ -16,6 +18,7 @@ DEFAULTS = {
     "cpu_profile": "Balanced",
     "auto_start_launcher": True, "relaunch_on_close": False,
     "setup_completed": False, "default_app": "", "superstartup": False,
+    "portal_hostname": portal_hostname.DEFAULT,
     "moonlight": {"host": "", "bitrate": 10, "fps": 60, "codec": "hevc",
                   "app": "Desktop", "direct_drm": False},
 }
@@ -35,6 +38,7 @@ def load_settings(path=SETTINGS_FILE):
     if not isinstance(moonlight, dict):
         raise ValueError("Moonlight settings must be an object")
     values["moonlight"] = dict(DEFAULTS["moonlight"], **moonlight)
+    values["portal_hostname"] = portal_hostname.sanitize(values["portal_hostname"])
     m = values["moonlight"]
     if (not isinstance(values["swap_ab"], bool)
             or not isinstance(values["night_mode"], bool)

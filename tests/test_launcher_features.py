@@ -189,6 +189,30 @@ class WarpTransitionTests(unittest.TestCase):
                 expected = original if entering else bytes(len(original))
                 self.assertEqual(pygame.image.tobytes(screen, "RGB"), expected)
 
+    def test_morph_runs_out_blurred_and_in_on_one_clock(self):
+        outgoing = pygame.Surface((800, 480))
+        incoming = pygame.Surface((800, 480))
+        for x in range(0, 800, 40):
+            pygame.draw.rect(outgoing, (250, 80, 30), (x, 0, 20, 480))
+            pygame.draw.rect(incoming, (20, 230, 160), (0, x, 800, 20))
+        source = warp_transition.BlurRipple(outgoing)
+        for use_numpy in (True, False):
+            with self.subTest(numpy=use_numpy), \
+                 patch.object(warp_transition, "np", warp_transition.np if use_numpy else None):
+                screen = pygame.Surface((800, 480))
+                frames = []
+                ticks = [0, 0, 110, 220, 350, 490, 630]
+                with patch("helpers.warp_transition.pygame.time.get_ticks", side_effect=ticks), \
+                     patch("helpers.warp_transition.pygame.time.Clock"), \
+                     patch("helpers.warp_transition.pygame.display.flip",
+                           side_effect=lambda: frames.append(pygame.image.tobytes(screen, "RGB"))), \
+                     patch("helpers.warp_transition.pygame.event.pump"):
+                    warp_transition.play_morph(screen, outgoing, incoming, lambda: None)
+                self.assertEqual(frames[0], pygame.image.tobytes(outgoing, "RGB"))
+                self.assertEqual(frames[2], pygame.image.tobytes(source.blurred, "RGB"))
+                self.assertEqual(frames[-1], pygame.image.tobytes(incoming, "RGB"))
+                self.assertEqual(len(set(frames)), len(frames))
+
     def test_system_app_warps_once_when_launched_from_home(self):
         screen = pygame.Surface((80, 48))
         screen.fill((30, 80, 120))

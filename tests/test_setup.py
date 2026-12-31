@@ -58,6 +58,51 @@ configure_device_updates
             self.assertIn("-o root -g root -m 644", commands)
             self.assertIn("systemctl daemon-reload", commands)
 
+    def test_hostname_setup_renames_only_image_defaults(self):
+        script = r'''
+source "$1"
+WORK_DIR="$2/work"
+LOG="$2"
+mkdir -p "$WORK_DIR"
+USER_NAME=device
+sudo() {
+    printf '%s\n' "$*" >> "$LOG/commands-$current"
+    [[ "${@: -1}" != /etc/sudoers.d/slabzero-hostname ]] || cp "${@: -2:1}" "$LOG/sudoers"
+}
+for current in radxa-zero3 armbian debian my-handheld slabzero; do
+    configure_hostname "$current"
+done
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(
+                ["bash", "-c", script, "test", str(ROOT / "install.sh"), directory],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            rename = "/usr/local/libexec/slabzero-set-hostname slabzero"
+            for current in ("radxa-zero3", "armbian", "debian", "my-handheld", "slabzero"):
+                commands = (Path(directory) / f"commands-{current}").read_text().splitlines()
+                self.assertEqual(rename in commands, current not in ("my-handheld", "slabzero"), current)
+                self.assertIn("systemctl enable --now avahi-daemon", commands)
+            self.assertEqual((Path(directory) / "sudoers").read_text(),
+                             "device ALL=(root) NOPASSWD: /usr/local/libexec/slabzero-set-hostname\n")
+
+    def test_hostname_helper_rejects_bad_names_and_updates_hosts(self):
+        helper = str(ROOT / "scripts/set-hostname.sh")
+        for name in ("", "Upper", "-a", "a-", "a.b", "a b", "a" * 33, "--help"):
+            result = subprocess.run(["bash", helper, name], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, name)
+        with tempfile.TemporaryDirectory() as directory:
+            hosts = Path(directory) / "hosts"
+            for before, after in (
+                    ("127.0.0.1 localhost\n127.0.1.1 old old.lan\n::1 localhost\n",
+                     "127.0.0.1 localhost\n127.0.1.1\tnew old.lan\n::1 localhost\n"),
+                    ("127.0.0.1 localhost\n", "127.0.0.1 localhost\n127.0.1.1\tnew\n")):
+                hosts.write_text(before)
+                subprocess.run(["bash", "-c", 'source "$1"; update_hosts "$2" old new', "test",
+                                helper, str(hosts)], check=True)
+                self.assertEqual(hosts.read_text(), after)
+
     def test_user_session_configuration_never_requests_privilege(self):
         script = r'''
 source "$1"

@@ -262,6 +262,8 @@ class GameSession:
         env = os.environ.copy()
         env.pop("SDL_VIDEODRIVER", None)
         env.pop("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", None)
+        # pygame sets this to "launcher.py", which would become every game's app_id.
+        env.pop("SDL_VIDEO_X11_WMCLASS", None)
         if item.get("category", "").lower() == "system":
             env["SLABZERO_LAUNCHER_PARENT"] = "1"
         env["PULSE_PROP_OVERRIDE_application.id"] = self.audio_id

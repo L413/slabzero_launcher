@@ -23,7 +23,7 @@ import moonlight
 import settings_app
 import settings_services as service
 from src.setup_wizard import SetupWizard
-from helpers import bluetooth_audio, controller_support, file_drop
+from helpers import bluetooth_audio, controller_support, file_drop, portal_hostname
 from helpers.backup import backup_config
 from helpers.cpu_profiles import apply_profile
 from helpers.settings_store import load_settings, save_settings
@@ -286,8 +286,12 @@ class SettingsServicesTests(unittest.TestCase):
             with patch.object(moonlight, "load_settings", return_value=load_settings(path)), \
                  patch.object(moonlight, "redirect_output"), \
                  patch.object(moonlight.shutil, "which", return_value="/usr/bin/moonlight"), \
-                 patch.object(moonlight.os, "execvp") as execute:
+                 patch.object(moonlight.os, "execvp") as execute, \
+                 patch.dict(os.environ, {"SDL_VIDEO_X11_WMCLASS": "launcher.py"}):
+                os.environ.pop("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", None)
                 moonlight.main()
+                self.assertNotIn("SDL_VIDEO_X11_WMCLASS", os.environ)
+                self.assertEqual(os.environ["SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS"], "1")
                 self.assertEqual(execute.call_args.args[1], ["moonlight", "stream", "-platform", "sdl",
                                  "-bitrate", "25000", "-fps", "30", "-codec", "h264",
                                  "-app", "Desktop", "192.168.0.5"])
@@ -1138,6 +1142,7 @@ class SettingsUiTests(unittest.TestCase):
         app = settings_app.SettingsApp.__new__(settings_app.SettingsApp)
         app.settings = load_settings(Path("/nonexistent/slabzero-test-settings.json"))
         app.file_drop_state, app.ip = None, "Unavailable"
+        app.portal_host = "slabzero"
         app.sounds, app.notify = Mock(), Mock()
         app.future, app.confirm, app.osk = None, None, None
         app.testing_controller, app.panel, app.running = False, False, True
@@ -1173,6 +1178,37 @@ class SettingsUiTests(unittest.TestCase):
         self.assertIsNone(app.confirm)
         self.assertTrue(app.running)
         app.notify.assert_called_with("Please wait for the current operation")
+
+    def test_portal_name_is_sanitized_saved_and_reports_missing_permission(self):
+        for raw, expected in (("  My Slab_2! ", "my-slab-2"), ("--", "slabzero"), ("", "slabzero"),
+                              ("a" * 31 + "-b", "a" * 31)):
+            self.assertEqual(portal_hostname.sanitize(raw), expected)
+
+        app = settings_app.SettingsApp.__new__(settings_app.SettingsApp)
+        app.settings = load_settings(Path("/nonexistent/slabzero-test-settings.json"))
+        app.sounds, app.save, app.submit = Mock(), Mock(return_value=True), Mock()
+        app.testing_controller, app.confirm = False, None
+        app.osk = OnScreenKeyboard("Portal name", "Den Slab")
+        app.osk.row, app.osk.column = 4, 4
+        app.osk_target = ("portal_hostname", None)
+        with patch.object(settings_app.pygame.key, "stop_text_input"):
+            app.action("select")
+        self.assertEqual(app.save.call_args.args[0]["portal_hostname"], "den-slab")
+        app.submit.assert_called_once_with("hostname", portal_hostname.apply, "den-slab")
+
+        denied = subprocess.CompletedProcess([], 1, "", "sudo: a password is required\n")
+        with patch.object(portal_hostname.os.path, "exists", return_value=True), \
+             patch.object(portal_hostname.subprocess, "run", return_value=denied):
+            with self.assertRaisesRegex(RuntimeError, "no permission"):
+                portal_hostname.apply("den-slab")
+
+    def test_active_hostname_prefers_the_name_avahi_publishes(self):
+        published = subprocess.CompletedProcess([], 0, 's "slabzero-2.local"\n', "")
+        with patch.object(portal_hostname.socket, "gethostname", return_value="slabzero"):
+            with patch.object(portal_hostname.subprocess, "run", return_value=published):
+                self.assertEqual(portal_hostname.active_hostname(), "slabzero-2")
+            with patch.object(portal_hostname.subprocess, "run", side_effect=FileNotFoundError):
+                self.assertEqual(portal_hostname.active_hostname(), "slabzero")
 
     def test_settings_are_not_saved_during_an_update(self):
         app = settings_app.SettingsApp.__new__(settings_app.SettingsApp)

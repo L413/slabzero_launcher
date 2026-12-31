@@ -41,7 +41,7 @@ from helpers.battery_monitor import (
     DischargeEstimator, format_runtime, is_low_battery, read_battery, read_external_power,
 )
 from helpers.library_state import load_library_state, save_library_state
-from helpers import moonlight_support, music, now_playing, views
+from helpers import moonlight_support, music, now_playing, overlay_ui, views
 from helpers.launch_card import ZOOM_MS as LAUNCH_ZOOM_MS, LaunchCard
 from helpers.launcher_control import CLOSE_LAUNCHER_EXIT, DIRECT_STREAM_EXIT, RESTART_LAUNCHER_EXIT
 from helpers.memory import release_memory
@@ -52,6 +52,7 @@ from helpers.settings_store import load_settings
 from helpers.theme import color as theme_color
 from helpers.version import read_version
 from helpers.visual_preview import VisualPreview
+from helpers.warp_transition import play_morph, play_settle
 from helpers.warp_transition import play_warp as transition_warp
 from helpers.wake_input import WakeInputFilter
 from helpers.wifi_status import draw_wifi_icon, read_wifi_status
@@ -694,6 +695,12 @@ compositor_volume = None
 compositor_slider_dragging = False
 compositor_audio_last_check = 0
 compositor_audio_error = ""
+OVERLAY_OPACITY = 0.78
+OVERLAY_IDLE_CLOSE_MS = 60000
+overlay_fade_in = False
+overlay_focus = (None, 0)
+# The home screen draws the overlay itself; compositor_view stays "home".
+home_overlay = None
 
 
 def compositor_request_toggle(signum, frame):
@@ -857,6 +864,8 @@ def compositor_update_audio(force=False):
 def compositor_show_home(play_resume=False):
     global compositor_view, compositor_confirm_close, last_input_time, home_warp_pending, home_warp_resume_audio
     restore_audio()
+    if compositor_view == "overlay":
+        compositor_fade_overlay(opening=False)
     screen.fill(theme_color("surface_dark"))
     prepare_frame()
     pygame.display.flip()
@@ -876,14 +885,40 @@ def compositor_show_home(play_resume=False):
 
 def compositor_show_overlay():
     global compositor_view, compositor_selection, compositor_submenu, compositor_confirm_close
+    global overlay_fade_in, overlay_focus
+    height = overlay_ui.BAR_HEIGHT
+    # Stays invisible until its first frame is drawn; the main loop then fades it in.
     compositor_launcher_command(
-        "floating enable, opacity 0.78, resize set width 800 height 76, move position 0 404, focus"
+        f"floating enable, opacity 0, resize set width 800 height {height}, "
+        f"move position 0 {SCREEN_HEIGHT - height + overlay_ui.SLIDE_PIXELS}, focus"
     )
     compositor_view = "overlay"
     compositor_selection = 0
     compositor_submenu = None
     compositor_confirm_close = False
     compositor_axes_held.clear()
+    overlay_fade_in = True
+    overlay_focus = (None, 0)
+
+
+def compositor_fade_overlay(opening):
+    """Fade and slide the in-game strip using Sway, since the window has no alpha."""
+    try:
+        window = compositor_window(os.getpid())
+        target = SCREEN_HEIGHT - compositor_overlay_height(compositor_submenu)
+        start = time.monotonic()
+        while True:
+            progress = min(1.0, (time.monotonic() - start) / overlay_ui.DURATION)
+            eased = overlay_ui.ease_out(progress)
+            shown = eased if opening else 1 - eased
+            sway_command(f"[con_id={window}] opacity {OVERLAY_OPACITY * shown:.2f}, "
+                         f"move position 0 {target + round((1 - shown) * overlay_ui.SLIDE_PIXELS)}")
+            if progress >= 1:
+                break
+            pygame.event.pump()  # Input stays queued for the next frame.
+            time.sleep(1 / 60)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        compositor_failure(error)
 
 
 def compositor_resume(key):
@@ -900,13 +935,18 @@ def compositor_resume(key):
     previous_workspace = workspace_for_window(tree, launcher_window)
     if workspace is None or previous_workspace is None:
         raise RuntimeError("Could not locate the game or launcher workspace")
+    if compositor_view == "overlay":
+        compositor_fade_overlay(opening=False)
     if workspace != previous_workspace:
         compositor_move_launcher_to_workspace(workspace)
+    # Transparent while hidden so the next "scratchpad show" cannot flash a stale frame.
+    compositor_launcher_command("opacity 0")
     compositor_launcher_command("move scratchpad")
     try:
         sway_command(f"[con_id={window}] fullscreen enable, focus")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         compositor_launcher_command("scratchpad show")
+        compositor_launcher_command(f"opacity {OVERLAY_OPACITY if compositor_view == 'overlay' else 1}")
         if workspace != previous_workspace:
             compositor_move_launcher_to_workspace(previous_workspace)
         raise
@@ -946,6 +986,7 @@ def compositor_launch(item):
         window = wait_for_game_window(session, watcher)
     finally:
         watcher.close()
+    compositor_launcher_command("opacity 0")
     compositor_launcher_command("move scratchpad")
     compositor_view = "game"
     if window is not None and session.process.poll() is None:
@@ -988,6 +1029,11 @@ def compositor_screenshot():
     os.makedirs(directory, exist_ok=True)
     name = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f.png")
     path = os.path.join(directory, name)
+    if home_overlay is not None:
+        # The frame from before the overlay opened is the home screen without it.
+        pygame.image.save(home_overlay["snapshot"], path)
+        compositor_notice = f"Saved {name}"
+        return
     hide_overlay = compositor_view == "overlay"
     now_playing_card.close()
     if hide_overlay:
@@ -1078,6 +1124,16 @@ now_playing_surface = pygame.Surface(now_playing.CARD_SIZE)
 now_playing_error = ""
 
 
+def draw_now_playing_card(surface, state):
+    """Dark glass card; an opaque target (the floating window) gets a solid base."""
+    area = surface.get_rect()
+    opaque = not surface.get_flags() & pygame.SRCALPHA
+    surface.fill(theme_color("surface_dark" if opaque else "transparent"))
+    overlay_ui.glass(surface, area, 22, fill=90 if opaque else 180,
+                     tint="surface_light" if opaque else "surface_dark")
+    now_playing.draw(surface, area.inflate(-36, -14), state, meta_font, stats_font, pygame.time.get_ticks())
+
+
 def compositor_show_now_playing():
     """Float the current track at the top of the screen while the overlay is open."""
     global now_playing_error
@@ -1087,11 +1143,7 @@ def compositor_show_now_playing():
         if state is None:
             now_playing_card.close()
             return
-        area = now_playing_surface.get_rect()
-        now_playing_surface.fill(theme_color("surface_dark"))
-        pygame.draw.rect(now_playing_surface, theme_color("border"), area, width=1)
-        now_playing.draw(now_playing_surface, area.inflate(-28, -14), state,
-                         meta_font, stats_font, pygame.time.get_ticks())
+        draw_now_playing_card(now_playing_surface, state)
         now_playing_card.show(now_playing_surface)
         now_playing_error = ""
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, pygame.error) as error:
@@ -1109,26 +1161,38 @@ def compositor_popup_height(index):
     return 59 + len(COMPOSITOR_MENUS[index][1]) * 27
 
 
+def overlay_menus():
+    """Menu ids on the dock; the Game menu needs a game in front."""
+    return range(1 if home_overlay is not None else 0, len(COMPOSITOR_MENUS))
+
+
 def compositor_overlay_height(index):
     if index is None:
-        return 76
-    return 76 + compositor_popup_height(index) + 12
+        return overlay_ui.BAR_HEIGHT
+    return overlay_ui.BAR_HEIGHT + compositor_popup_height(index) + 12
+
+
+def overlay_bar_y():
+    height = SCREEN_HEIGHT if home_overlay is not None else compositor_overlay_height(compositor_submenu)
+    return height - overlay_ui.BAR_HEIGHT
 
 
 def compositor_button_rects():
-    bar_y = compositor_overlay_height(compositor_submenu) - 76
-    start_x = (SCREEN_WIDTH - (len(COMPOSITOR_MENUS) - 1) * 68 - 48) // 2
-    return [pygame.Rect(start_x + index * 68, bar_y + 7, 48, 43)
-            for index in range(len(COMPOSITOR_MENUS))]
+    """One rect per entry of overlay_menus(), in the same order."""
+    bar_y = overlay_bar_y()
+    count = len(overlay_menus())
+    start_x = (SCREEN_WIDTH - (count - 1) * 68 - 48) // 2
+    return [pygame.Rect(start_x + index * 68, bar_y + 9, 48, 43) for index in range(count)]
 
 
 def compositor_popup_rect():
     if compositor_submenu is None:
         return None
     width = 300 if compositor_submenu == MUSIC_MENU else 230
-    x = max(10, min(800 - width, compositor_button_rects()[compositor_submenu].centerx - width // 2))
+    button = compositor_button_rects()[overlay_menus().index(compositor_submenu)]
+    x = max(10, min(800 - width, button.centerx - width // 2))
     height = compositor_popup_height(compositor_submenu)
-    return pygame.Rect(x, compositor_overlay_height(compositor_submenu) - 83 - height, width, height)
+    return pygame.Rect(x, overlay_bar_y() - 7 - height, width, height)
 
 
 def compositor_option_rects():
@@ -1147,8 +1211,9 @@ def compositor_slider_rect():
 
 def compositor_set_submenu(index):
     global compositor_submenu, compositor_option, compositor_confirm_close, compositor_volume, compositor_slider_dragging
-    height = compositor_overlay_height(index)
-    compositor_launcher_command(f"resize set width 800 height {height}, move position 0 {480 - height}")
+    if home_overlay is None:
+        height = compositor_overlay_height(index)
+        compositor_launcher_command(f"resize set width 800 height {height}, move position 0 {480 - height}")
     compositor_submenu = index
     compositor_option = 0
     compositor_confirm_close = False
@@ -1178,31 +1243,6 @@ def draw_compositor_music(popup):
                          (track.x, track.y, track.width * state["volume"] // 100, track.height), border_radius=2)
 
 
-def draw_compositor_icon(index, rect, selected):
-    color = theme_color("text_on_accent") if selected else theme_color("text_overlay_icon")
-    cx, cy = rect.center
-    if index == 0:
-        pygame.draw.lines(screen, color, False, [(cx - 11, cy), (cx, cy - 10), (cx + 11, cy)], 3)
-        pygame.draw.lines(screen, color, False, [(cx - 8, cy), (cx - 8, cy + 10),
-                                                 (cx + 8, cy + 10), (cx + 8, cy)], 3)
-        pygame.draw.line(screen, color, (cx, cy + 4), (cx, cy + 10), 3)
-    elif index == 1:
-        pygame.draw.rect(screen, color, (cx - 12, cy - 7, 24, 16), 2, border_radius=3)
-        pygame.draw.rect(screen, color, (cx - 7, cy - 10, 7, 4), border_radius=1)
-        pygame.draw.circle(screen, color, (cx + 1, cy + 1), 5, 2)
-    elif index == 2:
-        pygame.draw.polygon(screen, color, [(cx - 12, cy - 4), (cx - 7, cy - 4),
-                                            (cx, cy - 10), (cx, cy + 10),
-                                            (cx - 7, cy + 4), (cx - 12, cy + 4)])
-        pygame.draw.arc(screen, color, (cx - 1, cy - 9, 15, 18), -0.9, 0.9, 2)
-    elif index == MUSIC_MENU:
-        pygame.draw.line(screen, color, (cx - 4, cy + 6), (cx - 4, cy - 8), 2)
-        pygame.draw.line(screen, color, (cx + 9, cy + 3), (cx + 9, cy - 11), 2)
-        pygame.draw.line(screen, color, (cx - 4, cy - 8), (cx + 9, cy - 11), 4)
-        pygame.draw.ellipse(screen, color, (cx - 11, cy + 3, 9, 7))
-        pygame.draw.ellipse(screen, color, (cx + 2, cy, 9, 7))
-
-
 def compositor_present_overlay():
     draw_compositor_overlay()
     # The window is only as tall as the overlay, so fit that strip, not the full canvas.
@@ -1211,18 +1251,35 @@ def compositor_present_overlay():
     pygame.display.flip()
 
 
+overlay_strip = overlay_ui.build_strip((SCREEN_WIDTH, compositor_overlay_height(MUSIC_MENU)))
+
+
+def overlay_label_alpha():
+    """Fade in the focused label; stepped so idle frames need no redraw."""
+    global overlay_focus
+    now = pygame.time.get_ticks()
+    if overlay_focus[0] != compositor_selection:
+        overlay_focus = (compositor_selection, now)
+    return 51 * min(5, 1 + (now - overlay_focus[1]) * 5 // overlay_ui.LABEL_FADE_MS)
+
+
 def draw_compositor_overlay():
-    session = compositor_games[compositor_active]
+    height = compositor_overlay_height(compositor_submenu)
     screen.fill(theme_color("surface_dark"))
-    bar_y = compositor_overlay_height(compositor_submenu) - 76
+    screen.blit(overlay_strip, (0, 0), (0, overlay_strip.get_height() - height, SCREEN_WIDTH, height))
+    draw_overlay_menu(compositor_games[compositor_active])
+
+
+def draw_overlay_menu(session):
+    """Draw the popup, dock and corner pills; session is None on the home screen."""
+    bar_y = overlay_bar_y()
     if compositor_submenu is not None:
         popup = compositor_popup_rect()
-        pygame.draw.rect(screen, theme_color("surface"), popup, border_radius=14)
-        pygame.draw.rect(screen, theme_color("surface_light"), (popup.x + 2, popup.y + 2, popup.width - 4, 27),
-                         border_radius=12)
-        pygame.draw.rect(screen, theme_color("border"), popup, width=1, border_radius=14)
+        overlay_ui.glass(screen, popup, 18, fill=225, border=60)
         draw_shadow_text(screen, COMPOSITOR_MENUS[compositor_submenu][0], meta_font,
-                         popup.x + 12, popup.y + 9, align="left")
+                         popup.x + 14, popup.y + 9, align="left")
+        pygame.draw.line(screen, theme_color("surface_light"),
+                         (popup.x + 14, popup.y + 27), (popup.right - 15, popup.y + 27))
         if compositor_submenu == 2:
             value = "--" if compositor_volume is None else f"{compositor_volume}%"
             draw_shadow_text(screen, "System volume", stats_font, popup.x + 14, popup.y + 35, align="left")
@@ -1249,37 +1306,152 @@ def draw_compositor_overlay():
                     label = "Confirm force close" if session.closing else "Confirm close game"
                 if index == compositor_option:
                     pygame.draw.rect(screen, theme_color("accent_confirm") if confirming else theme_color("accent"),
-                                     rect, border_radius=9)
+                                     rect, border_radius=rect.height // 2)
                     text = meta_font.render(label, True, theme_color("text_on_accent"))
-                    screen.blit(text, (rect.x + 10, rect.centery - text.get_height() // 2))
+                    screen.blit(text, (rect.x + 12, rect.centery - text.get_height() // 2))
                 else:
-                    draw_shadow_text(screen, label, meta_font, rect.x + 10, rect.y + 4, align="left")
+                    draw_shadow_text(screen, label, meta_font, rect.x + 12, rect.y + 6, align="left")
             hint = "Unsaved progress may be lost" if compositor_confirm_close else "Select an action"
             if compositor_submenu == MUSIC_MENU:
                 hint = "Left/right: volume   X: play   L1/R1: skip"
-            draw_shadow_text(screen, hint, stats_font, popup.x + 12, popup.bottom - 18, align="left",
+            draw_shadow_text(screen, hint, stats_font, popup.x + 14, popup.bottom - 18, align="left",
                              color=theme_color("accent_confirm") if compositor_confirm_close else theme_color("text_muted"))
-    pygame.draw.line(screen, theme_color("border"), (0, bar_y), (800, bar_y), 2)
-    draw_shadow_text(screen, fit_text(session.item["name"], stats_font, 260),
-                     stats_font, 20, bar_y + 8, align="left")
-    elapsed = format_playtime(int(session.elapsed()))
-    draw_shadow_text(screen, f"Playtime {elapsed}   Wi-Fi {'on' if wifi_up else 'off'}",
-                     stats_font, 20, bar_y + 28, align="left")
-    draw_shadow_text(screen, "F12 / Create: resume", stats_font, 20, bar_y + 49, align="left")
-    for index, rect in enumerate(compositor_button_rects()):
-        selected = index == compositor_selection
-        if selected:
-            pygame.draw.rect(screen, theme_color("accent"), rect, border_radius=12)
-        draw_compositor_icon(index, rect, selected)
-        draw_shadow_text(screen, COMPOSITOR_MENUS[index][0], stats_font,
-                         rect.centerx, bar_y + 54)
+
+    rects = compositor_button_rects()
+    dock = pygame.Rect(rects[0].x - 18, bar_y + 4, rects[-1].right - rects[0].x + 36, 54)
+    overlay_ui.glass(screen, dock, dock.height // 2, fill=120, tint="surface_light")
+    for index, rect in zip(overlay_menus(), rects):
+        focused = index == compositor_selection
+        if focused:
+            glow = overlay_ui.focus_glow()
+            screen.blit(glow, glow.get_rect(center=rect.center))
+            draw_shadow_text(screen, COMPOSITOR_MENUS[index][0], stats_font,
+                             rect.centerx, bar_y + 61, alpha=overlay_label_alpha())
+        icon = overlay_ui.dock_icon(index, focused)
+        screen.blit(icon, icon.get_rect(center=rect.center))
+
+    clock_text = f"{datetime.datetime.now():%H:%M}"
     battery_text = f"{battery['percent']}%" if battery is not None else "--"
-    draw_shadow_text(screen, f"{datetime.datetime.now():%H:%M}   Battery {battery_text}",
-                     stats_font, 780, bar_y + 8, align="right")
-    draw_shadow_text(screen, f"Free storage {storage_free_str}", stats_font, 780, bar_y + 28, align="right")
-    notice = ("Select again to force" if session.closing else "Select again to close") if compositor_confirm_close else compositor_notice
+    wifi_text = f"Wi-Fi {'on' if wifi_up else 'off'}"
+    storage_text = f"Free storage {storage_free_str}"
+    if session is None:
+        left_lines = (wifi_text, storage_text)
+        right_lines = (clock_text, f"Battery {battery_text}")
+        hint = "F12 / Create: close"
+        notice = compositor_notice
+    else:
+        elapsed = format_playtime(int(session.elapsed()))
+        left_lines = (fit_text(session.item["name"], stats_font, 196), f"Playtime {elapsed}   {wifi_text}")
+        right_lines = (f"{clock_text}   Battery {battery_text}", storage_text)
+        hint = "F12 / Create: resume"
+        notice = (("Select again to force" if session.closing else "Select again to close")
+                  if compositor_confirm_close else compositor_notice)
+    for x, lines in ((10, left_lines), (568, right_lines)):
+        pill = pygame.Rect(x, bar_y + 8, 222, 46)
+        overlay_ui.glass(screen, pill, pill.height // 2, fill=130, border=45)
+        draw_shadow_text(screen, lines[0], stats_font, pill.centerx, pill.y + 9)
+        draw_shadow_text(screen, lines[1], stats_font, pill.centerx, pill.y + 26,
+                         color=theme_color("text_muted"))
+    draw_shadow_text(screen, hint, stats_font, 121, bar_y + 63, color=theme_color("text_muted"))
     if notice:
-        draw_shadow_text(screen, fit_text(notice, stats_font, 250), stats_font, 780, bar_y + 49, align="right")
+        draw_shadow_text(screen, fit_text(notice, stats_font, 222), stats_font, 679, bar_y + 63)
+
+
+def open_home_overlay():
+    global home_overlay, compositor_selection, compositor_submenu, compositor_confirm_close
+    global compositor_notice, overlay_focus
+    snapshot = screen.copy()
+    # Repaint the header and footer so they do not compete with the card and dock.
+    backdrop = snapshot.copy()
+    for area in ((0, 0, SCREEN_WIDTH, 78), (0, 436, SCREEN_WIDTH, SCREEN_HEIGHT - 436)):
+        backdrop.set_clip(area)
+        aero.draw(backdrop, night=night_active(system_config))
+    backdrop.set_clip(None)
+    fade = overlay_ui.Fade()
+    fade.open(pygame.time.get_ticks())
+    home_overlay = {"snapshot": snapshot, "backdrop": backdrop, "fade": fade, "key": None,
+                    "layer": pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA),
+                    "card": pygame.Surface(now_playing.CARD_SIZE, pygame.SRCALPHA)}
+    compositor_selection = 1
+    compositor_submenu = None
+    compositor_confirm_close = False
+    compositor_notice = ""
+    compositor_axes_held.clear()
+    overlay_focus = (None, 0)
+    if overlay_open_sfx:
+        overlay_open_sfx.play()
+
+
+def close_home_overlay(immediate=False):
+    global home_overlay, foreground_key, compositor_slider_dragging
+    if home_overlay is None:
+        return
+    compositor_slider_dragging = False
+    home_overlay["fade"].close(pygame.time.get_ticks())
+    if immediate:
+        home_overlay = None
+        foreground_key = None
+
+
+def present_home_overlay(now):
+    """Draw one frame of the home overlay and return whether it needs full frame rate."""
+    global screen, home_overlay, foreground_key
+    overlay = home_overlay
+    fade = overlay["fade"]
+    shown = fade.step(now)
+    if fade.closed:
+        screen.blit(overlay["snapshot"], (0, 0))
+        home_overlay = None
+        foreground_key = None
+        prepare_frame()
+        pygame.display.flip()
+        return True
+    compositor_refresh_music()
+    music_key = None
+    if compositor_music:
+        music_key = tuple(compositor_music[name] for name in ("status", "url", "title", "volume"))
+    label_alpha = overlay_label_alpha()
+    key = (music_key, compositor_selection, compositor_submenu, compositor_option, compositor_volume,
+           compositor_notice, hud_last_update, label_alpha, datetime.datetime.now().strftime("%H:%M"))
+    if key != overlay["key"]:
+        overlay["key"] = key
+        overlay["layer"].fill((0, 0, 0, 0))
+        target = screen
+        screen = overlay["layer"]
+        draw_overlay_menu(None)
+        screen = target
+    offset = round((1 - shown) * overlay_ui.SLIDE_PIXELS)
+    alpha = round(255 * shown)
+    screen.blit(overlay["backdrop"] if shown >= 1 else overlay["snapshot"], (0, 0))
+    if shown < 1:
+        backdrop = overlay["backdrop"]
+        backdrop.set_alpha(alpha)
+        screen.blit(backdrop, (0, 0))
+        backdrop.set_alpha(None)
+    overlay_scrim.set_alpha(alpha)
+    screen.blit(overlay_scrim, (0, 0))
+    overlay["layer"].set_alpha(alpha)
+    screen.blit(overlay["layer"], (0, offset))
+    scrolling = False
+    state = now_playing.active(compositor_music)
+    if state is not None:
+        card = overlay["card"]
+        draw_now_playing_card(card, state)
+        card.set_alpha(alpha)
+        screen.blit(card, ((SCREEN_WIDTH - card.get_width()) // 2, now_playing.CARD_TOP + offset))
+        scrolling = stats_font.size(state["title"])[0] > card.get_width() - 36
+    prepare_frame()
+    pygame.display.flip()
+    return scrolling or fade.moving or label_alpha < 255
+
+
+overlay_scrim = overlay_ui.build_scrim((SCREEN_WIDTH, SCREEN_HEIGHT))
+
+
+def is_overlay_toggle(event):
+    if event.type == pygame.KEYDOWN:
+        return event.key == pygame.K_F12
+    return event.type == pygame.JOYBUTTONDOWN and button_for_event(event, joysticks) == OVERLAY_BUTTON
 
 
 def show_moonlight_failure():
@@ -1340,8 +1512,7 @@ def compositor_accept_menu_event(event):
 
 
 def compositor_handle_events(events):
-    global compositor_view, compositor_selection, compositor_option, compositor_confirm_close
-    global compositor_notice, compositor_slider_dragging
+    global compositor_view
     for event in events:
         if not compositor_accept_menu_event(event):
             continue
@@ -1372,134 +1543,152 @@ def compositor_handle_events(events):
                 continue
             compositor_view = "game"
             continue
-        action = None
-        if event.type == pygame.KEYDOWN:
-            if event.key == pygame.K_LEFT:
-                action = "left"
-            elif event.key == pygame.K_RIGHT:
-                action = "right"
-            elif event.key == pygame.K_UP:
-                action = "up"
-            elif event.key == pygame.K_DOWN:
-                action = "down"
-            elif event.key in (pygame.K_RETURN, pygame.K_SPACE):
-                action = "select"
-            elif event.key == pygame.K_ESCAPE:
-                action = "back"
-            elif event.key == pygame.K_F12:
-                action = "resume"
-        elif event.type == pygame.JOYBUTTONDOWN:
-            button = button_for_event(event, joysticks)
-            if button == 0:
-                action = "select"
-            elif button == 1:
-                action = "back"
-            elif button == OVERLAY_BUTTON:
-                action = "resume"
+        overlay_handle_event(event)
+
+
+def overlay_dismiss():
+    if home_overlay is None:
+        compositor_resume(compositor_active)
+        return
+    if back_sfx:
+        back_sfx.play()
+    close_home_overlay()
+
+
+def overlay_handle_event(event):
+    """Controls shared by the in-game and home overlays."""
+    global compositor_selection, compositor_option, compositor_confirm_close
+    global compositor_notice, compositor_slider_dragging
+    action = None
+    if event.type == pygame.KEYDOWN:
+        if event.key == pygame.K_LEFT:
+            action = "left"
+        elif event.key == pygame.K_RIGHT:
+            action = "right"
+        elif event.key == pygame.K_UP:
+            action = "up"
+        elif event.key == pygame.K_DOWN:
+            action = "down"
+        elif event.key in (pygame.K_RETURN, pygame.K_SPACE):
+            action = "select"
+        elif event.key == pygame.K_ESCAPE:
+            action = "back"
+        elif event.key == pygame.K_F12:
+            action = "resume"
+    elif event.type == pygame.JOYBUTTONDOWN:
+        button = button_for_event(event, joysticks)
+        if button == 0:
+            action = "select"
+        elif button == 1:
+            action = "back"
+        elif button == OVERLAY_BUTTON:
+            action = "resume"
+        else:
+            action = MUSIC_BUTTONS.get(button)
+    elif event.type == pygame.JOYHATMOTION:
+        if event.value[0]:
+            action = "right" if event.value[0] > 0 else "left"
+        elif event.value[1]:
+            action = "up" if event.value[1] > 0 else "down"
+    elif event.type == pygame.JOYAXISMOTION and event.axis in (0, 1):
+        if abs(event.value) <= STICK_DEADZONE:
+            compositor_axes_held.discard(event.axis)
+        elif event.axis not in compositor_axes_held:
+            if event.axis == 0:
+                action = "right" if event.value > 0 else "left"
             else:
-                action = MUSIC_BUTTONS.get(button)
-        elif event.type == pygame.JOYHATMOTION:
-            if event.value[0]:
-                action = "right" if event.value[0] > 0 else "left"
-            elif event.value[1]:
-                action = "up" if event.value[1] > 0 else "down"
-        elif event.type == pygame.JOYAXISMOTION and event.axis in (0, 1):
-            if abs(event.value) <= STICK_DEADZONE:
-                compositor_axes_held.discard(event.axis)
-            elif event.axis not in compositor_axes_held:
-                if event.axis == 0:
-                    action = "right" if event.value > 0 else "left"
-                else:
-                    action = "down" if event.value > 0 else "up"
-                compositor_axes_held.add(event.axis)
-        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-            if compositor_submenu == 2 and compositor_slider_rect().collidepoint(event.pos):
-                compositor_slider_dragging = True
-                compositor_set_volume_from_mouse(event.pos[0])
-                continue
-            for index, rect in enumerate(compositor_button_rects()):
-                if rect.collidepoint(event.pos):
-                    compositor_selection = index
-                    closing = compositor_submenu == index
-                    compositor_set_submenu(None if closing else index)
-                    sound = back_sfx if closing else submenu_open_sfx
-                    if sound:
-                        sound.play()
-                    break
-            else:
-                for index, rect in enumerate(compositor_option_rects()):
-                    if rect.collidepoint(event.pos):
-                        compositor_option = index
-                        action = "select"
-                        break
-        elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
-            compositor_slider_dragging = False
-        elif (event.type == pygame.MOUSEMOTION and compositor_submenu == 2
-              and compositor_slider_dragging and event.buttons[0]):
+                action = "down" if event.value > 0 else "up"
+            compositor_axes_held.add(event.axis)
+    elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+        if compositor_submenu == 2 and compositor_slider_rect().collidepoint(event.pos):
+            compositor_slider_dragging = True
             compositor_set_volume_from_mouse(event.pos[0])
-        if action and action.startswith("music_"):
-            compositor_music_action(action.removeprefix("music_"))
-        elif action in ("left", "right"):
-            if compositor_submenu == 2:
-                compositor_adjust_volume(-5 if action == "left" else 5)
-            elif compositor_submenu == MUSIC_MENU:
-                compositor_music_action("quieter" if action == "left" else "louder")
-            elif compositor_submenu is None:
-                compositor_selection = (compositor_selection + (-1 if action == "left" else 1)) % len(COMPOSITOR_MENUS)
-                compositor_confirm_close = False
-                if move_sfx:
-                    move_sfx.play()
-        elif action in ("up", "down"):
-            if compositor_submenu is None:
-                compositor_selection = (compositor_selection + (-1 if action == "up" else 1)) % len(COMPOSITOR_MENUS)
-                moved = True
-            else:
-                count = len(COMPOSITOR_MENUS[compositor_submenu][1])
-                compositor_option = (compositor_option + (-1 if action == "up" else 1)) % count
-                moved = count > 1
+            return
+        for index, rect in zip(overlay_menus(), compositor_button_rects()):
+            if rect.collidepoint(event.pos):
+                compositor_selection = index
+                closing = compositor_submenu == index
+                compositor_set_submenu(None if closing else index)
+                sound = back_sfx if closing else submenu_open_sfx
+                if sound:
+                    sound.play()
+                break
+        else:
+            for index, rect in enumerate(compositor_option_rects()):
+                if rect.collidepoint(event.pos):
+                    compositor_option = index
+                    action = "select"
+                    break
+    elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+        compositor_slider_dragging = False
+    elif (event.type == pygame.MOUSEMOTION and compositor_submenu == 2
+          and compositor_slider_dragging and event.buttons[0]):
+        compositor_set_volume_from_mouse(event.pos[0])
+    menus = overlay_menus()
+    if action and action.startswith("music_"):
+        compositor_music_action(action.removeprefix("music_"))
+    elif action in ("left", "right"):
+        if compositor_submenu == 2:
+            compositor_adjust_volume(-5 if action == "left" else 5)
+        elif compositor_submenu == MUSIC_MENU:
+            compositor_music_action("quieter" if action == "left" else "louder")
+        elif compositor_submenu is None:
+            step = -1 if action == "left" else 1
+            compositor_selection = menus[(menus.index(compositor_selection) + step) % len(menus)]
             compositor_confirm_close = False
-            if moved and move_sfx:
+            if move_sfx:
                 move_sfx.play()
-        elif action == "resume":
+    elif action in ("up", "down"):
+        step = -1 if action == "up" else 1
+        if compositor_submenu is None:
+            compositor_selection = menus[(menus.index(compositor_selection) + step) % len(menus)]
+            moved = True
+        else:
+            count = len(COMPOSITOR_MENUS[compositor_submenu][1])
+            compositor_option = (compositor_option + step) % count
+            moved = count > 1
+        compositor_confirm_close = False
+        if moved and move_sfx:
+            move_sfx.play()
+    elif action == "resume":
+        overlay_dismiss()
+    elif action == "back":
+        if compositor_confirm_close:
+            compositor_confirm_close = False
+            if back_sfx:
+                back_sfx.play()
+        elif compositor_submenu is not None:
+            compositor_set_submenu(None)
+            if back_sfx:
+                back_sfx.play()
+        else:
+            overlay_dismiss()
+    elif action == "select":
+        if compositor_submenu == 0 and compositor_option == 0:
             compositor_resume(compositor_active)
-        elif action == "back":
-            if compositor_confirm_close:
-                compositor_confirm_close = False
-                if back_sfx:
-                    back_sfx.play()
-            elif compositor_submenu is not None:
-                compositor_set_submenu(None)
-                if back_sfx:
-                    back_sfx.play()
-            else:
-                compositor_resume(compositor_active)
-        elif action == "select":
-            if compositor_submenu == 0 and compositor_option == 0:
-                compositor_resume(compositor_active)
-                continue
-            if compositor_submenu is None:
-                compositor_set_submenu(compositor_selection)
-                if submenu_open_sfx:
-                    submenu_open_sfx.play()
-            elif compositor_submenu == 0 and compositor_option == 1:
-                compositor_show_home(play_resume=True)
-            elif compositor_submenu == MUSIC_MENU:
-                compositor_music_action(MUSIC_OPTIONS[compositor_option])
-                if minor_select_sfx:
-                    minor_select_sfx.play()
-            elif compositor_submenu == 1:
-                compositor_screenshot()
-                if capture_sfx:
-                    capture_sfx.play()
-            elif compositor_submenu == 0 and compositor_option == 2 and compositor_confirm_close:
-                session = compositor_games[compositor_active]
-                session.close(force=session.closing)
-                compositor_confirm_close = False
-                compositor_notice = "Closing game... Select again to force"
-            elif compositor_submenu == 0 and compositor_option == 2:
-                compositor_confirm_close = True
-                if close_confirm_sfx:
-                    close_confirm_sfx.play()
+        elif compositor_submenu is None:
+            compositor_set_submenu(compositor_selection)
+            if submenu_open_sfx:
+                submenu_open_sfx.play()
+        elif compositor_submenu == 0 and compositor_option == 1:
+            compositor_show_home(play_resume=True)
+        elif compositor_submenu == MUSIC_MENU:
+            compositor_music_action(MUSIC_OPTIONS[compositor_option])
+            if minor_select_sfx:
+                minor_select_sfx.play()
+        elif compositor_submenu == 1:
+            compositor_screenshot()
+            if capture_sfx:
+                capture_sfx.play()
+        elif compositor_submenu == 0 and compositor_option == 2 and compositor_confirm_close:
+            session = compositor_games[compositor_active]
+            session.close(force=session.closing)
+            compositor_confirm_close = False
+            compositor_notice = "Closing game... Select again to force"
+        elif compositor_submenu == 0 and compositor_option == 2:
+            compositor_confirm_close = True
+            if close_confirm_sfx:
+                close_confirm_sfx.play()
 
 
 def draw_app_modal(item, category, view, selection):
@@ -1561,7 +1750,7 @@ def draw_app_modal(item, category, view, selection):
 # ==============================================================================
 launch_card = None
 launch_card_started = 0
-home_return = None  # (frame to leave, slide direction) for the next home fade
+home_return = None  # system app frame to morph from on the next home transition
 
 
 def present_launch_card():
@@ -1585,21 +1774,27 @@ def play_launch_transition(app_item, center_x, center_y):
     while pygame.time.get_ticks() - launch_card_started < LAUNCH_ZOOM_MS:
         present_launch_card()
     launch_card.draw(screen, LAUNCH_ZOOM_MS)
-    launch_card.backdrop = None
     prepare_frame()
     pygame.display.flip()
 
 
+def drop_transition_presses():
+    """Presses made while a transition plays must not act on the screen it reveals."""
+    pygame.event.clear((pygame.KEYDOWN, pygame.JOYBUTTONDOWN, pygame.JOYHATMOTION,
+                        pygame.MOUSEBUTTONDOWN))
+
+
 def fade_home():
-    """Fade in the drawn home frame from the last view, or from the dark theme colour."""
+    """Reveal the drawn home frame from the last system app, or after a game."""
     global home_return
-    outgoing, slide = home_return or (None, 0)
-    home_return = None
+    outgoing, home_return = home_return, None
+    home = views.snapshot(screen)
     if outgoing is None:
-        outgoing = pygame.Surface(screen.get_size())
-        outgoing.fill(theme_color("surface_dark"))
-    views.transition(screen, outgoing, views.snapshot(screen), prepare_frame,
-                     slide=slide, fps=system_config["launcher_fps"])
+        play_settle(screen, home, theme_color("surface_dark"), prepare_frame,
+                    fps=system_config["launcher_fps"])
+    else:
+        play_morph(screen, outgoing, home, prepare_frame, fps=system_config["launcher_fps"])
+    drop_transition_presses()
 
 
 # ==============================================================================
@@ -1618,7 +1813,7 @@ def report_view_error(item):
 
 
 def open_view(item):
-    """Run a bundled system app on the launcher's screen and slide it in."""
+    """Run a bundled system app on the launcher's screen and morph into it."""
     global active_view, active_view_item, active_view_started, foreground_key
     global home_warp_pending, home_warp_resume_audio
     outgoing = views.snapshot(screen)
@@ -1638,14 +1833,15 @@ def open_view(item):
         home_warp_pending, home_warp_resume_audio = True, False
         return
     active_view, active_view_item, active_view_started = view, item, time.time()
-    views.transition(screen, outgoing, views.snapshot(screen), prepare_frame,
-                     slide=1, fps=system_config["launcher_fps"])
+    play_morph(screen, outgoing, views.snapshot(screen), prepare_frame,
+               fps=system_config["launcher_fps"])
+    drop_transition_presses()
 
 
 def close_view():
     global active_view, home_return, home_warp_resume_audio
     view, active_view = active_view, None
-    home_return = (views.snapshot(screen), -1)
+    home_return = views.snapshot(screen)
     try:
         view.close()
     except Exception:
@@ -1786,7 +1982,9 @@ for alpha in range(35, 76):
     charging_glows[alpha] = glow
 if IS_COMPOSITOR and moonlight_support.take_direct_status():
     show_moonlight_failure()
+home_toggle_requested = False
 while running:
+    home_toggle_requested = False  # A request never outlives the frame that made it.
     # A game owns the screen: wake only to check for exit, the overlay button and signals.
     game_in_front = IS_COMPOSITOR and compositor_view == "game"
     if game_in_front:
@@ -1812,6 +2010,8 @@ while running:
                 compositor_toggle_requested = False
                 if critical_warning:
                     pass
+                elif compositor_view == "home":
+                    home_toggle_requested = True
                 elif compositor_view == "game" and compositor_overlay_allowed():
                     compositor_launcher_command("scratchpad show")
                     restore_audio()
@@ -1867,6 +2067,9 @@ while running:
                         compositor_show_overlay()
                         compositor_selection, compositor_submenu = selection, submenu
                         compositor_option, compositor_confirm_close = option, confirm_close
+                        if submenu is not None:
+                            height = compositor_overlay_height(submenu)
+                            compositor_launcher_command(f"resize set width 800 height {height}")
                 else:
                     compositor_show_home()
                 critical_previous_view = None
@@ -1998,13 +2201,57 @@ while running:
             overlay_key = (music_key, compositor_active, compositor_selection, compositor_submenu, compositor_option,
                            compositor_confirm_close, compositor_volume, compositor_notice,
                            session.closing, int(session.elapsed()) // 60, hud_last_update,
-                           datetime.datetime.now().strftime("%H:%M"))
+                           overlay_label_alpha(), datetime.datetime.now().strftime("%H:%M"))
             if overlay_key != last_overlay_key or any(
                 event.type in (pygame.WINDOWEXPOSED, pygame.WINDOWSIZECHANGED) for event in events
             ):
                 compositor_present_overlay()
                 last_overlay_key = overlay_key
+            if overlay_fade_in:
+                overlay_fade_in = False
+                compositor_fade_overlay(opening=True)
             compositor_show_now_playing()
+        continue
+    if home_warp_pending or startup_music_pending or critical_warning:
+        close_home_overlay(immediate=True)
+    if home_overlay is None and not (critical_warning or is_screensaver or is_blanked):
+        # The press that opens the overlay must not also reach the carousel.
+        for index, event in enumerate(events):
+            if compositor_accept_menu_event(event) and is_overlay_toggle(event):
+                home_toggle_requested = True
+                events = events[index + 1:]
+                break
+    if home_toggle_requested:
+        home_toggle_requested = False
+        if home_overlay is not None:
+            if home_overlay["fade"].opening:
+                overlay_dismiss()
+            else:
+                home_overlay["fade"].open(current_time)
+        elif not (critical_warning or is_screensaver or is_blanked):
+            if is_dimmed:
+                apply_hardware_brightness(SYSTEM_BRIGHTNESS)
+                is_dimmed = False
+            last_input_time = current_time
+            active_held_dir = None
+            open_home_overlay()
+    if home_overlay is not None:
+        if home_overlay["fade"].opening and current_time - last_input_time >= OVERLAY_IDLE_CLOSE_MS:
+            close_home_overlay()  # Normal dim and sleep timers resume once it is gone.
+        for event in events:
+            accepted = compositor_accept_menu_event(event)
+            if event.type == pygame.QUIT:
+                if IS_COMPOSITOR and compositor_games:
+                    compositor_failure(RuntimeError("Close running games before exiting the launcher"))
+                else:
+                    running = False
+            elif accepted and home_overlay is not None and home_overlay["fade"].opening:
+                try:
+                    overlay_handle_event(event)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, pygame.error) as error:
+                    compositor_failure(error)
+        if home_overlay is not None and present_home_overlay(current_time):
+            frame_rate = max(frame_rate, min(30, system_config["launcher_fps"]))
         continue
     for event in events:
         if IS_COMPOSITOR and not compositor_accept_menu_event(event):

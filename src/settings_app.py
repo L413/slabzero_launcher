@@ -13,7 +13,7 @@ for _path in (str(ROOT), str(ROOT / "src")):
 import pygame
 from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header, night_active
 from helpers.backup import backup_config
-from helpers import bluetooth_audio, file_drop, moonlight_support, views
+from helpers import bluetooth_audio, file_drop, moonlight_support, portal_hostname, views
 from helpers.controller_support import button_for_event, refresh_joysticks, reload_button_preferences
 from helpers.cpu_profiles import PROFILES, apply_profile
 from helpers.menu_sounds import MenuSounds, keyboard_sound
@@ -122,6 +122,7 @@ class SettingsApp:
         self.bluetooth_ready = False
         self.bluetooth_error = ""
         self.file_drop_state = None
+        self.portal_host = portal_hostname.DEFAULT
         self.info = service.system_info()
         self.next_info = time.monotonic() + 3
         try:
@@ -165,6 +166,8 @@ class SettingsApp:
                     self.submit("wifi", service.scan_wifi, False)
                 elif self.category == 6:
                     self.submit("bluetooth_read", bluetooth_audio.read_state)
+                elif self.category == 8:
+                    self.portal_host = portal_hostname.active_hostname()
                 self.next_connectivity = time.monotonic() + 10
             return
         if not self.future.done():
@@ -248,6 +251,11 @@ class SettingsApp:
                     self.notify("File drop started; trusted networks only (HTTP)")
                 elif kind == "file_drop_stop":
                     self.notify("File drop stopped")
+            elif kind == "hostname":
+                self.portal_host = portal_hostname.active_hostname()
+                # Avahi needs a moment to settle any name collision.
+                self.next_connectivity = time.monotonic() + 3
+                self.notify(f"Device renamed to {result}.local")
             elif kind == "power":
                 self.notify("Power request sent")
         except (OSError, ValueError, RuntimeError) as error:
@@ -290,6 +298,8 @@ class SettingsApp:
             6: ("bluetooth_read", bluetooth_audio.read_state),
         }
         query = queries.get(self.category)
+        if self.category == 8:
+            self.portal_host = portal_hostname.active_hostname()
         if self.category == 1:
             self.display_ready = False
         if query:
@@ -356,11 +366,15 @@ class SettingsApp:
                     ("Restart launcher", "restart_launcher", None),
                     ("Close launcher", "close_launcher", None)]
         if self.category == 8:
+            port = self.file_drop_state["port"] if self.file_drop_state else 8080
             return [(f'File Drop: {"On" if self.file_drop_state else "Off"}', "file_drop", None),
                     (f'Code: {self.file_drop_state["code"]}' if self.file_drop_state else "File Drop disabled",
                      "file_drop_info", None),
-                    (f'Portal: http://{self.ip if self.ip != "Unavailable" else "slabzero.local"}:8080',
+                    (f'Portal: http://{self.portal_host}.local:{port}', "file_drop_info", None),
+                    (f'IP: http://{self.ip}:{port}' if self.ip != "Unavailable" else "IP: unavailable",
                      "file_drop_info", None),
+                    (f'Portal Name: {s["portal_hostname"]}' if s else "Portal Name: unavailable",
+                     "portal_hostname", None),
                     ("Run Setup Wizard", "setup_wizard", None),
                     ("Check for Updates", "update", None), ("Backup Config", "backup", None)]
         return [(f'Critical battery: {s["critical_battery"]}%' if s else "Critical battery: unavailable",
@@ -482,7 +496,7 @@ class SettingsApp:
                 self.notify(f"Saved; streams use SDL: {reason}" if reason else "Settings saved")
 
     def activate(self, key, data):
-        if (key in ("network", "wifi_password", "wifi_power", "wifi_disconnect", "refresh")
+        if (key in ("network", "wifi_password", "wifi_power", "wifi_disconnect", "refresh", "portal_hostname")
                 or key.startswith("bluetooth_")) and self.future is not None:
             self.notify("Please wait for the current operation")
             return
@@ -514,6 +528,13 @@ class SettingsApp:
             if self.settings:
                 self.osk = OnScreenKeyboard("Moonlight host IP or hostname", self.settings["moonlight"]["host"])
                 self.osk_target = ("host", None)
+                pygame.key.start_text_input()
+            else:
+                self.notify(f"Settings unavailable: {self.settings_error}")
+        elif key == "portal_hostname":
+            if self.settings:
+                self.osk = OnScreenKeyboard("Portal name (a-z, 0-9, hyphen)", self.settings[key])
+                self.osk_target = (key, None)
                 pygame.key.start_text_input()
             else:
                 self.notify(f"Settings unavailable: {self.settings_error}")
@@ -614,6 +635,11 @@ class SettingsApp:
                 pygame.key.stop_text_input()
                 if target == "wifi":
                     self.submit("connect", service.connect_wifi, data, value)
+                elif target == "portal_hostname":
+                    settings = copy.deepcopy(self.settings)
+                    settings[target] = portal_hostname.sanitize(value)
+                    if self.save(settings):
+                        self.submit("hostname", portal_hostname.apply, settings[target])
                 else:
                     settings = copy.deepcopy(self.settings)
                     settings["moonlight"]["host"] = value.strip()
@@ -760,7 +786,12 @@ class SettingsApp:
             if not self.panel or self.scroll + i != self.selected:
                 draw_glass_row(self.screen, rect)
             hint = ROW_HINTS.get(key)
-            self.text(label, rect.x + 14, rect.y + (5 if hint else 11), row_width - 30, self.font)
+            if key == "portal_hostname" and self.settings and self.settings[key] != self.portal_host:
+                hint = f"Currently {self.portal_host}.local"
+            # A shortened URL would be useless, so long ones use the small font.
+            font = (self.small if key == "file_drop_info" and self.font.size(label)[0] > row_width - 30
+                    else self.font)
+            self.text(label, rect.x + 14, rect.y + (5 if hint else 11), row_width - 30, font)
             if hint:
                 text = self.small.render(hint, True, theme_color("text_muted"))
                 self.screen.blit(text, (rect.x + 14, rect.y + 26))

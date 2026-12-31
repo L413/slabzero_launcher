@@ -17,8 +17,6 @@ from helpers.warp_transition import WarpPresenter
 
 
 SIZE = (800, 480)
-TRANSITION_MS = 200
-SLIDE_PIXELS = 80
 
 
 @lru_cache(maxsize=None)
@@ -91,22 +89,3 @@ def snapshot(screen):
     copy = pygame.Surface(screen.get_size())
     copy.blit(screen, (0, 0))
     return copy
-
-
-def transition(screen, outgoing, incoming, present, slide=0, fps=30, duration_ms=TRANSITION_MS):
-    """Crossfade between two frames; slide=1 enters from the right, -1 from the left."""
-    clock = pygame.time.Clock()
-    start = pygame.time.get_ticks()
-    while True:
-        progress = min(1.0, (pygame.time.get_ticks() - start) / duration_ms)
-        eased = progress * progress * (3 - 2 * progress)
-        screen.blit(outgoing, (0, 0))
-        incoming.set_alpha(round(255 * eased))
-        screen.blit(incoming, (round(slide * SLIDE_PIXELS * (1 - eased)), 0))
-        present()
-        pygame.display.flip()
-        pygame.event.pump()
-        if progress >= 1.0:
-            break
-        clock.tick(fps)
-    incoming.set_alpha(None)

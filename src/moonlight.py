@@ -35,8 +35,14 @@ def main(argv=()):
                 "-codec", config["codec"], "-app", config["app"]]
         if config["host"]:
             args.append(config["host"])
-        if not direct and os.environ.get("WAYLAND_DISPLAY"):
-            os.environ.setdefault("SDL_VIDEODRIVER", "wayland")
+        # Inherited from the launcher's pygame; SDL would name the window after it.
+        os.environ.pop("SDL_VIDEO_X11_WMCLASS", None)
+        if not direct:
+            if os.environ.get("WAYLAND_DISPLAY"):
+                os.environ.setdefault("SDL_VIDEODRIVER", "wayland")
+            # SDL drops controller input unless its window has keyboard focus,
+            # which a Sway seat without a keyboard never gives.
+            os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")
         print(f"$ {shlex.join(args)}\n$ cwd={os.getcwd()} "
               f"SDL_VIDEODRIVER={os.environ.get('SDL_VIDEODRIVER', '')}", file=sys.stderr, flush=True)
         if shutil.which(args[0]) is None:

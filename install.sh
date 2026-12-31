@@ -172,6 +172,28 @@ configure_memory_tuning() {
     fi
 }
 
+configure_hostname() {
+    local current="${1:-$(hostname)}" helper=/usr/local/libexec/slabzero-set-hostname
+    status "Configuring <hostname>.local network discovery"
+    sudo apt-get install -y avahi-daemon
+    sudo systemctl enable --now avahi-daemon
+
+    # Settings > Maintenance > Portal Name renames the device through this helper.
+    sudo install -d -o root -g root -m 755 /usr/local/libexec /etc/sudoers.d
+    sudo install -o root -g root -m 755 "$ROOT/scripts/set-hostname.sh" "$helper"
+    printf '%s ALL=(root) NOPASSWD: %s\n' "$USER_NAME" "$helper" > "$WORK_DIR/slabzero-hostname"
+    sudo visudo -cf "$WORK_DIR/slabzero-hostname"
+    sudo install -o root -g root -m 440 "$WORK_DIR/slabzero-hostname" /etc/sudoers.d/slabzero-hostname
+
+    # Only replace image defaults; a name the owner chose is kept.
+    case "$current" in
+        radxa-zero3|armbian|debian)
+            sudo "$helper" slabzero ||
+                echo "Warning: could not rename $current to slabzero." >&2
+            ;;
+    esac
+}
+
 configure_user_session() {
     status "Configuring Sway for $USER_NAME"
     mkdir -p "$HOME/.config/sway" "$HOME/.local/bin"
@@ -436,6 +458,7 @@ install_system() {
     install_moonlight
     configure_zram
     configure_memory_tuning
+    configure_hostname
 }
 
 main() {

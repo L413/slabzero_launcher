@@ -1174,11 +1174,13 @@ def events(*args, **kwargs):
         g["compositor_active"] = "game"
         # The real overlay window is a short strip; it must be filled edge to edge, not shrunk.
         window = g["display_surface"]
-        g["display_surface"] = pygame.Surface((800, 76))
+        g["display_surface"] = pygame.Surface((800, 84))
         g["compositor_submenu"] = None
         g["compositor_present_overlay"]()
-        border = g["theme_color"]("border")[:3]
-        assert all(g["display_surface"].get_at((x, 0))[:3] == border for x in (0, 400, 799))
+        strip = g["overlay_strip"]
+        top = strip.get_at((0, strip.get_height() - 84))[:3]
+        assert top != (0, 0, 0)
+        assert all(g["display_surface"].get_at((x, 0))[:3] == top for x in (0, 400, 799))
         g["display_surface"] = window
         g["sway_tree"] = lambda: {"type": "workspace", "name": "game", "nodes": [
             {"id": 1, "pid": os.getpid()}, {"id": 2, "pid": 12345}]}
@@ -2048,6 +2050,124 @@ print("RESULT:" + json.dumps(state))
                                 self.assertEqual(count, 0)
                             else:
                                 self.assertGreater(count, 0)
+
+    def test_home_overlay_hides_game_actions_and_keeps_tools(self):
+        driver = r"""
+import inspect
+import os
+import pygame
+import runpy
+import sys
+
+os.environ.update(SLABZERO_COMPOSITOR="1", SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
+sys.path.insert(0, sys.argv[1])
+from helpers import compositor, controller_support
+class Pad:
+    def init(self): pass
+    def get_instance_id(self): return 42
+    def get_numhats(self): return 0
+    def get_numaxes(self): return 0
+pygame.joystick.get_count = lambda: 1
+pygame.joystick.Joystick = lambda index: Pad()
+controller_support._button_mapping = lambda joy: {0: 1, 1: 2, 6: 8}
+controller_support._button_mapping.cache_clear = lambda: None
+commands, volumes, labels = [], [], []
+compositor.sway_command = commands.append
+compositor.get_volume = lambda: 50
+compositor.set_volume = lambda value: volumes.append(value) or value
+state = {"step": 0, "frames": 0}
+def key(value):
+    return pygame.event.Event(pygame.KEYDOWN, key=value)
+def press(button):
+    return pygame.event.Event(pygame.JOYBUTTONDOWN, instance_id=42, button=button)
+original_get = pygame.event.get
+def events(*args, **kwargs):
+    result = original_get(*args, **kwargs)
+    caller = inspect.currentframe().f_back
+    g = caller.f_globals
+    if caller.f_code.co_name != "<module>" or not g.get("running") or not g.get("icon_hitboxes"):
+        return result
+    state["frames"] += 1
+    assert state["frames"] < 400, f"Stalled at step {state['step']}"
+    step, overlay = state["step"], g["home_overlay"]
+    selected = (g["cat_idx"], list(g["item_indices"]))
+    shown = overlay is not None and overlay["fade"].progress >= 1
+    event = None
+    if step == 0:
+        original = g["draw_shadow_text"]
+        def record(surface, text, *args, **kwargs):
+            if g["home_overlay"] is not None:
+                labels.append(text)
+            return original(surface, text, *args, **kwargs)
+        g["draw_shadow_text"] = record
+        state["selected"] = selected
+        event = key(pygame.K_F12)
+    elif step == 1 and shown:
+        assert list(g["overlay_menus"]()) == [1, 2, 3]
+        assert len(g["compositor_button_rects"]()) == 3
+        assert g["compositor_selection"] == 1
+        event = key(pygame.K_LEFT)
+    elif step == 2:
+        assert g["compositor_selection"] == 3, "navigation must wrap past the hidden Game menu"
+        event = key(pygame.K_RIGHT)
+    elif step == 3:
+        assert g["compositor_selection"] == 1
+        event = key(pygame.K_RETURN)
+    elif step == 4 and g["compositor_submenu"] == 1:
+        event = key(pygame.K_RETURN)
+    elif step == 5:
+        saved = os.listdir(os.path.join(sys.argv[1], "screenshots"))
+        assert len(saved) == 1 and saved[0].endswith(".png"), saved
+        event = key(pygame.K_ESCAPE)
+    elif step == 6:
+        event = key(pygame.K_RIGHT)
+    elif step == 7:
+        assert g["compositor_selection"] == 2
+        event = pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1,
+                                   pos=g["compositor_button_rects"]()[1].center)
+    elif step == 8 and g["compositor_submenu"] == 2:
+        event = key(pygame.K_LEFT)
+    elif step == 9:
+        assert volumes == [45]
+        event = press(8)
+    elif step == 10 and overlay is None:
+        result.append(pygame.event.Event(pygame.JOYBUTTONUP, instance_id=42, button=8))
+        assert selected == state["selected"] and g["modal_view"] is None
+        event = press(8)
+    elif step == 11 and shown:
+        result.append(pygame.event.Event(pygame.JOYBUTTONUP, instance_id=42, button=8))
+        event = press(2)
+    elif step == 12 and overlay is None:
+        g["compositor_request_toggle"](None, None)
+        event = pygame.event.Event(pygame.USEREVENT)
+    elif step == 13 and shown:
+        g["last_input_time"] -= g["OVERLAY_IDLE_CLOSE_MS"]
+        event = pygame.event.Event(pygame.USEREVENT)
+    elif step == 14 and overlay is None:
+        event = pygame.event.Event(pygame.QUIT)
+    if event is not None:
+        state["step"] += 1
+        result.append(event)
+    return result
+pygame.event.get = events
+runpy.run_path(os.path.join(sys.argv[1], "launcher.py"), run_name="__main__")
+assert state["step"] == 15, state
+assert not commands, commands
+assert any("Battery" in text for text in labels) and "Capture" in labels
+assert not {"Game", "Resume game", "Return to launcher", "Close game"} & set(labels), labels
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            shutil.copyfile(ROOT / "src" / "launcher.py", root / "launcher.py")
+            shutil.copytree(ROOT / "helpers", root / "helpers", ignore=shutil.ignore_patterns("__pycache__"))
+            app = root / "content" / "Games" / "example"
+            app.mkdir(parents=True)
+            (app / "app.json").write_text(json.dumps({"name": "Example", "exec": "example"}))
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", driver, str(root)],
+                cwd=root, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_overlay_test_game_can_start_and_exit(self):
         driver = r"""

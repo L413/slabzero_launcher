@@ -3,21 +3,35 @@ import math
 
 import pygame
 
+from helpers.warp_transition import BlurRipple
+
 
 ZOOM_MS = 350
 CENTER = (400, 205)
 ICON_SIZE = 180
+TINT_ALPHA = 105
+
+
+def _tint(size, color):
+    """An even tint that deepens towards the edges."""
+    vignette = pygame.Surface((40, 24), pygame.SRCALPHA)
+    for x in range(40):
+        for y in range(24):
+            edge = min(1.0, max(0.0, math.hypot((x - 19.5) / 20, (y - 11.5) / 12) - 0.45) / 0.8)
+            vignette.set_at((x, y), (*color[:3], round(TINT_ALPHA + 90 * edge)))
+    return pygame.transform.smoothscale(vignette, size)
 
 
 class LaunchCard:
     def __init__(self, backdrop, icon, label, origin, background, glow):
-        self.backdrop = backdrop
+        self.ripple = BlurRipple(backdrop)
+        self.shade = _tint(backdrop.get_size(), background)
+        # Composed once, so holding the card costs no blurring.
+        self.hold = self.ripple.blurred.copy()
+        self.hold.blit(self.shade, (0, 0))
         self.icon = icon
         self.label = label.copy()
         self.origin = origin
-        self.background = background
-        self.shade = pygame.Surface(backdrop.get_size())
-        self.shade.fill(background)
         self.final_icon = pygame.transform.smoothscale(icon, (ICON_SIZE, ICON_SIZE))
         self.glow = pygame.Surface((320, 320), pygame.SRCALPHA)
         for radius in range(158, 80, -4):
@@ -26,12 +40,13 @@ class LaunchCard:
     def draw(self, screen, elapsed_ms):
         progress = max(0.0, min(1.0, elapsed_ms / ZOOM_MS))
         eased = progress * progress * (3 - 2 * progress)
-        if progress < 1:
-            screen.blit(self.backdrop, (0, 0))
+        if progress < 1 and self.ripple is not None:
+            self.ripple.draw(screen, eased, progress)
             self.shade.set_alpha(round(255 * eased))
             screen.blit(self.shade, (0, 0))
         else:
-            screen.fill(self.background)
+            self.ripple = None
+            screen.blit(self.hold, (0, 0))
         center = tuple(round(start + (end - start) * eased) for start, end in zip(self.origin, CENTER))
         pulse = 0.5 + 0.5 * math.sin(elapsed_ms / 1000 * math.tau * 0.8)
         self.glow.set_alpha(round(eased * (130 + 125 * pulse)))

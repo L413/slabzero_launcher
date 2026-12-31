@@ -42,23 +42,26 @@ audio, with `pulseaudio-utils` for `pactl`. Existing audio configuration and
 user-session service availability may require adjustment.
 
 Menu transitions use NumPy for the radial ripple; without it they fall back to
-a zoom.
+a zoom with the same blur.
 
 ### Transitions
 
 Settings, File Manager, Gallery, Web Manager and Music open inside the launcher
-window with a 0.2 s slide, sharing its screen, fonts, mixer and controller.
+window, sharing its screen, fonts, mixer and controller. Opening or closing one
+ripples and blurs the current screen, crossfades while blurred, then ripples and
+unblurs into the next (about 0.6 s).
 This is enabled by `"view": "<python file>"` in an app's `app.json` (honoured
 only under `content/System/`). The file provides `create_view(screen, sounds)`,
 returning a `helpers/views.py` `View`; running it directly still opens it in
 its own window. Because these apps now share one process, an app that crashes
 is closed and reported, but one that hangs would hang the launcher.
 
-Games and other separate processes show a "Launching..." card. In the Sway
+Games and other separate processes show a "Launching..." card: the icon moves
+to the centre while the home screen ripples into a tinted blur. In the Sway
 session it stays up until the game's window appears, or for at most 30 seconds
 (3 seconds if Sway window events are unavailable). Without Sway, the launcher
 has to give up the display, so the card cannot cover the game's loading time.
-Returning from a game fades in from the dark theme colour.
+Returning from a game ripples and unblurs back to the home screen.
 
 ### Idle performance
 
@@ -578,14 +581,24 @@ reapplied at launcher startup. On non-Radxa desktops it is saved without
 changing the host CPU. Governors do not guarantee particular clock frequencies.
 
 **Maintenance > File Drop** starts or stops a separate local server on port
-8080 which remains running after leaving Settings. Open the displayed device
-IP (or `http://slabzero.local:8080` where mDNS is configured), enter the code
-shown in Settings, and drop files into the page. Files are saved without
+8080 which remains running after leaving Settings. Open the displayed
+`http://<name>.local:8080` address (or the IP address shown below it), enter the
+code shown in Settings, and drop files into the page. Files are saved without
 overwriting into `uploads/`; they are not installed or applied automatically.
 Uploads are limited to 512 MiB each. **Use only a trusted network:** HTTP does
 not encrypt the access code or files. Stop the service when finished. Its
 private state and diagnostic log are in `$XDG_RUNTIME_DIR/slabzero/` (or
 `~/.cache/slabzero/` if that variable is unset).
+
+`install.sh` enables `avahi-daemon`, so the device is reachable as
+`<hostname>.local`. A fresh-image hostname (`radxa-zero3`, `armbian` or
+`debian`) is changed to `slabzero`; any other hostname is kept. **Maintenance >
+Portal Name** renames the device (lowercase letters, digits and hyphens, up to
+32 characters) through a root-owned helper,
+`/usr/local/libexec/slabzero-set-hostname`, which is the only extra command the
+login user may run for this. Existing installations need one system update or
+`install.sh` run first. If another device already has the name, Avahi publishes
+`slabzero-2.local` (and so on); Settings shows the name actually in use.
 
 Theme colors for the launcher, overlays, background and Settings live in
 `helpers/theme.json`. Edit its named RGB/RGBA arrays and restart the launcher
@@ -732,12 +745,23 @@ python3 launcher.py
 
 On another Wayland desktop, use `python3 compositor_launcher.py` to start the
 compositor session. Launch a compatible game from the library, such as
-**Overlay Test Game**. While playing, press **F12**
-or the PS5 controller's **Create** button (to the left of the touchpad) to
-open the translucent icon bar. Release the button before pressing it again to
-resume; holding it will not repeatedly toggle the menu. Choose Game, Capture,
-Sound, or [Music](#music-player) to open its menu;
-battery, Wi-Fi, playtime, storage, and time appear in the corners. The menu
+**Overlay Test Game**. Press **F12**
+or the PS5 controller's **Create** button (to the left of the touchpad) on the
+home screen or while playing to open the control-centre overlay: a slim dock of
+round icons with the focused one enlarged and labelled, status pills on either
+side and, when a track is loaded, the [Music](#music-player) card at the top.
+Release the button before pressing it again to close; holding it will not
+repeatedly toggle the menu. The overlay fades and slides in and out.
+
+On the home screen the dock holds Capture, Sound and Music; there is no Game
+menu, because no game is in front. F12, Create, or Escape/Circle closes it,
+Capture saves the home screen without the overlay, and it closes by itself after
+a minute without input so the dim and sleep timers can run.
+
+Over a game the dock adds Game. The game keeps running above a short bottom
+strip; SDL windows cannot be see-through pixel by pixel here, so the strip is
+evenly translucent rather than fading into the game, and its corners are square.
+The menu
 uses the launcher's sound effects when audio is available. Use the arrow keys
 and Enter, the controller, or the mouse; Escape
 or Circle goes back, and F12 or Create resumes the game. Close a submenu with
