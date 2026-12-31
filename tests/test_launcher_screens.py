@@ -1674,7 +1674,7 @@ def events(*args, **kwargs):
     elif step == 6 and g["modal_confirm_close"]:
         event = pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=g["menu_button_rects"](item)[1].center)
     elif step == 7 and state["close_calls"]:
-        assert state["resumes"] == 0
+        assert state["resumes"] == 1  # Back on the home screen.
         assert state["selects"] == 0
         assert state["close_calls"] == [(item["name"], False)]
         assert g["compositor_games"][state["first"]].closing
@@ -1683,7 +1683,7 @@ def events(*args, **kwargs):
     elif step == 8 and g["modal_confirm_close"]:
         event = pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=g["menu_button_rects"](item)[1].center)
     elif step == 9 and state["first"] not in g["compositor_games"]:
-        assert state["resumes"] == 1
+        assert state["resumes"] == 2
         assert state["selects"] == 0
         assert state["close_calls"] == [(item["name"], False), (item["name"], True)]
         assert state["other"] in g["compositor_games"]

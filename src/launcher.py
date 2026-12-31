@@ -42,7 +42,9 @@ from helpers.battery_monitor import (
     DischargeEstimator, format_runtime, is_low_battery, read_battery, read_external_power,
 )
 from helpers.library_state import load_library_state, save_library_state
-from helpers import moonlight_support, music, now_playing, overlay_ui, views
+from helpers import file_drop, moonlight_support, music, now_playing, overlay_ui, views
+from helpers.input_activity import InputActivity, can_wake
+from helpers.input_repeat import HeldRepeat
 from helpers.curtain import (
     DONE as TRANSITION_DONE, HOLD_OPACITY, PEEK_OPACITY, Curtain, Task, Transition,
     capture_screen, load_capture, unmix,
@@ -321,7 +323,6 @@ sfx_volumes = load_sfx_volumes("launcher")
 bgm_started = False
 bgm_paused = False
 home_warp_pending = False
-home_warp_resume_audio = False
 
 bgm_yielded_to_music = False
 
@@ -926,8 +927,8 @@ def cover_game(session, text, work=None, timeout=LOAD_TIMEOUT_SECONDS):
     return curtain
 
 
-def compositor_show_home(play_resume=False):
-    global compositor_view, compositor_confirm_close, last_input_time, home_warp_pending, home_warp_resume_audio
+def compositor_show_home():
+    global compositor_view, compositor_confirm_close, last_input_time, home_warp_pending
     global home_curtain
     restore_audio()
     session = compositor_games.get(compositor_active)
@@ -952,7 +953,6 @@ def compositor_show_home(play_resume=False):
     compositor_confirm_close = False
     compositor_update_audio(force=True)
     home_warp_pending = True
-    home_warp_resume_audio = play_resume
     last_input_time = pygame.time.get_ticks()
 
 
@@ -1189,9 +1189,8 @@ def compositor_launch(item):
 
 def request_home_reveal():
     """Have the main loop draw the home screen and lift the curtain from it."""
-    global home_warp_pending, home_warp_resume_audio
-    if not home_warp_pending:
-        home_warp_pending, home_warp_resume_audio = True, False
+    global home_warp_pending
+    home_warp_pending = True
 
 
 def find_game_window(session, watcher, timeout, cancel):
@@ -1238,9 +1237,9 @@ def compositor_close_game(key):
     home_curtain = curtain
     if curtain.task.error:
         compositor_failure(curtain.task.error)
-    compositor_poll_games()
+    compositor_poll_games(announce=False)  # The home reveal plays the resume sound.
     if compositor_view != "home":
-        compositor_show_home(play_resume=True)
+        compositor_show_home()
     if key in compositor_games:
         library_notice = f"{item.get('name', 'The game')} is still closing; Close Game again to force it"
         library_notice_until = pygame.time.get_ticks() + 8000
@@ -1686,7 +1685,7 @@ def show_moonlight_failure():
     print(f"{library_notice} (log: {moonlight_support.LOG_FILE})", file=sys.stderr)
 
 
-def compositor_poll_games():
+def compositor_poll_games(announce=True):
     global compositor_active
     ended = []
     for key, session in compositor_games.items():
@@ -1706,11 +1705,11 @@ def compositor_poll_games():
     if compositor_active in ended:
         compositor_active = None
         if compositor_view != "home":
-            compositor_show_home(play_resume=True)
+            compositor_show_home()
             returned_home = True
     if ended:
         rescan_categories()
-        if not returned_home and resume_sfx:
+        if announce and not returned_home and resume_sfx:
             resume_sfx.play()
 
 
@@ -1896,7 +1895,7 @@ def overlay_handle_event(event):
             if submenu_open_sfx:
                 submenu_open_sfx.play()
         elif compositor_submenu == 0 and compositor_option == 1:
-            compositor_show_home(play_resume=True)
+            compositor_show_home()
         elif compositor_submenu == MUSIC_MENU:
             compositor_music_action(MUSIC_OPTIONS[compositor_option])
             if minor_select_sfx:
@@ -2090,7 +2089,7 @@ def open_view(item):
 
     def load():
         global active_view, active_view_item, active_view_started, foreground_key
-        global home_warp_pending, home_warp_resume_audio
+        global home_warp_pending
         remember_launch(item)
         visual_preview.update(None, pygame.time.get_ticks())
         visual_preview.clear()
@@ -2104,7 +2103,7 @@ def open_view(item):
             report_view_error(item)
             if view is not None:
                 view.close()
-            home_warp_pending, home_warp_resume_audio = True, False
+            home_warp_pending = True
             return
         active_view, active_view_item, active_view_started = view, item, time.time()
         view_transition.reveal(live_view_frame)
@@ -2123,7 +2122,7 @@ def close_view():
         back_sfx.play()
 
     def load():
-        global active_view, home_warp_resume_audio
+        global active_view
         view, active_view = active_view, None
         try:
             view.close()
@@ -2138,7 +2137,6 @@ def close_view():
         if active_view_item["name"].strip().lower() == "settings":
             apply_settings_exit(view.exit_code)
         refresh_after_app(lockout_ms=200)
-        home_warp_resume_audio = False  # the back sound has already marked the return
         if view.exit_code == CLOSE_LAUNCHER_EXIT:
             music.stop()
             pygame.quit()
@@ -2176,7 +2174,7 @@ def refresh_after_app(lockout_ms=500):
     """Pick up settings, content and statistics an app may have changed."""
     global STICK_DEADZONE, SYSTEM_BRIGHTNESS, IDLE_BLANK_MS, is_blanked, is_dimmed, is_screensaver
     global last_input_time, joysticks, current_time, hud_last_update, hover_start_time, preview_tried
-    global home_warp_pending, active_held_dir, raw_direction, action, input_lockout_until
+    global sleep_idle_since, home_warp_pending, active_held_dir, raw_direction, action, input_lockout_until
     if os.path.exists(CONFIG_FILE):
         try:
             system_config.update(load_settings(CONFIG_FILE))
@@ -2188,7 +2186,7 @@ def refresh_after_app(lockout_ms=500):
 
     apply_hardware_brightness(SYSTEM_BRIGHTNESS)
     is_blanked = is_dimmed = is_screensaver = False
-    last_input_time = pygame.time.get_ticks()
+    last_input_time = sleep_idle_since = pygame.time.get_ticks()
 
     reload_button_preferences()
     joysticks = refresh_joysticks([])
@@ -2210,18 +2208,61 @@ def refresh_after_app(lockout_ms=500):
 
 
 def present_home_frame():
-    global home_warp_pending, home_warp_resume_audio
+    global home_warp_pending
     if home_warp_pending:
         home_warp_pending = False
-        if home_warp_resume_audio:
-            resume_home_audio()
+        if wizard is None and not wizard_requested:
+            resume_home_audio()  # Resume sound and music start together.
         else:
             start_bgm()
-        home_warp_resume_audio = False
         fade_home()
     else:
         prepare_frame()
         pygame.display.flip()
+
+
+def close_games():
+    """Stop every running game before sleeping."""
+    sessions = list(compositor_games.values())
+    for force in (False, True):
+        for session in sessions:
+            try:
+                session.close(force=force)
+            except OSError as error:
+                print(f"Cannot stop {session.item['name']}: {error}", file=sys.stderr)
+        deadline = time.monotonic() + 5
+        while (any(session.process.poll() is None for session in sessions)
+               and time.monotonic() < deadline):
+            time.sleep(0.05)
+    for session in sessions:
+        record_app_launch(session.item["dir"], session.elapsed())
+    compositor_games.clear()
+
+
+def enter_deep_sleep():
+    """Close everything and replace the launcher with the small wake-up waiter."""
+    print("Sleep timeout reached; closing everything", file=sys.stderr, flush=True)
+    if active_view is not None:
+        record_app_launch(active_view_item["dir"], time.time() - active_view_started)
+        try:
+            release_active_view()
+        except Exception:
+            traceback.print_exc()
+    close_games()
+    capture_controllers(False, joysticks)
+    game_input.close()
+    now_playing_card.close()
+    music.stop()
+    try:
+        file_drop.stop()
+    except (OSError, ValueError, RuntimeError) as error:
+        print(error, file=sys.stderr)
+    if is_dimmed:
+        apply_hardware_brightness(SYSTEM_BRIGHTNESS)
+    pygame.quit()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execv(sys.executable, [sys.executable, os.path.join(BASE_DIR, "helpers", "deep_sleep.py")])
 
 # ==============================================================================
 # MAIN EVENT LOOP
@@ -2231,6 +2272,10 @@ display_power = DisplayPower()
 atexit.register(display_power.wake)
 atexit.register(release_active_view)
 wake_filter = WakeInputFilter(STICK_DEADZONE)
+overlay_repeat = HeldRepeat()
+# Sleep counts real input only; last_input_time is also held fresh inside apps.
+sleep_idle_since = pygame.time.get_ticks()
+game_input = InputActivity()
 
 
 def terminate_launcher(signum, frame):
@@ -2287,6 +2332,8 @@ while running:
         continue
     # A game owns the screen: wake only to check for exit, the overlay button and signals.
     game_in_front = IS_COMPOSITOR and compositor_view == "game"
+    if not game_in_front:
+        game_input.close()  # Must precede the grab, which takes every evdev handle we hold.
     if IS_COMPOSITOR:
         capture_controllers(bool(compositor_games) and not game_in_front, joysticks)
     if game_in_front:
@@ -2418,6 +2465,13 @@ while running:
     if active_events:
         last_input_time = current_time
     joysticks = refresh_joysticks(joysticks, events)
+    # A game's input only shows up in evdev; if that is unreadable, never cut a game off.
+    if (active_events or wake_event is not None or critical_warning or wizard is not None
+            or power_request is not None or getattr(active_view, "future", None) is not None
+            or game_in_front and (game_input.poll() or not game_input.devices)):
+        sleep_idle_since = current_time
+    elif current_time - sleep_idle_since >= IDLE_BLANK_MS and can_wake():
+        enter_deep_sleep()
     if input_locked:
         if IS_COMPOSITOR:
             for event in events:
@@ -2437,7 +2491,7 @@ while running:
         frame_rate = system_config["launcher_fps"]
         visual_preview.update(None, current_time)
         last_input_time = current_time
-        wizard.poll()
+        wizard.poll(joysticks)
         for event in events:
             if event.type == pygame.QUIT:
                 running = False
@@ -2487,6 +2541,8 @@ while running:
     if IS_COMPOSITOR and compositor_view != "home" and not critical_warning:
         visual_preview.update(None, current_time)
         last_input_time = current_time
+        if compositor_view == "overlay":
+            events = [*events, *overlay_repeat.events(joysticks, STICK_DEADZONE)]
         try:
             compositor_handle_events(events)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -2540,7 +2596,7 @@ while running:
     if home_overlay is not None:
         if home_overlay["fade"].opening and current_time - last_input_time >= OVERLAY_IDLE_CLOSE_MS:
             close_home_overlay()  # Normal dim and sleep timers resume once it is gone.
-        for event in events:
+        for event in [*events, *overlay_repeat.events(joysticks, STICK_DEADZONE)]:
             accepted = compositor_accept_menu_event(event)
             if event.type == pygame.QUIT:
                 if IS_COMPOSITOR and compositor_games:
@@ -2905,7 +2961,6 @@ while running:
                     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                         compositor_failure(error)
                         home_warp_pending = True
-                        home_warp_resume_audio = False
                     finally:
                         # Saved afterwards so the write cannot delay the curtain.
                         if not direct_drm:
@@ -2928,13 +2983,11 @@ while running:
                 target_cwd = app_to_run["dir"] if app_to_run.get("dir") else BASE_DIR
 
                 launch_epoch = time.time()
-                app_exited = False
                 try:
                     env = os.environ.copy()
                     if is_system:
                         env["SLABZERO_LAUNCHER_PARENT"] = "1"
                     result = subprocess.run(app_to_run["exec"], shell=True, cwd=target_cwd, env=env)
-                    app_exited = True
                     if moonlight_support.is_moonlight(app_to_run) and result.returncode:
                         show_moonlight_failure()
                     if is_system and target_name == "settings":
@@ -2972,7 +3025,6 @@ while running:
                     pygame.joystick.quit()
                     pygame.joystick.init()
                     refresh_after_app()
-                    home_warp_resume_audio = app_exited and not wizard_requested
                 if is_system and target_name == "settings" and result.returncode == CLOSE_LAUNCHER_EXIT:
                     music.stop()
                     pygame.quit()

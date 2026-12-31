@@ -6,6 +6,7 @@ import pygame
 
 from helpers.aero_theme import draw_glass_row, draw_header
 from helpers.controller_support import button_for_event
+from helpers.input_repeat import HeldRepeat
 from helpers.library_state import load_library_state, save_library_state
 from helpers.menu_sounds import MenuSounds, keyboard_sound
 from helpers.settings_store import load_settings, save_settings
@@ -32,12 +33,15 @@ class SetupWizard:
         self.sounds = MenuSounds()
         self.network = None
         self.held_axes = set()
+        self.repeat = HeldRepeat()
         self.done = False
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.future_kind = "scan"
         self.future = self.worker.submit(service.scan_wifi)
 
-    def poll(self):
+    def poll(self, joysticks=()):
+        for event in self.repeat.events(joysticks):
+            self.event(event, joysticks)
         if self.future is None or not self.future.done():
             return
         future, kind = self.future, self.future_kind

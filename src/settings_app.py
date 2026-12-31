@@ -19,6 +19,7 @@ from helpers.cpu_profiles import PROFILES, apply_profile
 from helpers.menu_sounds import MenuSounds, keyboard_sound
 from helpers.launcher_control import CLOSE_LAUNCHER_EXIT, RESTART_LAUNCHER_EXIT
 from helpers.frame_pacing import MenuFramePacer
+from helpers.input_repeat import HeldRepeat
 from helpers.render_cache import CachedFont, filled_surface
 from helpers.settings_store import FPS_LIMITS, load_settings, save_settings
 from helpers.theme import color as theme_color
@@ -79,6 +80,7 @@ class SettingsApp:
         self.controller_index = 0
         self.testing_controller = False
         self.held_axes = set()
+        self.repeat = HeldRepeat()
         self.category = 0
         self.panel = False
         self.selected = 0
@@ -890,7 +892,8 @@ class SettingsApp:
             self.pacer.settings = self.settings
             self.warp_presenter.fps = self.settings["launcher_fps"]
         self.frame_rate = self.pacer.rate(
-            events, active=self.highlight_animating or self.testing_controller)
+            events, active=self.highlight_animating or self.testing_controller
+            or self.repeat.direction is not None)
         return self.frame_rate
 
     def step(self, events):
@@ -912,6 +915,23 @@ class SettingsApp:
                 action = self.event_action(event)
                 if action:
                     self.action(action)
+        for event in self.repeat.events(self.joysticks):
+            action = self.event_action(event)
+            if action and self.can_repeat(action):
+                self.action(action)
+
+    def can_repeat(self, action):
+        """Lists and sliders keep moving while held; on/off and choice rows do not."""
+        if self.testing_controller or self.confirm:
+            return False
+        if self.osk or action in ("up", "down"):
+            return True
+        if not self.panel or self.future is not None:
+            return False
+        rows = self.rows()
+        return rows[min(self.selected, len(rows) - 1)][1] in (
+            "brightness", "volume", "bitrate", "deadzone", "idle_fps", "launcher_fps",
+            "critical_battery", "night_start", "night_end")
 
     def close(self):
         if self.osk:

@@ -1,5 +1,6 @@
 import pygame
 
+from helpers import views
 from helpers.aero_theme import draw_glass_row
 from helpers.theme import color as theme_color
 
@@ -70,13 +71,14 @@ class OnScreenKeyboard:
         while small.size(shown)[0] > 685:
             shown = shown[1:]
         screen.blit(small.render(shown or "_", True, theme_color("text")), (48, 111))
+        key_font = views.font(40)
         for row, keys in enumerate(self.rows):
             width = 690 // len(keys)
             for col, key in enumerate(keys):
                 rect = pygame.Rect(50 + col * width, 148 + row * 53, width - 5, 47)
                 draw_glass_row(screen, rect, row == self.row and col == self.column)
                 label = key.upper() if self.shift and len(key) == 1 else key
-                image = small.render(label, True, theme_color("text"))
+                image = key_font.render(label, True, theme_color("text"))
                 screen.blit(image, image.get_rect(center=rect.center))
         screen.blit(small.render("A: select   B: cancel   Type with keyboard too", True, theme_color("text_muted")),
                     (50, 424))

@@ -1,4 +1,5 @@
 import os
+from collections import defaultdict
 from pathlib import Path
 import shutil
 import signal
@@ -11,6 +12,8 @@ from unittest.mock import Mock, patch
 import pygame
 
 from helpers.display_power import DisplayPower
+from helpers.input_activity import EVENT, InputActivity, can_wake
+from helpers.input_repeat import HeldRepeat
 from helpers.wake_input import WakeInputFilter
 
 
@@ -97,6 +100,42 @@ class DisplayPowerTests(unittest.TestCase):
         self.assertFalse(controller.sway_restore_pending)
         self.assertEqual([call.args[0][-1] for call in run.call_args_list],
                          ["output * power off", "output * power on", "output * power on"])
+
+
+class DeepSleepInputTests(unittest.TestCase):
+    def test_evdev_presses_count_and_releases_do_not(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertFalse(can_wake(directory))
+            path = os.path.join(directory, "event0")
+            os.mkfifo(path)
+            activity = InputActivity(directory)
+            self.assertFalse(activity.poll())
+            writer = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+            try:
+                os.write(writer, EVENT.pack(0, 0, 1, 304, 0))
+                self.assertFalse(activity.poll())
+                os.write(writer, EVENT.pack(0, 0, 1, 304, 1))
+                self.assertTrue(activity.poll())
+                self.assertTrue(can_wake(directory))
+            finally:
+                os.close(writer)
+                activity.close()
+
+    def test_held_direction_repeats_after_a_delay(self):
+        joystick = Mock()
+        joystick.get_numhats.return_value = 1
+        joystick.get_hat.return_value = (0, -1)
+        joystick.get_numaxes.return_value = 0
+        repeat = HeldRepeat()
+        with patch("pygame.key.get_pressed", return_value=defaultdict(bool)), \
+             patch("pygame.display.get_init", return_value=True), \
+             patch("pygame.time.get_ticks", side_effect=[0, 300, 350, 400, 460, 500, 600]):
+            values = [[event.value for event in repeat.events([joystick])] for _ in range(5)]
+            self.assertEqual(values, [[], [], [(0, -1)], [], [(0, -1)]])
+            joystick.get_hat.return_value = (0, 0)
+            self.assertEqual(repeat.events([joystick]), [])
+            joystick.get_hat.return_value = (0, -1)
+            self.assertEqual(repeat.events([joystick]), [])
 
 
 class WakeInputTests(unittest.TestCase):
@@ -199,6 +238,13 @@ class Power(original):
             out.write(("on" if enabled else "off") + "\n")
         return True
 display_power.DisplayPower = Power
+if sys.argv[3] == "sleep":
+    from helpers import input_activity
+    input_activity.can_wake = lambda: True
+    def replaced(path, args):
+        print("REPLACED", os.path.basename(args[1]), flush=True)
+        os._exit(0)
+    os.execv = replaced
 state = {"step": 0}
 original_events = pygame.event.get
 def events():
@@ -207,6 +253,9 @@ def events():
     g = frame.f_globals
     if frame.f_code.co_name != "<module>" or not g.get("running") or g.get("startup_music_pending"):
         return result
+    if sys.argv[3] == "sleep":
+        g["sleep_idle_since"] = pygame.time.get_ticks() - g["IDLE_BLANK_MS"] - 100
+        return []
     if state["step"] == 0:
         g["last_input_time"] = pygame.time.get_ticks() - g["IDLE_BLANK_MS"] - 100
         state["step"] = 1
@@ -238,7 +287,7 @@ runpy.run_path(os.path.join(sys.argv[1], "src", "launcher.py"), run_name="__main
 
 class LauncherDisplayPowerTests(unittest.TestCase):
     def test_timeout_wake_and_signal_cleanup(self):
-        for mode in ("wake", "quit", "SIGTERM", "SIGINT"):
+        for mode in ("wake", "quit", "SIGTERM", "SIGINT", "sleep"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory) / "launcher"
                 (root / "src").mkdir(parents=True)
@@ -256,8 +305,12 @@ class LauncherDisplayPowerTests(unittest.TestCase):
                     [sys.executable, "-B", "-c", LAUNCHER_DRIVER, str(root), str(hardware), mode],
                     cwd=root, env=env, capture_output=True, text=True, timeout=25,
                 )
-                self.assertEqual(result.returncode, 0 if mode in ("wake", "quit")
+                self.assertEqual(result.returncode, 0 if mode in ("wake", "quit", "sleep")
                                  else 128 + getattr(signal, mode),
                                  result.stdout + result.stderr)
+                if mode == "sleep":
+                    # The launcher closed down and handed over to the waiter.
+                    self.assertIn("REPLACED deep_sleep.py", result.stdout, result.stderr)
+                    continue
                 self.assertEqual(brightness.read_text(), "37")
                 self.assertEqual((hardware / "commands").read_text().splitlines(), ["off", "on"])

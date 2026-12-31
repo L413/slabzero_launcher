@@ -212,7 +212,7 @@ class GalleryView(views.View):
     def step(self, events):
         gallery, sounds, held_axes = self.gallery, self.sounds, self.held_axes
         self.joysticks = refresh_joysticks(self.joysticks, events)
-        for event in events:
+        for event in [*events, *self.repeat.events(self.joysticks, DEADZONE)]:
             previous_selection = gallery.selected
             was_confirming_delete = gallery.confirm_delete
             action = None

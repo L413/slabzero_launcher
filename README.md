@@ -569,13 +569,20 @@ launcher and shared system-app controls. Select **Test controller** to test
 all buttons without activating settings; press Start or Esc to leave test mode.
 Use left/right on that row to choose a connected controller. Brightness and sleep settings are
 retained; applying brightness requires write access to the backlight device.
-At full sleep timeout the launcher powers off Sway outputs and, when available
-and writable, the hardware backlight. Keyboard, controller, mouse or touch
-input wakes the display without activating the menu. Small stick/trigger jitter
-and pointer motion in the first two seconds of sleep are ignored, and the input
-that woke the display is written to the launcher log. Sway and backlight errors
-are reported in the launcher log; backlight control requires device permissions.
-HDMI power-off depends on the display and driver supporting Sway output power.
+Holding a direction on the D-pad or stick keeps moving through menus, settings
+lists and the on-screen keyboard.
+
+The sleep timeout (default 10 minutes, or Never) puts the device into a deep
+sleep: the launcher closes all games and apps, stops music, the web manager and
+File Drop, powers off the display and exits, leaving only a small input watcher.
+**Unsaved game progress is lost.** Playing music does not prevent sleep. Press a
+key or button, move a stick, or reconnect a controller to wake; the launcher
+then starts again. This needs read access to `/dev/input` (the `input` group).
+Without it, the launcher only powers off the display and stays loaded.
+Direct DRM Moonlight streams run outside the launcher and are not put to sleep.
+Sway and backlight errors are reported in the launcher log; backlight control
+requires device permissions. HDMI power-off depends on the display and driver
+supporting Sway output power.
 
 On a Radxa Zero 3, the setup wizard appears automatically until completed.
 It can also be reopened through **Maintenance > Run Setup Wizard**. Connect
@@ -821,6 +828,8 @@ including background music, prefers `.wav`, then falls back to `.mp3` or `.ogg`.
 Minor sounds accompany secondary actions; most major confirmations use `select`.
 Returning to the launcher or a game, closing a game, returning from an app, or
 waking the screensaver uses `resume` without an additional select or exit sound.
+On returning to the home screen, `resume` plays as the screen appears, together
+with the music.
 Capture a
 screenshot through the overlay or with Print Screen in the compositor.
 

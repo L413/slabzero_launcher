@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SETTINGS_FILE = ROOT / "config" / "settings_config.json"
 FPS_LIMITS = {"idle_fps": 15, "launcher_fps": 60}
 DEFAULTS = {
-    "brightness": 80, "sleep_timeout": 5, "deadzone": 0.55,
+    "brightness": 80, "sleep_timeout": 10, "deadzone": 0.55,
     "idle_fps": 5, "launcher_fps": 30,
     "swap_ab": False,
     "night_mode": False, "night_start": "22:00", "night_end": "07:00", "critical_battery": 3,

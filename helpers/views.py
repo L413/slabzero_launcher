@@ -12,6 +12,7 @@ import pygame
 from helpers import menu_sounds
 from helpers.controller_support import refresh_joysticks
 from helpers.frame_pacing import MenuFramePacer
+from helpers.input_repeat import HeldRepeat
 from helpers.render_cache import CachedFont
 from helpers.warp_transition import WarpPresenter
 
@@ -35,9 +36,11 @@ class View:
         self.sounds = sounds
         self.pacer = MenuFramePacer()
         self.joysticks = refresh_joysticks([])
+        self.repeat = HeldRepeat()
 
     def rate(self, events):
-        return self.pacer.rate(events)
+        # Stays at full rate while a direction is held, so repeats do not slow down.
+        return self.pacer.rate(events, self.repeat.direction is not None)
 
     def close(self):
         pass

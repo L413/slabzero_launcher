@@ -311,12 +311,12 @@ class MusicView(views.View):
         return self.app.running
 
     def rate(self, events):
-        return self.pacer.rate(events, self.app.job is not None)
+        return self.pacer.rate(events, self.app.job is not None or self.repeat.direction is not None)
 
     def step(self, events):
         app = self.app
         self.joysticks = refresh_joysticks(self.joysticks, events)
-        for event in events:
+        for event in [*events, *self.repeat.events(self.joysticks, DEADZONE)]:
             action = None
             if event.type == pygame.QUIT:
                 app.running = False
