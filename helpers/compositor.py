@@ -200,6 +200,56 @@ def sync_game_audio(sessions, audible):
         session.seen_streams.update(owned)
 
 
+class WindowWatcher:
+    """Follow Sway window events. Start it before the app so no event is missed."""
+
+    def __init__(self):
+        self.buffer = b""
+        try:
+            self.process = subprocess.Popen(
+                ["swaymsg", "-r", "-m", "-t", "subscribe", '["window"]'],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            os.set_blocking(self.process.stdout.fileno(), False)
+        except OSError:
+            self.process = None
+
+    @property
+    def alive(self):
+        return self.process is not None and self.process.poll() is None
+
+    def new_window(self, group_id):
+        """The container id of a newly mapped window of this process group, if reported."""
+        if self.process is None:
+            return None
+        self.buffer += self.process.stdout.read() or b""
+        *events, self.buffer = self.buffer.split(b"\n")
+        for line in events:
+            try:
+                event = json.loads(line)
+                if event.get("change") != "new":
+                    continue
+                container = event["container"]
+                pid = container["pid"]
+                if pid == group_id or os.getpgid(pid) == group_id:
+                    return container["id"]
+            except (ValueError, KeyError, TypeError, AttributeError, ProcessLookupError):
+                continue
+        return None
+
+    def close(self):
+        if self.process is None:
+            return
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait(timeout=1)
+        self.process.stdout.close()
+        self.process = None
+
+
 class GameSession:
     def __init__(self, item):
         self.item = item

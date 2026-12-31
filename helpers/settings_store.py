@@ -16,7 +16,8 @@ DEFAULTS = {
     "cpu_profile": "Balanced",
     "auto_start_launcher": True, "relaunch_on_close": False,
     "setup_completed": False, "default_app": "", "superstartup": False,
-    "moonlight": {"host": "", "bitrate": 10, "fps": 60, "codec": "hevc"},
+    "moonlight": {"host": "", "bitrate": 10, "fps": 60, "codec": "hevc",
+                  "app": "Desktop", "direct_drm": False},
 }
 
 
@@ -53,6 +54,8 @@ def load_settings(path=SETTINGS_FILE):
             or type(m["bitrate"]) is not int or not 5 <= m["bitrate"] <= 30
             or type(m["fps"]) is not int or m["fps"] not in (30, 60)
             or m["codec"] not in ("hevc", "h264")
+            or not isinstance(m["app"], str) or not 0 < len(m["app"]) <= 100 or "\0" in m["app"]
+            or not isinstance(m["direct_drm"], bool)
             or type(values["brightness"]) is not int or not 10 <= values["brightness"] <= 100
             or type(values["sleep_timeout"]) is not int or values["sleep_timeout"] not in (0, 1, 2, 5, 10)
             or any(type(values[key]) is not int or not 1 <= values[key] <= maximum

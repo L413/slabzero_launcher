@@ -30,6 +30,9 @@ DEVICE_UPDATE_REPOSITORY = "https://github.com/L413/slabzero_launcher.git"
 AUTOSTART_BLOCK = f"""\
 {AUTOSTART_BEGIN}
 if [ -z "${{WAYLAND_DISPLAY:-}}" ] && [ "$(tty)" = "/dev/tty1" ]; then
+    if [ -x "$HOME/.local/bin/slabzero-session" ]; then
+        exec systemd-cat -t slabzero-sway "$HOME/.local/bin/slabzero-session"
+    fi
     exec systemd-cat -t slabzero-sway sway
 fi
 {AUTOSTART_END}

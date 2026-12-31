@@ -11,6 +11,7 @@ import signal
 import uuid
 import threading
 import atexit
+import traceback
 from functools import lru_cache
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -18,8 +19,8 @@ BASE_DIR = os.path.dirname(SCRIPT_DIR) if os.path.basename(SCRIPT_DIR) == "src" 
 sys.path.insert(0, BASE_DIR)
 
 from helpers.compositor import (
-    GameSession, card_has_focus, get_volume, set_volume, should_start_compositor, sway_command, sway_tree,
-    sync_game_audio, window_for_pid, window_for_process_group, window_is_visible, workspace_for_window,
+    GameSession, WindowWatcher, card_has_focus, get_volume, set_volume, should_start_compositor, sway_command,
+    sway_tree, sync_game_audio, window_for_pid, window_for_process_group, window_is_visible, workspace_for_window,
 )
 
 IS_LINUX = sys.platform.startswith("linux")
@@ -40,9 +41,11 @@ from helpers.battery_monitor import (
     DischargeEstimator, format_runtime, is_low_battery, read_battery, read_external_power,
 )
 from helpers.library_state import load_library_state, save_library_state
-from helpers import music, now_playing
-from helpers.launcher_control import CLOSE_LAUNCHER_EXIT, RESTART_LAUNCHER_EXIT
-from helpers.menu_sounds import load_sfx, load_sfx_volumes, sound_paths
+from helpers import moonlight_support, music, now_playing, views
+from helpers.launch_card import ZOOM_MS as LAUNCH_ZOOM_MS, LaunchCard
+from helpers.launcher_control import CLOSE_LAUNCHER_EXIT, DIRECT_STREAM_EXIT, RESTART_LAUNCHER_EXIT
+from helpers.memory import release_memory
+from helpers.menu_sounds import MenuSounds, load_sfx, load_sfx_volumes, sound_paths
 from helpers.frame_pacing import activity_frame_rate, meaningful_input
 from helpers.render_cache import CachedFont, filled_surface, rounded_panel
 from helpers.settings_store import load_settings
@@ -63,6 +66,11 @@ SCREEN_WIDTH = 800
 SCREEN_HEIGHT = 480
 TEMP_WARNING_C = 70
 TEMP_CRITICAL_C = 80
+GAME_WAIT_SECONDS = 0.1
+# How long the launching card waits for a window; shorter if Sway events are unavailable.
+WINDOW_WAIT_SECONDS = 30
+WINDOW_FALLBACK_SECONDS = 3
+WINDOW_SETTLE_SECONDS = 0.2
 screen_rect = pygame.Rect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT)
 
 CONTENT_DIR = os.path.join(BASE_DIR, "content")
@@ -220,27 +228,39 @@ elif not IS_COMPOSITOR:
 AUDIO_FREQUENCY = 48000 if IS_COMPOSITOR else 44100
 AUDIO_BUFFER = 2048
 pulse_latency = os.environ.get("PULSE_LATENCY_MSEC")
-if IS_COMPOSITOR:
-    os.environ.setdefault("PULSE_LATENCY_MSEC", str(math.ceil(AUDIO_BUFFER * 1000 / AUDIO_FREQUENCY)))
+preview_channel = None
+released_sounds = None
+
+
+def request_audio_latency():
+    if IS_COMPOSITOR:
+        os.environ.setdefault("PULSE_LATENCY_MSEC", str(math.ceil(AUDIO_BUFFER * 1000 / AUDIO_FREQUENCY)))
+
+
+def open_mixer():
+    global preview_channel
+    request_audio_latency()
+    if not pygame.mixer.get_init():
+        try:
+            pygame.mixer.init(AUDIO_FREQUENCY, -16, 2, AUDIO_BUFFER)
+        except pygame.error as error:
+            print(f"Audio unavailable; continuing without sound: {error}", file=sys.stderr)
+    # The latency request is for the launcher only; games must not inherit it.
+    if IS_COMPOSITOR and pulse_latency is None:
+        os.environ.pop("PULSE_LATENCY_MSEC", None)
+    preview_channel = None
+    if pygame.mixer.get_init():
+        pygame.mixer.set_num_channels(10)
+        pygame.mixer.set_reserved(1)
+        preview_channel = pygame.mixer.Channel(0)
+
+
+request_audio_latency()
 pygame.mixer.pre_init(AUDIO_FREQUENCY, -16, 2, AUDIO_BUFFER)
 pygame.init()
 pygame.joystick.init()
 pygame.font.init()
-
-if not pygame.mixer.get_init():
-    try:
-        pygame.mixer.init(AUDIO_FREQUENCY, -16, 2, AUDIO_BUFFER)
-    except pygame.error as error:
-        print(f"Audio unavailable; continuing without sound: {error}", file=sys.stderr)
-if IS_COMPOSITOR and pulse_latency is None:
-    os.environ.pop("PULSE_LATENCY_MSEC", None)
-
-preview_channel = None
-if pygame.mixer.get_init():
-    pygame.mixer.set_num_channels(10)
-    pygame.mixer.set_reserved(1)
-    preview_channel = pygame.mixer.Channel(0)
-
+open_mixer()
 if IS_EMBEDDED:
     display_surface = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.FULLSCREEN)
 else:
@@ -323,28 +343,56 @@ def pause_bgm():
         bgm_paused = True
 
 
-startup_sfx = load_sfx("startup", sfx_volumes["startup"])
-superstartup_sfx = load_sfx("superstartup", sfx_volumes["superstartup"])
-shutdown_sfx = load_sfx("shutdown", sfx_volumes["shutdown"])
-move_sfx = load_sfx("move", sfx_volumes["move"])
-select_sfx = load_sfx("select", sfx_volumes["select"])
-resume_sfx = load_sfx("resume", sfx_volumes["resume"])
+def load_sounds():
+    sounds = {name + "_sfx": load_sfx(name, sfx_volumes[name])
+              for name in ("startup", "superstartup", "shutdown", "move", "select", "resume")}
+    minor_select = load_sfx("minor_select", sfx_volumes["minor_select"]) or sounds["select_sfx"]
+    minor_back = load_sfx("minor_back", sfx_volumes["minor_back"])
+    sounds.update(
+        minor_select_sfx=minor_select,
+        minor_back_sfx=minor_back,
+        overlay_open_sfx=minor_select,
+        submenu_open_sfx=minor_select,
+        back_sfx=minor_back or load_sfx("back", sfx_volumes["back"]) or sounds["move_sfx"],
+        capture_sfx=(load_sfx("screenshot", sfx_volumes["screenshot"])
+                     or load_sfx("capture", sfx_volumes["capture"]) or sounds["select_sfx"]),
+        volume_sfx=load_sfx("volume", sfx_volumes["volume"]) or sounds["move_sfx"],
+        close_confirm_sfx=minor_select,
+    )
+    return sounds
+
+
+def release_audio():
+    """Close the mixer while a game or app is in front so it holds no PipeWire client."""
+    global released_sounds, bgm_started, bgm_paused, preview_channel
+    if not pygame.mixer.get_init():
+        return
+    # Sounds die with the mixer, so drop them now and reload them on restore.
+    released_sounds = [name for name in SOUND_NAMES if isinstance(globals()[name], pygame.mixer.Sound)]
+    globals().update(dict.fromkeys(released_sounds))
+    preview_channel = None
+    bgm_started = bgm_paused = False
+    pygame.mixer.quit()
+
+
+def restore_audio():
+    global released_sounds
+    if released_sounds is not None:
+        open_mixer()
+        sounds = load_sounds()
+        globals().update({name: sounds[name] for name in released_sounds})
+        released_sounds = None
+
 
 def resume_home_audio():
     if resume_sfx:
         resume_sfx.play()
     start_bgm()
 
-minor_select_sfx = load_sfx("minor_select", sfx_volumes["minor_select"]) or select_sfx
-minor_back_sfx = load_sfx("minor_back", sfx_volumes["minor_back"])
-overlay_open_sfx = minor_select_sfx
-submenu_open_sfx = minor_select_sfx
-back_sfx = minor_back_sfx or load_sfx("back", sfx_volumes["back"]) or move_sfx
-capture_sfx = (load_sfx("screenshot", sfx_volumes["screenshot"])
-               or load_sfx("capture", sfx_volumes["capture"]) or select_sfx)
-volume_sfx = load_sfx("volume", sfx_volumes["volume"]) or move_sfx
-close_confirm_sfx = minor_select_sfx
-
+initial_sounds = load_sounds()
+SOUND_NAMES = tuple(initial_sounds)
+globals().update(initial_sounds)
+del initial_sounds
 joysticks = refresh_joysticks([])
 if IS_WSL and not joysticks:
     print("No controller detected in WSL. Attach it with usbipd and check /dev/input.", file=sys.stderr)
@@ -485,8 +533,14 @@ def scan_content_directory():
                         else:
                             n_icon, a_icon = icons
 
+                        # Only bundled system apps may run inside the launcher process.
+                        view = manifest.get("view")
+                        if view and os.path.dirname(app_dir) != os.path.join(CONTENT_DIR, "System"):
+                            view = None
+
                         categories_dict[cat_key]["items"].append({
                             "name": app_title,
+                            "view": os.path.join(app_dir, view) if view else None,
                             "exec": exec_cmd,
                             "author": manifest.get("author", "Homebrew"),
                             "category": cat_name,
@@ -780,7 +834,11 @@ def compositor_failure(error):
 def compositor_update_audio(force=False):
     global compositor_audio_last_check, compositor_audio_error
     now = time.monotonic()
-    if not force and now - compositor_audio_last_check < (10 if compositor_audio_error else 0.5):
+    interval = 10 if compositor_audio_error else 0.5
+    if compositor_view == "game" and not compositor_audio_error:
+        # Each check spawns pactl; only background games need watching closely.
+        interval = 5 if len(compositor_games) == 1 else 1
+    if not force and now - compositor_audio_last_check < interval:
         return
     compositor_audio_last_check = now
     audible = compositor_active if compositor_view in ("game", "overlay") else None
@@ -798,7 +856,8 @@ def compositor_update_audio(force=False):
 
 def compositor_show_home(play_resume=False):
     global compositor_view, compositor_confirm_close, last_input_time, home_warp_pending, home_warp_resume_audio
-    screen.fill((0, 0, 0))
+    restore_audio()
+    screen.fill(theme_color("surface_dark"))
     prepare_frame()
     pygame.display.flip()
     if compositor_view == "game":
@@ -855,6 +914,7 @@ def compositor_resume(key):
     compositor_view = "game"
     compositor_update_audio(force=True)
     pygame.event.clear(pygame.WINDOWFOCUSGAINED)
+    restore_audio()
     if resume_sfx:
         resume_sfx.play()
 
@@ -872,18 +932,54 @@ def compositor_launch(item):
         raise RuntimeError("Could not locate the launcher workspace")
     workspace = f"slabzero-game-{uuid.uuid4().hex}"
     compositor_move_launcher_to_workspace(workspace)
+    watcher = WindowWatcher()
     try:
-        session = GameSession(item)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        compositor_move_launcher_to_workspace(previous_workspace)
-        raise
-    compositor_games[key] = session
-    compositor_active = key
-    compositor_notice = ""
+        try:
+            session = GameSession(item)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            compositor_move_launcher_to_workspace(previous_workspace)
+            raise
+        compositor_games[key] = session
+        compositor_active = key
+        compositor_notice = ""
+        # The floating launcher stays above the game, so the card hides its loading.
+        window = wait_for_game_window(session, watcher)
+    finally:
+        watcher.close()
     compositor_launcher_command("move scratchpad")
     compositor_view = "game"
+    if window is not None and session.process.poll() is None:
+        try:
+            sway_command(f"[con_id={window}] focus")
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            compositor_failure(error)
     compositor_update_audio(force=True)
     pygame.event.clear(pygame.WINDOWFOCUSGAINED)
+
+
+def wait_for_game_window(session, watcher):
+    """Animate the launching card until the game maps a window, exits or times out."""
+    started = next_tree = time.monotonic()
+    window = None
+    while session.process.poll() is None:
+        now = time.monotonic()
+        window = watcher.new_window(session.process.pid)
+        if window is None and now >= next_tree:
+            # Also covers a window that mapped without a usable event.
+            next_tree = now + 0.5
+            try:
+                window = window_for_process_group(sway_tree(), session.process.pid)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                print(f"Cannot look for the game window: {error}", file=sys.stderr)
+        if window is not None:
+            settled = time.monotonic() + WINDOW_SETTLE_SECONDS
+            while time.monotonic() < settled:
+                present_launch_card()
+            break
+        if now - started >= (WINDOW_WAIT_SECONDS if watcher.alive else WINDOW_FALLBACK_SECONDS):
+            break
+        present_launch_card()
+    return window
 
 
 def compositor_screenshot():
@@ -1186,6 +1282,13 @@ def draw_compositor_overlay():
         draw_shadow_text(screen, fit_text(notice, stats_font, 250), stats_font, 780, bar_y + 49, align="right")
 
 
+def show_moonlight_failure():
+    global library_notice, library_notice_until
+    library_notice = moonlight_support.failure_message()
+    library_notice_until = pygame.time.get_ticks() + 15000
+    print(f"{library_notice} (log: {moonlight_support.LOG_FILE})", file=sys.stderr)
+
+
 def compositor_poll_games():
     global compositor_active
     ended = []
@@ -1195,10 +1298,14 @@ def compositor_poll_games():
             record_app_launch(session.item["dir"], session.elapsed())
             if status:
                 print(f"Game {session.item['name']} exited with status {status}.", file=sys.stderr)
+                if moonlight_support.is_moonlight(session.item) and not session.closing:
+                    show_moonlight_failure()
             ended.append(key)
     for key in ended:
         del compositor_games[key]
     returned_home = False
+    if ended:
+        restore_audio()
     if compositor_active in ended:
         compositor_active = None
         if compositor_view != "home":
@@ -1250,6 +1357,7 @@ def compositor_handle_events(events):
                     compositor_show_overlay()
             elif event.type == pygame.JOYBUTTONDOWN and button_for_event(event, joysticks) == OVERLAY_BUTTON:
                 compositor_launcher_command("scratchpad show")
+                restore_audio()
                 if overlay_open_sfx:
                     overlay_open_sfx.play()
             continue
@@ -1451,9 +1559,168 @@ def draw_app_modal(item, category, view, selection):
 # ==============================================================================
 # ANIMATED LAUNCH TRANSITION (Feature 4)
 # ==============================================================================
+launch_card = None
+launch_card_started = 0
+home_return = None  # (frame to leave, slide direction) for the next home fade
+
+
+def present_launch_card():
+    global joysticks
+    clock.tick(30)
+    # Presses made while loading must not queue up behind the launch.
+    joysticks = refresh_joysticks(joysticks, pygame.event.get())
+    if launch_card is not None:
+        launch_card.draw(screen, pygame.time.get_ticks() - launch_card_started)
+        prepare_frame()
+        pygame.display.flip()
+
+
 def play_launch_transition(app_item, center_x, center_y):
+    global launch_card, launch_card_started
     pause_bgm()
-    play_warp(screen, entering=False, center=(center_x, center_y))
+    label = title_font.render(f"Launching {fit_text(app_item['name'], title_font, 520)}...", True, TEXT_WHITE)
+    launch_card = LaunchCard(views.snapshot(screen), app_item["active_icon"], label, (center_x, center_y),
+                             theme_color("surface_dark"), theme_color("accent"))
+    launch_card_started = pygame.time.get_ticks()
+    while pygame.time.get_ticks() - launch_card_started < LAUNCH_ZOOM_MS:
+        present_launch_card()
+    launch_card.draw(screen, LAUNCH_ZOOM_MS)
+    launch_card.backdrop = None
+    prepare_frame()
+    pygame.display.flip()
+
+
+def fade_home():
+    """Fade in the drawn home frame from the last view, or from the dark theme colour."""
+    global home_return
+    outgoing, slide = home_return or (None, 0)
+    home_return = None
+    if outgoing is None:
+        outgoing = pygame.Surface(screen.get_size())
+        outgoing.fill(theme_color("surface_dark"))
+    views.transition(screen, outgoing, views.snapshot(screen), prepare_frame,
+                     slide=slide, fps=system_config["launcher_fps"])
+
+
+# ==============================================================================
+# IN-PROCESS SYSTEM APPS
+# ==============================================================================
+active_view = None
+active_view_item = None
+active_view_started = 0
+
+
+def report_view_error(item):
+    global library_notice, library_notice_until
+    traceback.print_exc()
+    library_notice = f"{item['name']} stopped unexpectedly"
+    library_notice_until = pygame.time.get_ticks() + 8000
+
+
+def open_view(item):
+    """Run a bundled system app on the launcher's screen and slide it in."""
+    global active_view, active_view_item, active_view_started, foreground_key
+    global home_warp_pending, home_warp_resume_audio
+    outgoing = views.snapshot(screen)
+    pause_bgm()
+    visual_preview.update(None, pygame.time.get_ticks())
+    visual_preview.clear()
+    release_memory()
+    foreground_key = None
+    view = None
+    try:
+        view = views.load_view(item["view"])(screen, MenuSounds())
+        view.draw()
+    except Exception:
+        report_view_error(item)
+        if view is not None:
+            view.close()
+        home_warp_pending, home_warp_resume_audio = True, False
+        return
+    active_view, active_view_item, active_view_started = view, item, time.time()
+    views.transition(screen, outgoing, views.snapshot(screen), prepare_frame,
+                     slide=1, fps=system_config["launcher_fps"])
+
+
+def close_view():
+    global active_view, home_return, home_warp_resume_audio
+    view, active_view = active_view, None
+    home_return = (views.snapshot(screen), -1)
+    try:
+        view.close()
+    except Exception:
+        report_view_error(active_view_item)
+    record_app_launch(active_view_item["dir"], time.time() - active_view_started)
+    if active_view_item["name"].strip().lower() == "settings":
+        apply_settings_exit(view.exit_code)
+    refresh_after_app(lockout_ms=200)
+    home_warp_resume_audio = not wizard_requested
+    if view.exit_code == CLOSE_LAUNCHER_EXIT:
+        music.stop()
+        pygame.quit()
+        sys.exit(CLOSE_LAUNCHER_EXIT)
+
+
+def release_active_view():
+    """Stop anything a view still owns, such as the web server, on the way out."""
+    global active_view
+    view, active_view = active_view, None
+    if view is not None:
+        view.close()
+
+
+def apply_settings_exit(code):
+    global wizard_requested, library_notice, library_notice_until
+    if code in (75, RESTART_LAUNCHER_EXIT):
+        if code == 75:
+            os.environ["SLABZERO_UPDATED"] = "1"
+        else:
+            os.environ.pop("SLABZERO_UPDATED", None)
+        os.execv(sys.executable, [sys.executable, os.path.join(BASE_DIR, "launcher.py")])
+    if code == 76:
+        wizard_requested = True
+    if code == 77:
+        library_notice = ("Enable protected updates once over SSH: "
+                          "./install.sh --enable-device-updates")
+        library_notice_until = pygame.time.get_ticks() + 15000
+        print(library_notice, file=sys.stderr)
+
+
+def refresh_after_app(lockout_ms=500):
+    """Pick up settings, content and statistics an app may have changed."""
+    global STICK_DEADZONE, SYSTEM_BRIGHTNESS, IDLE_BLANK_MS, is_blanked, is_dimmed, is_screensaver
+    global last_input_time, joysticks, current_time, hud_last_update, hover_start_time, preview_tried
+    global home_warp_pending, active_held_dir, raw_direction, action, input_lockout_until
+    if os.path.exists(CONFIG_FILE):
+        try:
+            system_config.update(load_settings(CONFIG_FILE))
+            STICK_DEADZONE = system_config["deadzone"]
+            SYSTEM_BRIGHTNESS = system_config["brightness"]
+            IDLE_BLANK_MS = system_config["sleep_timeout"] * 60000 if system_config["sleep_timeout"] > 0 else float('inf')
+        except (OSError, ValueError) as error:
+            print(f"Cannot reload launcher settings: {error}", file=sys.stderr)
+
+    apply_hardware_brightness(SYSTEM_BRIGHTNESS)
+    is_blanked = is_dimmed = is_screensaver = False
+    last_input_time = pygame.time.get_ticks()
+
+    reload_button_preferences()
+    joysticks = refresh_joysticks([])
+    compositor_menu_buttons_held.clear()
+
+    rescan_categories()
+    update_hud_stats()
+    current_time = pygame.time.get_ticks()
+    hud_last_update = current_time
+    hover_start_time = current_time
+    preview_tried = False
+    home_warp_pending = True
+
+    joysticks = refresh_joysticks(joysticks, pygame.event.get())
+    active_held_dir = None
+    raw_direction = None
+    action = None
+    input_lockout_until = pygame.time.get_ticks() + lockout_ms
 
 
 def present_home_frame():
@@ -1465,7 +1732,7 @@ def present_home_frame():
         else:
             start_bgm()
         home_warp_resume_audio = False
-        play_warp(screen, entering=True)
+        fade_home()
     else:
         prepare_frame()
         pygame.display.flip()
@@ -1476,6 +1743,7 @@ def present_home_frame():
 running = True
 display_power = DisplayPower()
 atexit.register(display_power.wake)
+atexit.register(release_active_view)
 wake_filter = WakeInputFilter(STICK_DEADZONE)
 
 
@@ -1516,8 +1784,18 @@ for alpha in range(35, 76):
     glow = pygame.Surface((42, 26), pygame.SRCALPHA)
     pygame.draw.ellipse(glow, theme_color("charge_glow", alpha), glow.get_rect())
     charging_glows[alpha] = glow
+if IS_COMPOSITOR and moonlight_support.take_direct_status():
+    show_moonlight_failure()
 while running:
-    clock.tick(frame_rate)
+    # A game owns the screen: wake only to check for exit, the overlay button and signals.
+    game_in_front = IS_COMPOSITOR and compositor_view == "game"
+    if game_in_front:
+        if pygame.mixer.get_init() and not pygame.mixer.get_busy():
+            release_audio()
+        time.sleep(GAME_WAIT_SECONDS)
+    else:
+        restore_audio()
+        clock.tick(frame_rate)
     current_time = pygame.time.get_ticks()
 
     if IS_COMPOSITOR:
@@ -1527,6 +1805,7 @@ while running:
             if compositor_screenshot_requested:
                 compositor_screenshot_requested = False
                 compositor_screenshot()
+                restore_audio()
                 if capture_sfx:
                     capture_sfx.play()
             if compositor_toggle_requested:
@@ -1535,6 +1814,7 @@ while running:
                     pass
                 elif compositor_view == "game" and compositor_overlay_allowed():
                     compositor_launcher_command("scratchpad show")
+                    restore_audio()
                     if overlay_open_sfx:
                         overlay_open_sfx.play()
                 elif compositor_view == "overlay":
@@ -1548,10 +1828,10 @@ while running:
         if "Close Game" not in options:
             modal_confirm_close = False
     
-    if home_warp_pending or current_time - hud_last_update > 4000:
+    if home_warp_pending or current_time - hud_last_update > (10000 if game_in_front else 4000):
         update_hud_stats()
         hud_last_update = current_time
-        if bgm_yielded_to_music and not (IS_COMPOSITOR and compositor_view != "home"):
+        if bgm_yielded_to_music and active_view is None and not (IS_COMPOSITOR and compositor_view != "home"):
             start_bgm()  # Menu music returns once the player pauses or finishes.
         if not is_low_battery(battery, system_config.get("critical_battery", 3)):
             critical_dismissed = False
@@ -1682,6 +1962,23 @@ while running:
         continue
     if IS_COMPOSITOR and compositor_view != "overlay":
         now_playing_card.close()
+    if active_view is not None and not critical_warning:
+        last_input_time = current_time
+        foreground_key = None
+        failed = False
+        try:
+            frame_rate = active_view.rate(events)
+            active_view.step(events)
+            if active_view.running:
+                active_view.draw()
+                prepare_frame()
+                pygame.display.flip()
+        except Exception:
+            report_view_error(active_view_item)
+            failed = True
+        if failed or not active_view.running:
+            close_view()
+        continue
     if IS_COMPOSITOR and compositor_view != "home" and not critical_warning:
         visual_preview.update(None, current_time)
         last_input_time = current_time
@@ -2020,12 +2317,38 @@ while running:
                     recent = dict(library_state["recent"])
                     recent[app_key(app_to_run)] = time.time()
                     save_library_change(dict(library_state, recent=recent), "")
+                if app_to_run.get("view"):
+                    open_view(app_to_run)
+                    continue
                 center_x = SCREEN_WIDTH // 3
                 center_y = SCREEN_HEIGHT // 2
                 
                 # Run Animated Launch Transition (Feature 4)
                 visual_preview.update(None, current_time)
                 play_launch_transition(app_to_run, center_x, center_y)
+                # Hand the RAM to the app; previews reload lazily on return.
+                visual_preview.clear()
+                views.font.cache_clear()
+                release_memory()
+
+                if (IS_COMPOSITOR and moonlight_support.is_moonlight(app_to_run)
+                        and system_config["moonlight"]["direct_drm"]):
+                    reason = moonlight_support.direct_unavailable_reason()
+                    if reason is None and compositor_games:
+                        reason = "close running games first"
+                    if reason is None:
+                        try:
+                            moonlight_support.request_direct_stream()
+                        except OSError as error:
+                            reason = str(error)
+                    if reason is None:
+                        show_transition_screen("Starting stream", "Switching to direct display")
+                        music.stop()
+                        pygame.quit()
+                        sys.exit(DIRECT_STREAM_EXIT)
+                    library_notice = f"Using SDL, Direct DRM unavailable: {reason}"
+                    library_notice_until = pygame.time.get_ticks() + 10000
+                    print(library_notice, file=sys.stderr)
 
                 if IS_COMPOSITOR and (not is_system or is_gallery):
                     try:
@@ -2059,19 +2382,10 @@ while running:
                         env["SLABZERO_LAUNCHER_PARENT"] = "1"
                     result = subprocess.run(app_to_run["exec"], shell=True, cwd=target_cwd, env=env)
                     app_exited = True
-                    if is_system and target_name == "settings" and result.returncode == 75:
-                        os.environ["SLABZERO_UPDATED"] = "1"
-                        os.execv(sys.executable, [sys.executable, os.path.join(BASE_DIR, "launcher.py")])
-                    if is_system and target_name == "settings" and result.returncode == RESTART_LAUNCHER_EXIT:
-                        os.environ.pop("SLABZERO_UPDATED", None)
-                        os.execv(sys.executable, [sys.executable, os.path.join(BASE_DIR, "launcher.py")])
-                    if is_system and target_name == "settings" and result.returncode == 76:
-                        wizard_requested = True
-                    if is_system and target_name == "settings" and result.returncode == 77:
-                        library_notice = ("Enable protected updates once over SSH: "
-                                          "./install.sh --enable-device-updates")
-                        library_notice_until = pygame.time.get_ticks() + 15000
-                        print(library_notice, file=sys.stderr)
+                    if moonlight_support.is_moonlight(app_to_run) and result.returncode:
+                        show_moonlight_failure()
+                    if is_system and target_name == "settings":
+                        apply_settings_exit(result.returncode)
                 finally:
                     if preserve_display:
                         try:
@@ -2094,7 +2408,7 @@ while running:
                             )
                         pygame.mouse.set_visible(False)
                         pygame.display.set_caption("Slab Zero - OS Environment")
-                    screen.fill((0, 0, 0))
+                    screen.fill(theme_color("surface_dark"))
                     prepare_frame()
                     pygame.display.flip()
 
@@ -2102,41 +2416,10 @@ while running:
                     session_duration = time.time() - launch_epoch
                     record_app_launch(app_to_run["dir"], session_duration)
 
-                    if os.path.exists(CONFIG_FILE):
-                        try:
-                            system_config.update(load_settings(CONFIG_FILE))
-                            STICK_DEADZONE = system_config["deadzone"]
-                            SYSTEM_BRIGHTNESS = system_config["brightness"]
-                            IDLE_BLANK_MS = system_config["sleep_timeout"] * 60000 if system_config["sleep_timeout"] > 0 else float('inf')
-                        except (OSError, ValueError) as error:
-                            print(f"Cannot reload launcher settings: {error}", file=sys.stderr)
-
-                    apply_hardware_brightness(SYSTEM_BRIGHTNESS)
-                    is_blanked = False
-                    is_dimmed = False
-                    is_screensaver = False
-                    last_input_time = pygame.time.get_ticks()
-
                     pygame.joystick.quit()
                     pygame.joystick.init()
-                    reload_button_preferences()
-                    joysticks = refresh_joysticks([])
-                    compositor_menu_buttons_held.clear()
-
-                    rescan_categories()
-                    update_hud_stats()
-                    current_time = pygame.time.get_ticks()
-                    hud_last_update = current_time
-                    hover_start_time = current_time
-                    preview_tried = False
-                    home_warp_pending = True
+                    refresh_after_app()
                     home_warp_resume_audio = app_exited and not wizard_requested
-
-                    joysticks = refresh_joysticks(joysticks, pygame.event.get())
-                    active_held_dir = None
-                    raw_direction = None
-                    action = None
-                    input_lockout_until = pygame.time.get_ticks() + 500
                 if is_system and target_name == "settings" and result.returncode == CLOSE_LAUNCHER_EXIT:
                     music.stop()
                     pygame.quit()
@@ -2443,6 +2726,7 @@ while running:
         start_bgm()
 
 display_power.wake()
+release_active_view()
 visual_preview.update(None, pygame.time.get_ticks())
 # Under the compositor this exit may only be a relaunch; compositor_launcher.py decides.
 if not IS_COMPOSITOR:

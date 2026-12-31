@@ -6,13 +6,14 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "src"))
+for _path in (str(ROOT), str(ROOT / "src")):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import pygame
 from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header, night_active
 from helpers.backup import backup_config
-from helpers import bluetooth_audio, file_drop
+from helpers import bluetooth_audio, file_drop, moonlight_support, views
 from helpers.controller_support import button_for_event, refresh_joysticks, reload_button_preferences
 from helpers.cpu_profiles import PROFILES, apply_profile
 from helpers.menu_sounds import MenuSounds, keyboard_sound
@@ -38,27 +39,41 @@ ROW_HINTS = {
     "shutdown": "Power off the entire device",
     "update": "Install trusted repository updates",
     "backup": "Save a copy of device configuration",
+    "app": "Must match an app name on the host PC",
+    "direct_drm": "Closes the desktop while streaming",
 }
 RESTART_EXIT = 75
 SETUP_EXIT = 76
 
 
+class HostedPresenter:
+    """The launcher flips the shared screen when Settings runs inside it."""
+    fps = 30
+
+    def present(self, screen):
+        pass
+
+
 class SettingsApp:
-    def __init__(self):
-        pygame.init()
-        pygame.joystick.init()
-        self.screen = pygame.display.set_mode((800, 480))
-        pygame.mouse.set_visible(False)
-        self.warp_presenter = WarpPresenter(self.screen)
-        pygame.display.set_caption("Slab Zero - Settings")
-        self.font = CachedFont(pygame.font.Font(None, 25))
-        self.small = CachedFont(pygame.font.Font(None, 20))
-        self.title_font = CachedFont(pygame.font.Font(None, 32))
+    def __init__(self, screen=None, sounds=None):
+        if screen is None:
+            pygame.init()
+            pygame.joystick.init()
+            self.screen = pygame.display.set_mode((800, 480))
+            pygame.mouse.set_visible(False)
+            self.warp_presenter = WarpPresenter(self.screen)
+            pygame.display.set_caption("Slab Zero - Settings")
+        else:
+            self.screen = screen
+            self.warp_presenter = HostedPresenter()
+        self.font = views.font(25)
+        self.small = views.font(20)
+        self.title_font = views.font(32)
         self.version = read_version()
         self.update_target = None
         self.update_message = ""
         self.aero = AeroBackground()
-        self.sounds = MenuSounds()
+        self.sounds = sounds or MenuSounds()
         self.clock = pygame.time.Clock()
         self.joysticks = refresh_joysticks([])
         self.controller_index = 0
@@ -319,7 +334,10 @@ class SettingsApp:
             return [(f'Host: {m["host"] or "Auto-discover"}' if m else "Host: unavailable", "host", None),
                     (f'Bitrate: {m["bitrate"]} Mbps' if m else "Bitrate: unavailable", "bitrate", None),
                     (f'FPS: {m["fps"]}' if m else "FPS: unavailable", "fps", None),
-                    (f'Codec: {m["codec"]}' if m else "Codec: unavailable", "codec", None)]
+                    (f'Codec: {m["codec"]}' if m else "Codec: unavailable", "codec", None),
+                    (f'App: {m["app"]}' if m else "App: unavailable", "app", None),
+                    (f'Hardware Decode (Direct DRM): {"On" if m["direct_drm"] else "Off"}' if m
+                     else "Hardware Decode: unavailable", "direct_drm", None)]
         if self.category == 4:
             count = len(self.joysticks)
             controller = f"{min(self.controller_index + 1, count)}/{count}" if count else "None"
@@ -414,9 +432,14 @@ class SettingsApp:
         m = values["moonlight"]
         if key == "bitrate":
             m[key] = max(5, min(30, m[key] + direction))
-        elif key in ("fps", "codec"):
-            choices = (30, 60) if key == "fps" else ("hevc", "h264")
-            m[key] = choices[(choices.index(m[key]) + direction) % len(choices)]
+        elif key in ("fps", "codec", "app"):
+            choices = {"fps": (30, 60), "codec": ("hevc", "h264"),
+                       "app": ("Desktop", "Steam Big Picture", "Steam")}[key]
+            # A hand-edited app name is replaced by the first choice.
+            index = choices.index(m[key]) if m[key] in choices else (-1 if direction > 0 else 0)
+            m[key] = choices[(index + direction) % len(choices)]
+        elif key == "direct_drm":
+            m[key] = not m[key]
         elif key in ("swap_ab", "night_mode", "auto_start_launcher", "relaunch_on_close"):
             values[key] = not values[key]
         elif key in ("night_start", "night_end"):
@@ -454,7 +477,9 @@ class SettingsApp:
                 else:
                     self.notify("Brightness saved; no backlight device available")
             else:
-                self.notify("Settings saved")
+                reason = (moonlight_support.direct_unavailable_reason()
+                          if key == "direct_drm" and values["moonlight"][key] else None)
+                self.notify(f"Saved; streams use SDL: {reason}" if reason else "Settings saved")
 
     def activate(self, key, data):
         if (key in ("network", "wifi_password", "wifi_power", "wifi_disconnect", "refresh")
@@ -534,7 +559,7 @@ class SettingsApp:
                 self.running = False
         elif key == "test_pad":
             self.testing_controller = True
-        elif key in ("swap_ab", "fps", "codec", "night_mode",
+        elif key in ("swap_ab", "fps", "codec", "app", "direct_drm", "night_mode",
                      "auto_start_launcher", "relaunch_on_close"):
             self.change(key, 1)
         elif key == "backup":
@@ -829,40 +854,55 @@ class SettingsApp:
             text = self.small.render(str(index), True, theme_color("text"))
             self.screen.blit(text, text.get_rect(center=(x, by)))
 
+    def rate(self, events):
+        if self.settings is not None:
+            self.pacer.settings = self.settings
+            self.warp_presenter.fps = self.settings["launcher_fps"]
+        self.frame_rate = self.pacer.rate(
+            events, active=self.highlight_animating or self.testing_controller)
+        return self.frame_rate
+
+    def step(self, events):
+        self.poll()
+        if self.category == 5 and time.monotonic() >= self.next_info:
+            self.info = service.system_info()
+            self.next_info = time.monotonic() + 3
+        self.joysticks = refresh_joysticks(self.joysticks, events)
+        for event in events:
+            if event.type == pygame.QUIT:
+                if self.future:
+                    self.notify("Please wait for the current operation")
+                else:
+                    self.running = False
+            elif self.osk and event.type == pygame.TEXTINPUT:
+                self.osk.text(event.text)
+                self.sounds.play("minor_select")
+            else:
+                action = self.event_action(event)
+                if action:
+                    self.action(action)
+
+    def close(self):
+        if self.osk:
+            pygame.key.stop_text_input()
+        self.worker.shutdown(wait=False, cancel_futures=True)
+
     def run(self):
         try:
             while self.running:
-                self.poll()
-                if self.category == 5 and time.monotonic() >= self.next_info:
-                    self.info = service.system_info()
-                    self.next_info = time.monotonic() + 3
                 events = pygame.event.get()
-                if self.settings is not None:
-                    self.pacer.settings = self.settings
-                    self.warp_presenter.fps = self.settings["launcher_fps"]
-                self.frame_rate = self.pacer.rate(
-                    events, active=self.highlight_animating or self.testing_controller)
-                self.clock.tick(self.frame_rate)
-                self.joysticks = refresh_joysticks(self.joysticks, events)
-                for event in events:
-                    if event.type == pygame.QUIT:
-                        if self.future:
-                            self.notify("Please wait for the current operation")
-                        else:
-                            self.running = False
-                    elif self.osk and event.type == pygame.TEXTINPUT:
-                        self.osk.text(event.text)
-                        self.sounds.play("minor_select")
-                    else:
-                        action = self.event_action(event)
-                        if action:
-                            self.action(action)
+                self.clock.tick(self.rate(events))
+                self.step(events)
                 self.draw()
         finally:
-            self.worker.shutdown(wait=False, cancel_futures=True)
+            self.close()
             self.sounds.exit()
             pygame.quit()
         return self.exit_code
+
+
+def create_view(screen, sounds):
+    return SettingsApp(screen, sounds)
 
 
 if __name__ == "__main__":

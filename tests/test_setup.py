@@ -241,7 +241,7 @@ configure_boot_splash "$HOME/boot" "$HOME/etc"
         with tempfile.TemporaryDirectory() as directory:
             script = r'''
 source "$1"
-systemctl() { [[ "$*" == "is-enabled --quiet cups.service" ]]; }
+systemctl() { [[ "$*" == "is-enabled --quiet cups.service" || "$*" == "is-enabled --quiet apt-daily.timer" ]]; }
 sudo() { printf '%s\n' "$*" >> "$HOME/commands"; }
 configure_boot_optimization
 configure_boot_optimization
@@ -251,8 +251,31 @@ restore_boot_services
                                     env=dict(os.environ, HOME=directory), capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             commands = (Path(directory) / "commands").read_text().splitlines()
-            self.assertEqual(commands, ["systemctl disable cups.service", "systemctl enable cups.service"])
+            self.assertEqual(commands, ["systemctl disable cups.service",
+                                        "systemctl disable --now apt-daily.timer",
+                                        "systemctl enable cups.service",
+                                        "systemctl enable --now apt-daily.timer"])
             self.assertFalse((Path(directory) / ".config/slabzero/boot-services-disabled").exists())
+
+    def test_direct_drm_session_runs_the_stream_between_sway_sessions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # The first Sway run asks for a stream; the second one is the return.
+            (root / "sway").write_text(
+                '#!/bin/sh\necho "sway $SLABZERO_DRM_SESSION" >> "$LOG"\n'
+                '[ -e "$XDG_RUNTIME_DIR/again" ] && exit 0\n'
+                'touch "$XDG_RUNTIME_DIR/again" "$XDG_RUNTIME_DIR/slabzero-direct-stream"\n')
+            (root / "python3").write_text('#!/bin/sh\necho "stream $2" >> "$LOG"\nexit 3\n')
+            for name in ("sway", "python3"):
+                (root / name).chmod(0o755)
+            log = root / "log"
+            env = dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"],
+                       XDG_RUNTIME_DIR=directory, LOG=str(log))
+            result = subprocess.run(["bash", str(ROOT / "scripts/session.sh")], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(log.read_text().splitlines(), ["sway 1", "stream --direct", "sway 1"])
+            self.assertEqual((root / "slabzero-direct-status").read_text(), "3\n")
 
     def test_zram_respects_armbian_and_other_managers(self):
         script = r'''
@@ -482,17 +505,18 @@ assert checked
             moonlight = Path(directory) / "moonlight"
             moonlight.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
             moonlight.chmod(0o755)
-            env = dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"])
+            env = dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"], HOME=directory)
             result = subprocess.run(manifest["exec"].split(), cwd=ROOT / "content/Games/moonlight",
                                     env=env, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
+            log = (Path(directory) / ".cache/slabzero/moonlight.log").read_text()
+        self.assertEqual(result.returncode, 0, result.stderr + log)
         from helpers.settings_store import load_settings
         config = load_settings()["moonlight"]
         expected = ["stream", "-platform", "sdl", "-bitrate", str(config["bitrate"] * 1000),
-                    "-fps", str(config["fps"]), "-codec", config["codec"]]
+                    "-fps", str(config["fps"]), "-codec", config["codec"], "-app", config["app"]]
         if config["host"]:
             expected.append(config["host"])
-        self.assertEqual(result.stdout.splitlines(), expected)
+        self.assertEqual([line for line in log.splitlines() if not line.startswith("$ ")], expected)
 
     def test_pokemmo_entry_uses_configured_client_and_reports_missing_client(self):
         manifest = json.loads((ROOT / "content/Games/pokemmo/app.json").read_text())

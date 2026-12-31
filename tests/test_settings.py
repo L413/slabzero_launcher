@@ -284,10 +284,15 @@ class SettingsServicesTests(unittest.TestCase):
             data["moonlight"] = {"host": "192.168.0.5", "bitrate": 25, "fps": 30, "codec": "h264"}
             save_settings(data, path)
             with patch.object(moonlight, "load_settings", return_value=load_settings(path)), \
+                 patch.object(moonlight, "redirect_output"), \
+                 patch.object(moonlight.shutil, "which", return_value="/usr/bin/moonlight"), \
                  patch.object(moonlight.os, "execvp") as execute:
                 moonlight.main()
-            self.assertEqual(execute.call_args.args[1], ["moonlight", "stream", "-platform", "sdl",
-                             "-bitrate", "25000", "-fps", "30", "-codec", "h264", "192.168.0.5"])
+                self.assertEqual(execute.call_args.args[1], ["moonlight", "stream", "-platform", "sdl",
+                                 "-bitrate", "25000", "-fps", "30", "-codec", "h264",
+                                 "-app", "Desktop", "192.168.0.5"])
+                moonlight.main(["--direct"])
+                self.assertEqual(execute.call_args.args[1][2:4], ["-platform", "rk"])
             data["moonlight"]["host"] = "-help"
             with self.assertRaises(ValueError):
                 save_settings(data, path)
@@ -1504,7 +1509,6 @@ import os
 import pygame
 import runpy
 import sys
-import types
 root = sys.argv[1]
 original_get = pygame.event.get
 state = {"selected": False, "launched": False, "closed": False}
@@ -1522,15 +1526,18 @@ def events():
                     g["item_indices"][i] = j
                     g["library_state"] = None
                     g["record_app_launch"] = lambda *args: None
-                    def launch(command, **kwargs):
-                        assert "settings_app.py" in command
-                        state["launched"] = True
-                        return types.SimpleNamespace(returncode=0)
+                    def launch(*args, **kwargs):
+                        raise AssertionError("Settings must not start a second process")
                     g["subprocess"].run = launch
                     state["selected"] = True
                     result.append(pygame.event.Event(pygame.JOYBUTTONDOWN, button=0))
                     return result
-    if state["launched"] and g.get("input_lockout_until", 0) and pygame.time.get_ticks() >= g["input_lockout_until"]:
+    if not state["launched"] and g.get("active_view") is not None:
+        assert g["active_view"].screen is g["screen"]
+        state["launched"] = True
+        result.append(pygame.event.Event(pygame.JOYBUTTONDOWN, button=1))
+    elif (state["launched"] and g["active_view"] is None
+            and pygame.time.get_ticks() >= g["input_lockout_until"]):
         state["closed"] = True
         result.append(pygame.event.Event(pygame.QUIT))
     return result

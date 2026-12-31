@@ -523,7 +523,7 @@ else:
 sys.path.insert(0, sys.argv[1])
 from helpers import compositor
 compositor.sync_game_audio = lambda sessions, audible: None
-state = {"step": 0, "launched": False, "resumes": 0, "unpauses": 0, "warps": [], "black": False,
+state = {"step": 0, "launched": False, "resumes": 0, "unpauses": 0, "warps": [], "dark": False,
          "hud_ready": False, "lockout_frames": 0, "held": False, "moves": 0}
 class Channel:
     busy = True
@@ -560,19 +560,22 @@ def events(*args, **kwargs):
     if state["step"] == 0 and g["icon_hitboxes"]:
         g["resume_sfx"] = Resume()
         g["move_sfx"] = Move()
-        original_warp = g["play_warp"]
+        original_launch = g["play_launch_transition"]
+        original_fade = g["fade_home"]
         original_record = g["record_app_launch"]
         original_hud = g["update_hud_stats"]
         original_aero_draw = g["aero"].draw
-        def warp(screen, entering, **kwargs):
-            state["warps"].append("in" if entering else "out")
-            if entering:
-                assert state["black"] and state["hud_ready"] and state["resumes"] == state["unpauses"] == 1
-                assert any(screen.get_at((x, 240))[:3] != (0, 0, 0) for x in (100, 266, 400))
-            return original_warp(screen, entering, **kwargs)
+        def launch_card(*args):
+            state["warps"].append("out")
+            original_launch(*args)
+        def fade_home():
+            state["warps"].append("in")
+            assert state["dark"] and state["hud_ready"] and state["resumes"] == state["unpauses"] == 1
+            assert any(g["screen"].get_at((x, 240))[:3] != (6, 50, 53) for x in (100, 266, 400))
+            original_fade()
         def hud():
             if state["launched"]:
-                assert g["screen"].get_at((400, 240))[:3] == (0, 0, 0)
+                assert g["screen"].get_at((400, 240))[:3] == (6, 50, 53)
                 state["hud_ready"] = True
             return original_hud()
         def aero_draw(*args, **kwargs):
@@ -584,11 +587,12 @@ def events(*args, **kwargs):
                 state["lockout_frames"] += 1
             return result
         def record(*args):
-            assert g["screen"].get_at((400, 240))[:3] == (0, 0, 0)
+            assert g["screen"].get_at((400, 240))[:3] == (6, 50, 53)
             assert state["resumes"] == 0
-            state["black"] = True
+            state["dark"] = True
             return original_record(*args)
-        g["play_warp"] = warp
+        g["play_launch_transition"] = launch_card
+        g["fade_home"] = fade_home
         g["record_app_launch"] = record
         g["update_hud_stats"] = hud
         g["aero"].draw = aero_draw
@@ -665,14 +669,14 @@ def events(*args, **kwargs):
         g["compositor_update_audio"] = lambda **kwargs: None
         g["record_app_launch"] = lambda *args: None
         g["rescan_categories"] = lambda: None
-        g["play_warp"] = lambda screen, entering: state["warps"].append(entering)
+        g["fade_home"] = lambda: state["warps"].append(True)
         session = SimpleNamespace(process=SimpleNamespace(poll=lambda: 0),
                                   item={"dir": sys.argv[1], "name": "Game"}, elapsed=lambda: 1)
         g["compositor_games"] = {"game": session}
         g["compositor_active"], g["compositor_view"] = "game", "game"
         g["compositor_poll_games"]()
         assert g["compositor_view"] == "home" and g["bgm_paused"] and g["home_warp_pending"]
-        assert g["screen"].get_at((400, 240))[:3] == (0, 0, 0)
+        assert g["screen"].get_at((400, 240))[:3] == (6, 50, 53)
         g["present_home_frame"]()
         assert g["compositor_view"] == "home" and not g["bgm_paused"]
         assert channel.busy and state["unpaused"] == 1 and state["warps"] == [True]

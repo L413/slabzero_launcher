@@ -11,7 +11,7 @@ import tempfile
 import time
 from helpers import music
 from helpers.compositor import sway_tree
-from helpers.launcher_control import CLOSE_LAUNCHER_EXIT
+from helpers.launcher_control import CLOSE_LAUNCHER_EXIT, DIRECT_STREAM_EXIT
 from helpers.settings_store import load_settings
 
 
@@ -84,7 +84,7 @@ def run_launcher():
         except (OSError, ValueError) as error:
             print(f"Cannot read relaunch setting: {error}", file=sys.stderr)
             relaunch_on_close = False
-        if result.returncode == 0 and not relaunch_on_close:
+        if result.returncode == DIRECT_STREAM_EXIT or (result.returncode == 0 and not relaunch_on_close):
             break
         if time.monotonic() - started >= 60:
             delay = 1
@@ -142,6 +142,7 @@ def main():
     config = f"""\
 {"xwayland disable" if is_wsl else "xwayland enable"}
 output * resolution {resolution}
+output * bg #063235 solid_color
 {scale}\
 default_border none
 default_floating_border none

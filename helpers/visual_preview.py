@@ -6,11 +6,15 @@ import sys
 
 import pygame
 
+from helpers.memory import is_low_ram
+
 
 HOLD_SEC = 2.5
 FADE_SEC = 0.6
 START_DELAY_SEC = 5.0
 MAX_CACHED_SURFACES = 24
+# Previous, current and next: enough for a crossfade on a 1 GB board.
+LOW_RAM_CACHED_SURFACES = 3
 MAX_IMAGE_BYTES = 16 * 1024 * 1024
 MAX_IMAGE_PIXELS = 16 * 1024 * 1024
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
@@ -54,6 +58,7 @@ class VisualPreview:
         if not math.isfinite(hold_sec) or hold_sec <= 0 or not math.isfinite(fade_sec) or fade_sec <= 0:
             raise ValueError("Preview hold_sec and fade_sec must be positive finite numbers")
         self.size = (size, size) if isinstance(size, int) else size
+        self.max_surfaces = LOW_RAM_CACHED_SURFACES if is_low_ram() else MAX_CACHED_SURFACES
         self.hold_ms = hold_sec * 1000
         self.fade_ms = fade_sec * 1000
         self.worker = ThreadPoolExecutor(max_workers=1)
@@ -113,7 +118,7 @@ class VisualPreview:
                     self.paths = result
                 else:
                     self.cache[path] = pygame.image.frombytes(result, self.size, "RGB").convert(32)
-                    if len(self.cache) > MAX_CACHED_SURFACES:
+                    if len(self.cache) > self.max_surfaces:
                         self.cache.popitem(last=False)
             except (OSError, ValueError, RuntimeError, pygame.error) as error:
                 print(f"Preview unavailable: {path or directory}: {error}", file=sys.stderr)
@@ -182,7 +187,11 @@ class VisualPreview:
         return ((self.initial_fade_start is not None and now < self.started_at) or
                 (self.fade_start is not None and now < self.fade_start + self.fade_ms))
 
-    def close(self):
+    def clear(self):
+        """Drop every surface; the next update() loads them again."""
         self.reset()
         self.focus = None
+
+    def close(self):
+        self.clear()
         self.worker.shutdown(wait=False, cancel_futures=True)

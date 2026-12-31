@@ -2,6 +2,7 @@
   "name": "File Manager",
   "icon": "icon.png",
   "exec": "python run.py",
+  "view": "run.py",
   "author": "System Utility",
   "order": 3
 }

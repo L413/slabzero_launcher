@@ -29,10 +29,10 @@ menu_sounds.MenuSounds = Sounds
 original_events = pygame.event.get
 def events(*args, **kwargs):
     result = original_events(*args, **kwargs)
-    frame = inspect.currentframe().f_back
-    if "gallery" not in frame.f_locals:
+    view = inspect.currentframe().f_back.f_locals.get("view")
+    if view is None:
         return result
-    gallery = frame.f_locals["gallery"]
+    gallery = view.gallery
     state["frames"] += 1
     if state["frames"] > 150:
         raise RuntimeError(f"Gallery stalled at step {state['step']}")
@@ -85,9 +85,9 @@ sys.path.insert(0, sys.argv[1])
 original_events = pygame.event.get
 def events(*args, **kwargs):
     result = original_events(*args, **kwargs)
-    frame = inspect.currentframe().f_back
-    if "gallery" in frame.f_locals:
-        gallery = frame.f_locals["gallery"]
+    view = inspect.currentframe().f_back.f_locals.get("view")
+    if view is not None:
+        gallery = view.gallery
         assert not gallery.files and not gallery.error
         result.append(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE))
     return result
@@ -109,10 +109,10 @@ state = {"step": 0}
 original_events = pygame.event.get
 def events(*args, **kwargs):
     result = original_events(*args, **kwargs)
-    frame = inspect.currentframe().f_back
-    if "gallery" not in frame.f_locals:
+    view = inspect.currentframe().f_back.f_locals.get("view")
+    if view is None:
         return result
-    gallery = frame.f_locals["gallery"]
+    gallery = view.gallery
     screenshots = Path(sys.argv[1], "screenshots")
     if state["step"] == 0:
         assert len(gallery.files) == 2 and not gallery.confirm_delete
@@ -160,6 +160,7 @@ from helpers import compositor
 compositor.sync_game_audio = lambda sessions, audible: None
 state = {"step": 0, "frames": 0, "launched": False, "game_still_running": False}
 class Game:
+    closing = False
     class Process:
         def poll(self): return None
     process = Process()
@@ -178,18 +179,23 @@ def events(*args, **kwargs):
     if state["step"] == 0 and g["icon_hitboxes"]:
         g["compositor_games"]["background"] = Game()
         def launch(item):
-            state["launched"] = item["name"] == "Gallery"
-            state["game_still_running"] = "background" in g["compositor_games"]
+            raise AssertionError("Gallery must open inside the launcher")
         g["compositor_launch"] = launch
         result.append(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(266, 240)))
         state["step"] = 1
     elif state["step"] == 1 and g["modal_view"] == "menu":
         result.append(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(400, 202)))
         state["step"] = 2
-    elif state["step"] == 2 and state["launched"]:
+    elif state["step"] == 2 and g["active_view"] is not None:
+        state["launched"] = g["active_view_item"]["name"] == "Gallery"
+        state["game_still_running"] = "background" in g["compositor_games"]
         g["compositor_games"].clear()
         result.append(pygame.event.Event(pygame.QUIT))
         state["step"] = 3
+    elif (state["step"] == 3 and g["active_view"] is None
+            and pygame.time.get_ticks() >= g["input_lockout_until"]):
+        result.append(pygame.event.Event(pygame.QUIT))
+        state["step"] = 4
     return result
 pygame.event.get = events
 try:

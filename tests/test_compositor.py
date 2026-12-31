@@ -15,17 +15,40 @@ from unittest.mock import Mock, patch
 
 from compositor_launcher import launcher_pid, main, run_launcher, start_wsl_centering
 from helpers.compositor import (
-    GameSession, game_arguments, get_volume, set_volume, should_start_compositor, sway_command,
+    GameSession, WindowWatcher, game_arguments, get_volume, set_volume, should_start_compositor, sway_command,
     sync_game_audio, window_for_pid, window_for_process_group, window_is_visible, workspace_for_window,
 )
 from helpers import controller_seat
 
 
 class CompositorTests(unittest.TestCase):
-    def test_device_sway_background_is_black(self):
+    def test_device_sway_background_is_dark_theme(self):
         config = (Path(__file__).resolve().parents[1] / "config/sway/config").read_text()
-        self.assertIn("output * bg #000000 solid_color", config)
+        self.assertIn("output * bg #063235 solid_color", config)
         self.assertNotIn("splash.png", config)
+
+    def test_window_watcher_reports_only_new_windows_in_the_games_process_group(self):
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(read_fd, False)
+        process = Mock(stdout=os.fdopen(read_fd, "rb", buffering=0))
+        with patch("helpers.compositor.subprocess.Popen", return_value=process):
+            watcher = WindowWatcher()
+
+        def event(change, pid):
+            return json.dumps({"change": change, "container": {"id": pid, "pid": pid}}).encode() + b"\n"
+
+        try:
+            with patch("helpers.compositor.os.getpgid", side_effect=lambda pid: pid // 10):
+                os.write(write_fd, event("focus", 420) + event("new", 990))
+                self.assertIsNone(watcher.new_window(42))
+                line = event("new", 421)
+                os.write(write_fd, line[:10])
+                self.assertIsNone(watcher.new_window(42))
+                os.write(write_fd, line[10:])
+                self.assertEqual(watcher.new_window(42), 421)
+        finally:
+            watcher.close()
+            os.close(write_fd)
 
     @unittest.skipUnless(shutil.which("sway"), "Sway is unavailable")
     def test_real_sway_monitor_and_game_cursor_requests_without_pointer_capability(self):

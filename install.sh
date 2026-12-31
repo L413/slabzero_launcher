@@ -102,12 +102,21 @@ configure_zram() {
         fi
         config="$defaults/armbian-zram-config"
         service=armbian-zram-config.service
+        local algorithm="" algorithms=/sys/block/zram0/comp_algorithm
         if [[ -f "$config" ]]; then
-            awk '!/^[[:space:]]*(export[[:space:]]+)?(ENABLED|SWAP|ZRAM_PERCENTAGE)[[:space:]]*=/' "$config" > "$WORK_DIR/zram-config"
+            # Keep a fast algorithm the owner chose; replace lzo and friends.
+            algorithm="$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?SWAP_ALGORITHM[[:space:]]*=[[:space:]]*["'\'']?(lz4|zstd)["'\'']?[[:space:]]*(#.*)?$/\2/p' "$config" | tail -n 1)"
+            awk '!/^[[:space:]]*(export[[:space:]]+)?(ENABLED|SWAP|ZRAM_PERCENTAGE|SWAP_ALGORITHM)[[:space:]]*=/' "$config" > "$WORK_DIR/zram-config"
         else
             : > "$WORK_DIR/zram-config"
         fi
-        printf 'ENABLED=true\nSWAP=true\nZRAM_PERCENTAGE=50\n' >> "$WORK_DIR/zram-config"
+        if [[ -z "$algorithm" ]]; then
+            algorithm=zstd
+            if [[ -r "$algorithms" ]] && ! grep -qw zstd "$algorithms" && grep -qw lz4 "$algorithms"; then
+                algorithm=lz4
+            fi
+        fi
+        printf 'ENABLED=true\nSWAP=true\nZRAM_PERCENTAGE=50\nSWAP_ALGORITHM=%s\n' "$algorithm" >> "$WORK_DIR/zram-config"
     else
         if ! unit_in_use zramswap.service; then
             if ! active_swap="$(swapon --noheadings --raw --output NAME)"; then
@@ -139,6 +148,30 @@ configure_zram() {
     echo "Zram settings will take effect after reboot; existing swap was not restarted."
 }
 
+install_drop_in() {
+    local source="$1" target="$2"
+    cmp -s "$source" "$target" && return 1
+    sudo install -d "$(dirname "$target")"
+    sudo install -m 644 "$source" "$target"
+}
+
+configure_memory_tuning() {
+    local etc="${1:-/etc}"
+    status "Tuning memory use"
+    # Push idle pages into compressed zram early, but keep file metadata cached longer.
+    printf 'vm.swappiness=100\nvm.vfs_cache_pressure=50\n' > "$WORK_DIR/99-slabzero-ram.conf"
+    if install_drop_in "$WORK_DIR/99-slabzero-ram.conf" "$etc/sysctl.d/99-slabzero-ram.conf"; then
+        sudo sysctl -q -p "$etc/sysctl.d/99-slabzero-ram.conf" ||
+            echo "Memory settings will apply after reboot." >&2
+    fi
+    # Caps the journal held in RAM (/run/log/journal).
+    printf '[Journal]\nRuntimeMaxUse=16M\n' > "$WORK_DIR/journald-slabzero.conf"
+    if install_drop_in "$WORK_DIR/journald-slabzero.conf" "$etc/systemd/journald.conf.d/slabzero.conf"; then
+        sudo systemctl try-restart systemd-journald.service ||
+            echo "The journal limit will apply after reboot." >&2
+    fi
+}
+
 configure_user_session() {
     status "Configuring Sway for $USER_NAME"
     mkdir -p "$HOME/.config/sway" "$HOME/.local/bin"
@@ -149,6 +182,10 @@ configure_user_session() {
     if [[ "$(readlink -- "$HOME/.local/bin/slabzero-compositor" || true)" != "$ROOT/scripts/compositor.sh" ]]; then
         backup_file "$HOME/.local/bin/slabzero-compositor"
         ln -sfnT -- "$ROOT/scripts/compositor.sh" "$HOME/.local/bin/slabzero-compositor"
+    fi
+    if [[ "$(readlink -- "$HOME/.local/bin/slabzero-session" || true)" != "$ROOT/scripts/session.sh" ]]; then
+        backup_file "$HOME/.local/bin/slabzero-session"
+        ln -sfnT -- "$ROOT/scripts/session.sh" "$HOME/.local/bin/slabzero-session"
     fi
     if [[ ! -e "$HOME/.bash_profile" ]]; then
         printf '%s\n' '[ ! -r "$HOME/.profile" ] || . "$HOME/.profile"' > "$HOME/.bash_profile"
@@ -167,7 +204,7 @@ print("true" if settings.get("auto_start_launcher", True) else "false")
 PY
 )"
     # Sway's output goes to the journal (journalctl -t slabzero-sway), not the screen.
-    local launch='    exec systemd-cat -t slabzero-sway sway'
+    local launch='        exec systemd-cat -t slabzero-sway "$HOME/.local/bin/slabzero-session"'
     if [[ "$auto_start" == true ]] && ! grep -Fxq "$launch" "$HOME/.bash_profile" 2>/dev/null; then
         if grep -Fxq '# END SLABZERO SWAY AUTOSTART' "$HOME/.bash_profile" 2>/dev/null; then
             sed -i \
@@ -178,7 +215,10 @@ PY
 
 # BEGIN SLABZERO SWAY AUTOSTART
 if [ -z "\${WAYLAND_DISPLAY:-}" ] && [ "\$(tty)" = "/dev/tty1" ]; then
+    if [ -x "\$HOME/.local/bin/slabzero-session" ]; then
 $launch
+    fi
+    exec systemd-cat -t slabzero-sway sway
 fi
 # END SLABZERO SWAY AUTOSTART
 PROFILE
@@ -339,16 +379,17 @@ PY
 configure_boot_optimization() {
     local state="$HOME/.config/slabzero/boot-services-disabled" service
     mkdir -p "$(dirname "$state")"
-    if [[ -e "$state" ]]; then
-        echo "Boot optimization already recorded in $state; restore it first."
-        return
-    fi
-    : > "$state"
+    touch "$state"
     chmod 600 "$state"
-    for service in cups.service ModemManager.service; do
-        if systemctl is-enabled --quiet "$service" 2>/dev/null; then
+    # The apt timers stop background package updates from running mid-game.
+    for service in cups.service ModemManager.service apt-daily.timer apt-daily-upgrade.timer; do
+        if ! grep -Fxq "$service" "$state" && systemctl is-enabled --quiet "$service" 2>/dev/null; then
             printf '%s\n' "$service" >> "$state"
-            sudo systemctl disable "$service"
+            if [[ "$service" == *.timer ]]; then
+                sudo systemctl disable --now "$service"
+            else
+                sudo systemctl disable "$service"
+            fi
         fi
     done
     echo "Disabled recorded services for future boots; restore with install.sh --restore-boot-services."
@@ -363,6 +404,7 @@ restore_boot_services() {
     while IFS= read -r service; do
         case "$service" in
             cups.service|ModemManager.service) sudo systemctl enable "$service" ;;
+            apt-daily.timer|apt-daily-upgrade.timer) sudo systemctl enable --now "$service" ;;
             *) echo "Unexpected service in $state: $service" >&2; return 1 ;;
         esac
     done < "$state"
@@ -393,6 +435,7 @@ install_system() {
     install_music
     install_moonlight
     configure_zram
+    configure_memory_tuning
 }
 
 main() {

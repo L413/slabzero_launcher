@@ -5,13 +5,12 @@ import sys
 import pygame
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from helpers import views
 from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header
 from helpers.controller_support import button_for_event, refresh_joysticks
-from helpers.menu_sounds import MenuSounds
-from helpers.frame_pacing import MenuFramePacer
-from helpers.render_cache import CachedFont, filled_surface
-from helpers.warp_transition import WarpPresenter
+from helpers.render_cache import filled_surface
 
 
 SCREENSHOTS = ROOT / "screenshots"
@@ -199,36 +198,26 @@ def draw_gallery(screen, gallery, aero, title_font, font, small_font):
         screen.blit(no, no.get_rect(center=DELETE_CANCEL_RECT.center))
 
 
-def main():
-    pygame.init()
-    pygame.joystick.init()
-    pygame.font.init()
-    sounds = MenuSounds()
-    screen = pygame.display.set_mode((WIDTH, HEIGHT))
-    pygame.mouse.set_visible(False)
-    warp_presenter = WarpPresenter(screen)
-    pygame.display.set_caption("Slab Zero - Gallery")
-    clock = pygame.time.Clock()
-    pacer = MenuFramePacer()
-    warp_presenter.fps = pacer.settings["launcher_fps"]
-    title_font = CachedFont(pygame.font.Font(None, 30))
-    font = CachedFont(pygame.font.Font(None, 22))
-    small_font = CachedFont(pygame.font.Font(None, 18))
-    aero = AeroBackground()
-    gallery = Gallery(SCREENSHOTS)
-    joysticks = refresh_joysticks([])
-    held_axes = set()
-    running = True
-    while running:
-        events = pygame.event.get()
-        clock.tick(pacer.rate(events))
-        joysticks = refresh_joysticks(joysticks, events)
+class GalleryView(views.View):
+    def __init__(self, screen, sounds):
+        super().__init__(screen, sounds)
+        self.title_font, self.font, self.small_font = views.font(30), views.font(22), views.font(18)
+        self.aero = AeroBackground()
+        self.gallery = Gallery(SCREENSHOTS)
+        self.held_axes = set()
+
+    def draw(self):
+        draw_gallery(self.screen, self.gallery, self.aero, self.title_font, self.font, self.small_font)
+
+    def step(self, events):
+        gallery, sounds, held_axes = self.gallery, self.sounds, self.held_axes
+        self.joysticks = refresh_joysticks(self.joysticks, events)
         for event in events:
             previous_selection = gallery.selected
             was_confirming_delete = gallery.confirm_delete
             action = None
             if event.type == pygame.QUIT:
-                running = False
+                self.running = False
             elif event.type == pygame.KEYDOWN:
                 action = {
                     pygame.K_LEFT: "left", pygame.K_RIGHT: "right",
@@ -240,7 +229,7 @@ def main():
             elif event.type == pygame.JOYBUTTONDOWN:
                 action = {
                     0: "select", 1: "back", 2: "delete", 3: "refresh",
-                }.get(button_for_event(event, joysticks))
+                }.get(button_for_event(event, self.joysticks))
             elif event.type == pygame.JOYHATMOTION:
                 if event.value[0]:
                     action = "right" if event.value[0] > 0 else "left"
@@ -293,18 +282,18 @@ def main():
                     gallery.fullscreen = False
                     sounds.play("back")
                 else:
-                    running = False
+                    self.running = False
             elif action == "refresh":
                 gallery.refresh()
                 sounds.play("minor_select")
             if (not was_confirming_delete and action != "refresh"
                     and gallery.selected != previous_selection):
                 sounds.play("move")
-        draw_gallery(screen, gallery, aero, title_font, font, small_font)
-        warp_presenter.present(screen)
-    sounds.exit()
-    pygame.quit()
+
+
+def create_view(screen, sounds):
+    return GalleryView(screen, sounds)
 
 
 if __name__ == "__main__":
-    main()
+    views.run_standalone(create_view, "Slab Zero - Gallery")

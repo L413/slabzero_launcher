@@ -2,6 +2,7 @@
   "name": "Gallery",
   "icon": "icon.png",
   "exec": "python app.py",
+  "view": "app.py",
   "author": "System Utility",
   "order": 4
 }

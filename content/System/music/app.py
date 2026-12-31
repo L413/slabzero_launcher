@@ -7,15 +7,12 @@ import time
 import pygame
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from helpers import music, youtube_music
+sys.path[:0] = [path for path in (str(ROOT), str(ROOT / "src")) if path not in sys.path]
+from helpers import music, views, youtube_music
 from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header
 from helpers.controller_support import button_for_event, refresh_joysticks
-from helpers.frame_pacing import MenuFramePacer
-from helpers.menu_sounds import MenuSounds, keyboard_sound
-from helpers.render_cache import CachedFont
+from helpers.menu_sounds import keyboard_sound
 from helpers.theme import color as theme_color
-from helpers.warp_transition import WarpPresenter
 from osk import OnScreenKeyboard
 
 
@@ -293,51 +290,49 @@ class MusicApp:
             self.keyboard.draw(screen, font, small)
 
 
-def main():
-    pygame.init()
-    pygame.joystick.init()
-    sounds = MenuSounds()
-    screen = pygame.display.set_mode((WIDTH, HEIGHT))
-    pygame.mouse.set_visible(False)
-    warp_presenter = WarpPresenter(screen)
-    pygame.display.set_caption("Slab Zero - Music")
-    clock = pygame.time.Clock()
-    pacer = MenuFramePacer()
-    warp_presenter.fps = pacer.settings["launcher_fps"]
-    title_font = CachedFont(pygame.font.Font(None, 30))
-    font = CachedFont(pygame.font.Font(None, 22))
-    small_font = CachedFont(pygame.font.Font(None, 18))
-    aero = AeroBackground()
-    app = MusicApp()
-    joysticks = refresh_joysticks([])
-    held_axes = set()
-    keys = {pygame.K_LEFT: "left", pygame.K_RIGHT: "right", pygame.K_UP: "up", pygame.K_DOWN: "down",
-            pygame.K_RETURN: "select", pygame.K_ESCAPE: "back"}
-    shortcuts = {pygame.K_x: "search", pygame.K_SPACE: "play", pygame.K_LEFTBRACKET: "previous",
-                 pygame.K_RIGHTBRACKET: "next", pygame.K_MINUS: "quieter", pygame.K_EQUALS: "louder"}
-    buttons = {0: "select", 1: "back", 2: "search", 3: "play", 4: "previous", 5: "next",
-               8: "up", 9: "down", 10: "left", 11: "right"}
-    while app.running:
-        events = pygame.event.get()
-        clock.tick(pacer.rate(events, app.job is not None))
-        joysticks = refresh_joysticks(joysticks, events)
+KEYS = {pygame.K_LEFT: "left", pygame.K_RIGHT: "right", pygame.K_UP: "up", pygame.K_DOWN: "down",
+        pygame.K_RETURN: "select", pygame.K_ESCAPE: "back"}
+SHORTCUTS = {pygame.K_x: "search", pygame.K_SPACE: "play", pygame.K_LEFTBRACKET: "previous",
+             pygame.K_RIGHTBRACKET: "next", pygame.K_MINUS: "quieter", pygame.K_EQUALS: "louder"}
+BUTTONS = {0: "select", 1: "back", 2: "search", 3: "play", 4: "previous", 5: "next",
+           8: "up", 9: "down", 10: "left", 11: "right"}
+
+
+class MusicView(views.View):
+    def __init__(self, screen, sounds):
+        super().__init__(screen, sounds)
+        self.title_font, self.font, self.small_font = views.font(30), views.font(22), views.font(18)
+        self.aero = AeroBackground()
+        self.app = MusicApp()
+        self.held_axes = set()
+
+    @property
+    def running(self):
+        return self.app.running
+
+    def rate(self, events):
+        return self.pacer.rate(events, self.app.job is not None)
+
+    def step(self, events):
+        app = self.app
+        self.joysticks = refresh_joysticks(self.joysticks, events)
         for event in events:
             action = None
             if event.type == pygame.QUIT:
                 app.running = False
             elif event.type == pygame.KEYDOWN:
                 if not app.keyboard:
-                    action = keys.get(event.key) or shortcuts.get(event.key)
+                    action = KEYS.get(event.key) or SHORTCUTS.get(event.key)
                 elif event.key == pygame.K_BACKSPACE:
                     app.keyboard.value = app.keyboard.value[:-1]
                 elif event.key == pygame.K_RETURN:
                     app.keyboard_result("done")
                 else:
-                    action = keys.get(event.key)
+                    action = KEYS.get(event.key)
             elif event.type == pygame.TEXTINPUT and app.keyboard:
                 app.keyboard.text(event.text)
             elif event.type == pygame.JOYBUTTONDOWN:
-                action = buttons.get(button_for_event(event, joysticks))
+                action = BUTTONS.get(button_for_event(event, self.joysticks))
             elif event.type == pygame.JOYHATMOTION:
                 if event.value[0]:
                     action = "right" if event.value[0] > 0 else "left"
@@ -345,29 +340,32 @@ def main():
                     action = "up" if event.value[1] > 0 else "down"
             elif event.type == pygame.JOYAXISMOTION and event.axis in (0, 1):
                 if abs(event.value) <= DEADZONE:
-                    held_axes.discard(event.axis)
-                elif event.axis not in held_axes:
+                    self.held_axes.discard(event.axis)
+                elif event.axis not in self.held_axes:
                     action = ("right" if event.value > 0 else "left") if event.axis == 0 else (
                         "down" if event.value > 0 else "up")
-                    held_axes.add(event.axis)
+                    self.held_axes.add(event.axis)
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and not app.keyboard:
                 app.click(event.pos)
             if not action:
                 continue
             if app.keyboard:
                 if action in ("up", "down", "left", "right", "select", "back"):
-                    sounds.play(keyboard_sound(app.keyboard, action))
+                    self.sounds.play(keyboard_sound(app.keyboard, action))
                     app.keyboard_result(app.keyboard.action(action))
                 continue
-            sounds.play("back" if action == "back" else "select" if action == "select" else "move")
+            self.sounds.play("back" if action == "back" else "select" if action == "select" else "move")
             app.action(action)
         app.finish_job()
         app.poll()
-        app.draw(screen, aero, title_font, font, small_font)
-        warp_presenter.present(screen)
-    sounds.exit()
-    pygame.quit()
+
+    def draw(self):
+        self.app.draw(self.screen, self.aero, self.title_font, self.font, self.small_font)
+
+
+def create_view(screen, sounds):
+    return MusicView(screen, sounds)
 
 
 if __name__ == "__main__":
-    main()
+    views.run_standalone(create_view, "Slab Zero - Music")

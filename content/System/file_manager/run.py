@@ -4,39 +4,22 @@ import sys
 import shutil
 import threading
 import pygame
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from helpers import views
 from helpers.controller_support import button_for_event, button_is_pressed, refresh_joysticks
 from helpers.aero_theme import AeroBackground, draw_glass_row, draw_header
 from helpers.storage_stats import content_sources, format_size as format_storage_size, scan_storage
-from helpers.menu_sounds import MenuSounds
-from helpers.frame_pacing import MenuFramePacer
-from helpers.render_cache import CachedFont, filled_surface
-from helpers.warp_transition import WarpPresenter
+from helpers.render_cache import filled_surface
 
 # ==============================================================================
 # INITIALIZATION & CONSTANTS
 # ==============================================================================
-pygame.init()
-pygame.joystick.init()
-pygame.font.init()
-sounds = MenuSounds()
-
 SCREEN_WIDTH = 800
 SCREEN_HEIGHT = 480
-screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
-pygame.mouse.set_visible(False)
-warp_presenter = WarpPresenter(screen)
-pygame.display.set_caption("Slab Zero - Protected File Manager")
-clock = pygame.time.Clock()
-pacer = MenuFramePacer()
-warp_presenter.fps = pacer.settings["launcher_fps"]
-
-joysticks = refresh_joysticks([])
-
-font_title = CachedFont(pygame.font.Font(None, 28))
-font_body = CachedFont(pygame.font.Font(None, 22))
-font_hints = CachedFont(pygame.font.Font(None, 18))
-aero = AeroBackground()
+# Set by FileManagerView; this module is executed afresh each time it is opened.
+screen = sounds = aero = font_title = font_body = font_hints = None
 
 COLOR_PANEL = (12, 61, 91)
 COLOR_BORDER = (106, 183, 205)
@@ -93,6 +76,8 @@ last_repeat_time = 0
 dir_press_start_time = 0
 active_held_dir = None
 STICK_DEADZONE = 0.55
+current_time = 0
+input_held = False
 
 # ==============================================================================
 # SAFETY VALIDATION & FILE HELPERS
@@ -190,8 +175,6 @@ def refresh_directory():
     selected_index = min(selected_index, max(0, len(entries) - 1))
     scroll_offset = max(0, min(scroll_offset, max(0, len(entries) - ITEMS_PER_PAGE)))
 
-refresh_directory()
-
 
 def scan_storage_background():
     try:
@@ -216,32 +199,34 @@ def start_storage_scan():
 
 
 # ==============================================================================
-# MAIN EVENT LOOP
+# INPUT & STATE
 # ==============================================================================
-running = True
-while running:
+def step_frame(manager, events):
+    global current_time, input_held, current_path, selected_index, scroll_offset, view
+    global storage_games, storage_errors, storage_free, storage_selected, storage_offset
+    global storage_scanning, confirm_delete_target, delete_hold_start, delete_requires_release
+    global blocked_reason, blocked_until, last_repeat_time, dir_press_start_time, active_held_dir
     current_time = pygame.time.get_ticks()
     action = None
 
-    events = pygame.event.get()
-    joysticks = refresh_joysticks(joysticks, events)
+    joysticks = manager.joysticks = refresh_joysticks(manager.joysticks, events)
     for event in events:
         if event.type == pygame.QUIT:
-            running = False
+            manager.running = False
 
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_RETURN: action = "A"
             elif event.key in (pygame.K_ESCAPE, pygame.K_BACKSPACE): action = "B"
             elif event.key == pygame.K_y: action = "STORAGE"
             elif event.key == pygame.K_r: action = "REFRESH"
-            elif event.key == pygame.K_q: running = False
+            elif event.key == pygame.K_q: manager.running = False
 
         elif event.type == pygame.JOYBUTTONDOWN:
             button = button_for_event(event, joysticks)
             if button == 0: action = "A"            # Confirm / Enter
             elif button == 1: action = "B"          # Back / Return
             elif button == 3: action = "STORAGE"
-            elif button in [6, 7]: running = False  # Start / Select to Exit
+            elif button in [6, 7]: manager.running = False  # Start / Select to Exit
         elif event.type == pygame.MOUSEWHEEL and view == "storage":
             if event.y > 0: action = "UP"
             elif event.y < 0: action = "DOWN"
@@ -290,8 +275,7 @@ while running:
                 break
     if not is_delete_held and view == "files":
         delete_requires_release = False
-    clock.tick(pacer.rate(events, active=bool(raw_dir or is_delete_held)))
-    current_time = pygame.time.get_ticks()
+    input_held = bool(raw_dir or is_delete_held)
 
     # ==========================================================================
     # ACTION HANDLING & STATE
@@ -387,7 +371,7 @@ while running:
 
         elif action == "B":
             if current_path == SANDBOX_ROOT:
-                running = False
+                manager.running = False
             else:
                 parent = os.path.dirname(current_path)
                 if parent.startswith(SANDBOX_ROOT):
@@ -402,12 +386,14 @@ while running:
         sounds.play("move")
     elif action in ("A", "STORAGE", "REFRESH"):
         sounds.play("minor_select")
-    elif action == "B" and running:
+    elif action == "B" and manager.running:
         sounds.play("back")
 
-    # ==========================================================================
-    # RENDERING
-    # ==========================================================================
+
+# ==============================================================================
+# RENDERING
+# ==============================================================================
+def draw_frame():
     aero.draw(screen)
 
     if view == "storage":
@@ -434,8 +420,7 @@ while running:
             screen.blit(font_hints.render(message, True, (255, 222, 200)), (30, 420))
         screen.blit(font_hints.render("Read-only: includes game files and saves. * = incomplete size.",
                                       True, COLOR_MUTED), (30, 450))
-        warp_presenter.present(screen)
-        continue
+        return
 
     # Top Header Panel
     pygame.draw.rect(screen, COLOR_PANEL, (0, 0, SCREEN_WIDTH, 48))
@@ -548,8 +533,29 @@ while running:
 
         screen.blit(warn_t3, (modal_x + modal_w // 2 - warn_t3.get_width() // 2, modal_y + 128))
 
-    warp_presenter.present(screen)
 
-sounds.exit()
-pygame.quit()
-sys.exit(0)
+class FileManagerView(views.View):
+    def __init__(self, target, menu_sounds):
+        super().__init__(target, menu_sounds)
+        global screen, sounds, aero, font_title, font_body, font_hints
+        screen, sounds, aero = target, menu_sounds, AeroBackground()
+        font_title, font_body, font_hints = views.font(28), views.font(22), views.font(18)
+        refresh_directory()
+
+    def rate(self, events):
+        return self.pacer.rate(events, active=input_held)
+
+    def step(self, events):
+        step_frame(self, events)
+
+    def draw(self):
+        draw_frame()
+
+
+def create_view(target, menu_sounds):
+    return FileManagerView(target, menu_sounds)
+
+
+if __name__ == "__main__":
+    # run_path does not register this module, so the view shares these globals.
+    sys.exit(views.run_standalone(create_view, "Slab Zero - Protected File Manager"))

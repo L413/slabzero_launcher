@@ -42,8 +42,23 @@ audio, with `pulseaudio-utils` for `pactl`. Existing audio configuration and
 user-session service availability may require adjustment.
 
 Menu transitions use NumPy for the radial ripple; without it they fall back to
-a zoom. Separate app processes hand off through black rather than crossfading
-directly between their frames.
+a zoom.
+
+### Transitions
+
+Settings, File Manager, Gallery, Web Manager and Music open inside the launcher
+window with a 0.2 s slide, sharing its screen, fonts, mixer and controller.
+This is enabled by `"view": "<python file>"` in an app's `app.json` (honoured
+only under `content/System/`). The file provides `create_view(screen, sounds)`,
+returning a `helpers/views.py` `View`; running it directly still opens it in
+its own window. Because these apps now share one process, an app that crashes
+is closed and reported, but one that hangs would hang the launcher.
+
+Games and other separate processes show a "Launching..." card. In the Sway
+session it stays up until the game's window appears, or for at most 30 seconds
+(3 seconds if Sway window events are unavailable). Without Sway, the launcher
+has to give up the display, so the card cannot cover the game's loading time.
+Returning from a game fades in from the dark theme colour.
 
 ### Idle performance
 
@@ -71,7 +86,24 @@ latency without changing global PipeWire configuration. The bundled WAV files
 are 44.1 kHz; SDL converts them for the 48 kHz output. Game audio-stream
 polling runs only when games exist. Image slideshows do not play
 audio or change the music volume. Images are cover-fitted off the UI thread,
-not while drawing, with at most 24 scaled surfaces cached for the selected app.
+not while drawing. The number of scaled surfaces kept depends on RAM (below).
+
+### Memory tiers and running games
+
+`helpers/memory.py` reads `MemTotal` from `/proc/meminfo`. Boards with up to
+1536 MB (the 1 GB Zero 3W) keep 3 scaled preview surfaces; larger boards keep
+24, with no setting to change after an upgrade.
+
+Starting a game or app drops the preview cache and returns freed memory to the
+kernel; previews reload when they are next shown. While a game is in front and
+the overlay is closed, the launcher wakes 10 times a second to check for the
+overlay button and game exit, without drawing, and closes its audio mixer. The
+mixer reopens for the overlay or the home screen, where menu music starts from
+the beginning. Settings and other system screens keep the mixer open.
+
+`./install.sh` also sets `vm.swappiness=100` and `vm.vfs_cache_pressure=50`
+(`/etc/sysctl.d/99-slabzero-ram.conf`) and limits the in-RAM journal to 16 MB
+(`/etc/systemd/journald.conf.d/slabzero.conf`).
 
 The HUD battery icon shows a lightning bolt while charging or connected to
 external power, including when no battery gauge is available. The SoC temperature
@@ -106,7 +138,9 @@ drivers, cooling and other running processes.
 
 When Armbian's zram service is enabled or active, the installer preserves its
 other settings and sets `ZRAM_PERCENTAGE=50` in
-`/etc/default/armbian-zram-config`. Otherwise it uses `zram-tools` and
+`/etc/default/armbian-zram-config`. It keeps `SWAP_ALGORITHM` if it is already
+`lz4` or `zstd`, and otherwise sets `zstd` (or `lz4` where zstd is unavailable).
+Otherwise it uses `zram-tools` and
 `/etc/default/zramswap`. It does not restart swap or Armbian's RAM-backed logs;
 changes apply after reboot. If legacy `zram-config`, conflicting services, or
 `systemd-zram-generator`, unrecognized active zram swap, or an inability to
@@ -125,11 +159,14 @@ launcher closes, while crash recovery remains enabled. These settings apply
 when the current launcher session exits or the device next logs in. The script
 does not restart the currently active getty.
 
-To opt into disabling the enabled `cups` and `ModemManager` services for
-future boots, run `./install.sh --optimize-boot`. This can disable printing
-or cellular modems. The script records which services it disabled; restore
-them with `./install.sh --restore-boot-services`. Neither option stops a
-service immediately. These steps do not guarantee a particular boot time.
+To opt into disabling the enabled `cups` and `ModemManager` services and the
+`apt-daily` / `apt-daily-upgrade` timers for future boots, run
+`./install.sh --optimize-boot`. This can disable printing or cellular modems,
+and **turns off automatic package and security updates** (update with
+`sudo apt update && sudo apt upgrade`). The script records what it disabled;
+restore it with `./install.sh --restore-boot-services`. Services are not
+stopped immediately; the timers are. These steps do not guarantee a particular
+boot time.
 
 ### Launcher version
 
@@ -356,22 +393,36 @@ relative to the app directory. Missing or unreadable icons use
 `assets/images/no-icon.png`; if that image is unavailable, the launcher uses
 its letter placeholder.
 
-Press Super+Enter to open a terminal in Sway. Pair Moonlight Embedded with a
-Sunshine or GameStream host:
-`moonlight pair <host-ip>`. Approve the PIN on the host. The launcher entry
-uses the default streamed app. Set the host, bitrate, FPS and codec under
-**Settings > Moonlight**; a blank host uses discovery. To change the streamed
-app, adjust the command in `src/moonlight.py`.
+Press Super+Enter to open a terminal in Sway, or use SSH. Pair Moonlight
+Embedded with a Sunshine or GameStream host:
+`moonlight pair <host-ip>`, then enter the PIN on the host. Set the host, app,
+bitrate, FPS and codec under **Settings > Moonlight**; a blank host uses
+discovery. The app must exist on the host: Sunshine provides `Desktop` (the
+default) and `Steam Big Picture`. `Steam` is mainly a GeForce Experience name.
+Quit a stream with Play+Back+LB+RB (or Ctrl+Alt+Shift+Q).
+
+Moonlight's output is saved to `~/.cache/slabzero/moonlight.log`. If it exits
+with an error, the home screen shows the reason.
 
 The installer builds the upstream Rockchip MPP backend when the relevant
 development package and libraries are available. If they are unavailable or
 the backend fails to build, it reports this and builds the SDL software backend
-instead. The build uses one job to limit memory use on the 1 GB board. The launcher entry
-uses SDL because Moonlight's Rockchip backend uses direct DRM, which cannot
-share the display with Sway; hardware decoding is therefore **not** used by
-that entry. The direct-DRM `-platform rk` backend requires a compatible
-Rockchip kernel/userspace and a separate session with Sway stopped. Actual
-PokeMMO and Moonlight compatibility depends on the device's graphics drivers.
+instead. The build uses one job to limit memory use on the 1 GB board.
+
+By default streams run inside Sway with SDL, which does **not** use hardware
+decoding. **Settings > Moonlight > Hardware Decode (Direct DRM)** instead
+closes Sway, runs `moonlight -platform rk` on the bare display, then restarts
+Sway and the launcher. The overlay, screenshots and background apps are not
+available during such a stream. It needs:
+
+- `./install.sh` run once on the device (it installs the TTY1 session wrapper,
+  `scripts/session.sh`), followed by a reboot;
+- the Rockchip backend (`ls /usr/local/lib/libmoonlight-rk.so`);
+- no other running games.
+
+If a requirement is missing, the launcher says so and streams with SDL.
+Actual PokeMMO and Moonlight compatibility depends on the device's graphics
+drivers.
 
 Place `.png`, `.jpg`, `.jpeg`, or `.webp` images in an app's `previews/`
 directory to show an alphabetically sorted slideshow behind the carousel:
@@ -402,7 +453,8 @@ to `VisualPreview`).
 Pillow loads and center-crops each image to cover the 800x480 preview rectangle,
 preserving aspect ratio without black bars. A single worker preloads the next
 image; drawing only blits cached surfaces. The cache is bounded to 24 surfaces
-(about 35 MiB at 800x480), not 24 source images; longer slideshows load evicted
+(about 35 MiB at 800x480), or 3 on boards with up to 1.5 GB of RAM, not source
+images; longer slideshows load evicted
 images again when needed. Files over 16 MiB or 16 megapixels and unreadable
 images are skipped with a diagnostic. Slideshows are silent and leave launcher
 music unchanged; optional standalone `preview.ogg/mp3/wav` audio remains
@@ -760,8 +812,7 @@ restarted after a crash, with backoff; a clean exit ends Sway unless the
 launcher relaunch setting is enabled. The explicit **Close launcher** action
 instead leaves Sway running without relaunching the menu. The warning also interrupts
 launcher-managed Sway games and overlays. Standalone system apps launched
-outside Sway are not monitored while their process owns the display; inside
-Sway, the launcher remains hidden behind system apps for a smooth handoff.
+outside Sway are not monitored while their process owns the display.
 
 This is an experimental 800x480 Sway session, not a universal desktop overlay:
 only games launched from this session can be managed. Games need a compatible
