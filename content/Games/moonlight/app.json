@@ -3,5 +3,6 @@
   "icon": "icon.png",
   "exec": "bash ../../../scripts/run-moonlight.sh",
   "author": "Moonlight",
-  "category": "Games"
+  "category": "Games",
+  "load_timeout": 15
 }

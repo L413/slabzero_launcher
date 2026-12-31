@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -24,6 +25,7 @@ from helpers.storage_stats import scan_storage
 from helpers.theme import color, load_theme
 from helpers.render_cache import CachedFont
 from helpers.visual_preview import VisualPreview, load_preview_image, preview_paths
+from helpers import curtain as curtain_module
 from helpers import warp_transition
 from helpers.warp_transition import WarpPresenter, draw_warp, play_warp
 
@@ -225,6 +227,54 @@ class WarpTransitionTests(unittest.TestCase):
             presenter.present(screen)
             warp.assert_called_once_with(screen, entering=True, fps=60)
             self.assertEqual(flip.call_count, 2)
+
+
+class CurtainTests(unittest.TestCase):
+    def curtain(self, shown):
+        card = SimpleNamespace(draw=lambda screen, ms: shown.append(ms))
+        return curtain_module.Curtain(card, lambda: None, lambda: None, fps=60)
+
+    def setUp(self):
+        pygame.display.init()
+        pygame.display.set_mode((80, 48))
+        self.screen = pygame.Surface((80, 48))
+
+    def test_loads_only_after_cover_is_complete_then_reveals_in_order(self):
+        shown, seen, states = [], [], []
+        curtain = self.curtain(shown)
+        task = curtain.cover(self.screen, lambda cancel: seen.extend(shown) or "ready")
+        self.assertEqual((task.result, seen[-1]), ("ready", curtain_module.ZOOM_MS))
+        self.assertEqual(curtain.state, curtain_module.HOLD_LOAD)
+        incoming = pygame.Surface((80, 48))
+        incoming.fill((200, 100, 50))
+        curtain.present = lambda: states.append((curtain.state, self.screen.get_at((40, 24))[:3]))
+        self.screen.fill((0, 255, 0))  # the home loop draws here before revealing
+        curtain.reveal(self.screen, incoming)
+        self.assertLess(states[0][1][1], 128)
+        self.assertEqual(list(dict.fromkeys(state for state, _pixel in states)),
+                         [curtain_module.CROSSFADE_IN, curtain_module.IN_DEBLUR])
+        self.assertEqual(curtain.state, curtain_module.DONE)
+        self.assertEqual(self.screen.get_at((40, 24))[:3], (200, 100, 50))
+
+    def test_a_load_that_never_finishes_times_out_and_is_cancelled(self):
+        curtain = self.curtain([])
+        task = curtain.cover(self.screen, lambda cancel: cancel.wait(10), timeout=0.1)
+        self.assertTrue(curtain.timed_out)
+        self.assertTrue(task.cancel.is_set())
+
+    @unittest.skipIf(warp_transition.np is None, "NumPy unavailable")
+    def test_unmix_recovers_what_is_under_a_see_through_window(self):
+        def filled(color):
+            surface = pygame.Surface((8, 8), 0, 32)
+            surface.fill(color)
+            return surface
+
+        opacity = curtain_module.PEEK_OPACITY
+        above, below = (20, 200, 90), (240, 30, 90)
+        mixed = tuple(round(a * opacity + b * (1 - opacity)) for a, b in zip(above, below))
+        under = curtain_module.unmix(filled(mixed), filled(above), opacity)
+        for found, expected in zip(under.get_at((4, 4))[:3], below):
+            self.assertAlmostEqual(found, expected, delta=6)
 
 
 class AppIconTests(unittest.TestCase):

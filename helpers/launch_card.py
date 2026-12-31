@@ -23,8 +23,10 @@ def _tint(size, color):
 
 
 class LaunchCard:
-    def __init__(self, backdrop, icon, label, origin, background, glow):
+    def __init__(self, backdrop, icon, label, origin, background, glow, fade_icon=False):
+        self.fade_icon = fade_icon
         self.ripple = BlurRipple(backdrop)
+        self.backdrop = self.ripple.frame
         self.shade = _tint(backdrop.get_size(), background)
         # Composed once, so holding the card costs no blurring.
         self.hold = self.ripple.blurred.copy()
@@ -56,6 +58,8 @@ class LaunchCard:
             icon = pygame.transform.smoothscale(self.icon, (size, size))
         else:
             icon = self.final_icon
+        if self.fade_icon:
+            icon.set_alpha(round(255 * eased))
         screen.blit(icon, icon.get_rect(center=center))
         self.label.set_alpha(round(255 * eased))
         screen.blit(self.label, self.label.get_rect(center=(CENTER[0], 360)))

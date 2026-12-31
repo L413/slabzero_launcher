@@ -56,12 +56,31 @@ returning a `helpers/views.py` `View`; running it directly still opens it in
 its own window. Because these apps now share one process, an app that crashes
 is closed and reported, but one that hangs would hang the launcher.
 
-Games and other separate processes show a "Launching..." card: the icon moves
-to the centre while the home screen ripples into a tinted blur. In the Sway
-session it stays up until the game's window appears, or for at most 30 seconds
-(3 seconds if Sway window events are unavailable). Without Sway, the launcher
-has to give up the display, so the card cannot cover the game's loading time.
-Returning from a game ripples and unblurs back to the home screen.
+In the Sway session, games and other separate processes use a loading curtain
+for launching, resuming, leaving and closing:
+
+1. The current picture (the home screen, or a `grim` screenshot of the game)
+   blurs and ripples while the app's icon appears. Nothing is started yet.
+2. The curtain holds, fully blurred, while the game starts or stops behind it.
+   It waits for the window to map and then for a settle delay.
+3. It crossfades to a blurred view of what is ready, then ripples into focus:
+   the live home screen, or the running game as the curtain fades away.
+
+Slow work runs off the animation loop. The hold is limited to 6 seconds (5 when
+closing). An app can raise this in its `app.json` with `"load_timeout"` (up to
+60) and change the 0.8 second `"settle_seconds"` (up to 10); PokeMMO and
+Moonlight do. If no window appears in time, the curtain fades out anyway and
+the launcher reports that the app is slow. A game that ignores the close
+request returns to the home screen, where **Close Game** can force it.
+
+Sway draws a fullscreen window above floating ones, so the game is kept out of
+fullscreen until the curtain lifts. It may still show for an instant if it asks
+for fullscreen itself. The blurred game view comes from one screenshot taken
+with the curtain 90% opaque, so the game is faintly visible for a few frames.
+Without `grim` or NumPy, the curtain simply fades away from over the game.
+
+Without Sway, the launcher has to give up the display, so games only get the
+"Launching..." card and it cannot cover their loading time.
 
 ### Idle performance
 
@@ -858,6 +877,9 @@ not currently supported. For example, `"exec": "./game --savepath ./saves"`
 passes a relative save path to games that support that option.
 Close running games before opening other system apps or exiting normally. A
 game may also receive the controller's Create button while the overlay opens.
+While the overlay (or anything else in the launcher) is in front of a running
+game, the launcher takes an exclusive grab on the controllers, so the game
+receives no controller input until you return to it.
 
 `python3 scripts/overlay_test.py` remains a separate keyboard-only overlay prototype.
 

@@ -33,6 +33,7 @@ if should_start_compositor(IS_WSL, os.environ):
 
 import pygame
 from helpers.app_icons import AppIconLoader, cached_icon_scale, draw_visible_icon
+from helpers.controller_grab import capture_controllers
 from helpers.controller_support import button_for_event, refresh_joysticks, reload_button_preferences
 from helpers.display_power import DisplayPower
 from helpers.aero_theme import AeroBackground, bubble_image, copy_frame_to_display, night_active
@@ -42,7 +43,10 @@ from helpers.battery_monitor import (
 )
 from helpers.library_state import load_library_state, save_library_state
 from helpers import moonlight_support, music, now_playing, overlay_ui, views
-from helpers.launch_card import ZOOM_MS as LAUNCH_ZOOM_MS, LaunchCard
+from helpers.curtain import (
+    HOLD_OPACITY, PEEK_OPACITY, Curtain, Task, capture_screen, load_capture, unmix,
+)
+from helpers.launch_card import CENTER as CURTAIN_CENTER, ZOOM_MS as LAUNCH_ZOOM_MS, LaunchCard
 from helpers.launcher_control import CLOSE_LAUNCHER_EXIT, DIRECT_STREAM_EXIT, RESTART_LAUNCHER_EXIT
 from helpers.memory import release_memory
 from helpers.menu_sounds import MenuSounds, load_sfx, load_sfx_volumes, sound_paths
@@ -68,10 +72,14 @@ SCREEN_HEIGHT = 480
 TEMP_WARNING_C = 70
 TEMP_CRITICAL_C = 80
 GAME_WAIT_SECONDS = 0.1
-# How long the launching card waits for a window; shorter if Sway events are unavailable.
-WINDOW_WAIT_SECONDS = 30
+# How long the curtain holds for a game; app.json may set "load_timeout" and "settle_seconds".
+LOAD_TIMEOUT_SECONDS = 6
+CLOSE_TIMEOUT_SECONDS = 5
+# Shorter if Sway window events are unavailable.
 WINDOW_FALLBACK_SECONDS = 3
-WINDOW_SETTLE_SECONDS = 0.2
+# Sway reports a window as soon as it maps, which is before the game has drawn much.
+WINDOW_SETTLE_SECONDS = 0.8
+RESUME_SETTLE_SECONDS = 0.25
 screen_rect = pygame.Rect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT)
 
 CONTENT_DIR = os.path.join(BASE_DIR, "content")
@@ -255,6 +263,11 @@ def open_mixer():
         pygame.mixer.set_reserved(1)
         preview_channel = pygame.mixer.Channel(0)
 
+
+if IS_COMPOSITOR:
+    # Controllers must be read through evdev for controller_grab to hide them.
+    # Games inherit this, so none of them bypasses the grab through hidraw.
+    os.environ.setdefault("SDL_JOYSTICK_HIDAPI", "0")
 
 request_audio_latency()
 pygame.mixer.pre_init(AUDIO_FREQUENCY, -16, 2, AUDIO_BUFFER)
@@ -486,6 +499,13 @@ for radius in range(98, 56, -2):
 app_icon_loader = AppIconLoader(os.path.join(BASE_DIR, "assets", "images", "no-icon.png"),
                                 (ICON_SIZE, ACTIVE_ICON_SIZE))
 
+def manifest_seconds(manifest, name, limit):
+    value = manifest.get(name)
+    if isinstance(value, (int, float)) and value > 0:
+        return min(value, limit)
+    return None
+
+
 def scan_content_directory():
     categories_dict = {}
     search_dirs = [CONTENT_DIR]
@@ -547,6 +567,8 @@ def scan_content_directory():
                             "category": cat_name,
                             "dir": app_dir,
                             "order": manifest.get("order", 999),
+                            "load_timeout": manifest_seconds(manifest, "load_timeout", 60),
+                            "settle_seconds": manifest_seconds(manifest, "settle_seconds", 10),
                             "icon": n_icon,
                             "active_icon": a_icon,
                             "stats": load_app_stats(app_dir)
@@ -861,14 +883,64 @@ def compositor_update_audio(force=False):
         compositor_audio_error = detail
 
 
-def compositor_show_home(play_resume=False):
-    global compositor_view, compositor_confirm_close, last_input_time, home_warp_pending, home_warp_resume_audio
-    restore_audio()
-    if compositor_view == "overlay":
-        compositor_fade_overlay(opening=False)
-    screen.fill(theme_color("surface_dark"))
+def pump_curtain():
+    global joysticks
+    # Presses made while loading must not queue up behind the curtain.
+    joysticks = refresh_joysticks(joysticks, pygame.event.get())
+
+
+def curtain_card(backdrop, item, text, origin, fade_icon=False):
+    name = item.get("name", "Game")
+    icon = item.get("active_icon") or create_sleek_icon(ACTIVE_ICON_SIZE, name[:1].upper())
+    label = title_font.render(f"{text} {fit_text(name, title_font, 520)}...", True, TEXT_WHITE)
+    return LaunchCard(backdrop, icon, label, origin, theme_color("surface_dark"),
+                      theme_color("accent"), fade_icon=fade_icon)
+
+
+def cover_game(session, text, work=None, timeout=LOAD_TIMEOUT_SECONDS):
+    """Freeze the running game's picture and raise the curtain over it.
+
+    The launcher window must be invisible when this is called.
+    """
+    size = (SCREEN_WIDTH, SCREEN_HEIGHT)
+    frame = load_capture(capture_screen(), size) or getattr(session, "last_frame", None)
+    if frame is None:
+        frame = pygame.Surface(size)
+        frame.fill(theme_color("surface_dark"))
+    session.last_frame = frame
+    compositor_launcher_command(
+        "floating enable, resize set width 800 height 480, move position 0 0, focus"
+    )
+    screen.blit(frame, (0, 0))
+    for _ in range(3):  # lets the window take its full size
+        pygame.event.pump()
+        time.sleep(1 / 60)
     prepare_frame()
     pygame.display.flip()
+    compositor_launcher_command("opacity 1")
+    item = getattr(session, "item", {})
+    curtain = Curtain(curtain_card(frame, item, text, CURTAIN_CENTER, fade_icon=True),
+                      prepare_frame, pump_curtain)
+    curtain.cover(screen, work, timeout)
+    return curtain
+
+
+def compositor_show_home(play_resume=False):
+    global compositor_view, compositor_confirm_close, last_input_time, home_warp_pending, home_warp_resume_audio
+    global home_curtain
+    restore_audio()
+    session = compositor_games.get(compositor_active)
+    if home_curtain is None and compositor_view == "overlay":
+        compositor_fade_overlay(opening=False)
+        if session is not None and session.process.poll() is None:
+            try:
+                home_curtain = cover_game(session, "Leaving")
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                compositor_failure(error)
+    if home_curtain is None:
+        screen.fill(theme_color("surface_dark"))
+        prepare_frame()
+        pygame.display.flip()
     if compositor_view == "game":
         compositor_launcher_command("scratchpad show")
     compositor_launcher_command(
@@ -921,24 +993,109 @@ def compositor_fade_overlay(opening):
         compositor_failure(error)
 
 
+def hold_game_behind_curtain(window, launcher, seconds, cancel):
+    """Give the game time to draw while keeping it below the launcher.
+
+    A fullscreen window would be drawn above the floating curtain.
+    """
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            sway_command(f"[con_id={window}] fullscreen disable, border none")
+            sway_command(f"[con_id={launcher}] opacity {HOLD_OPACITY}, focus")
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"Cannot keep the curtain over the game: {error}", file=sys.stderr)
+        if time.monotonic() >= deadline or cancel.wait(0.2):
+            break
+
+
+def curtain_to_game(item, text, load, timeout, settle):
+    """Cover the launcher while load(cancel) brings up a game and returns its window."""
+    curtain = Curtain(curtain_card(views.snapshot(screen), item, text, (SCREEN_WIDTH // 3, SCREEN_HEIGHT // 2)),
+                      prepare_frame, pump_curtain)
+
+    def work(cancel):
+        window = load(cancel)
+        shot = None
+        if window is not None and not cancel.is_set():
+            launcher = compositor_window(os.getpid())
+            hold_game_behind_curtain(window, launcher, settle, cancel)
+            shot = curtain.freeze.capture(
+                lambda value: sway_command(f"[con_id={launcher}] opacity {value}"), cancel)
+        return window, shot
+
+    curtain.cover(screen, work, timeout + settle + 3)
+    return curtain
+
+
+def reveal_game(curtain, shot):
+    """Deblur into the game, fading the curtain window away from over it."""
+    data, frozen = shot or (None, None)
+    incoming = None
+    if data and frozen is not None:
+        incoming = unmix(load_capture(data, frozen.get_size()), frozen, PEEK_OPACITY)
+    fades = []
+
+    def fade_window(seconds):
+        def work(cancel):
+            launcher = compositor_window(os.getpid())
+            start = time.monotonic()
+            progress = 0
+            while progress < 1:
+                progress = min(1.0, (time.monotonic() - start) / seconds)
+                sway_command(f"[con_id={launcher}] opacity {HOLD_OPACITY * (1 - progress * progress):.2f}")
+                if progress < 1 and cancel.wait(1 / 30):
+                    break
+        fades.append(Task(work))
+
+    curtain.reveal(screen, curtain.card.backdrop if incoming is None else incoming, on_deblur=fade_window)
+    for fade in fades:
+        fade.thread.join(2)
+        if fade.error:
+            print(f"Cannot fade the curtain: {fade.error}", file=sys.stderr)
+
+
 def compositor_resume(key):
-    global compositor_active, compositor_view
+    global compositor_active, compositor_view, home_curtain
     session = compositor_games[key]
     if session.process.poll() is not None:
         raise RuntimeError("The game has already exited")
-    tree = sway_tree()
-    window = window_for_process_group(tree, session.process.pid)
-    if window is None:
-        raise RuntimeError("The game has no compositor-managed window yet")
-    workspace = workspace_for_window(tree, window)
-    launcher_window = window_for_pid(tree, os.getpid())
-    previous_workspace = workspace_for_window(tree, launcher_window)
-    if workspace is None or previous_workspace is None:
-        raise RuntimeError("Could not locate the game or launcher workspace")
-    if compositor_view == "overlay":
-        compositor_fade_overlay(opening=False)
-    if workspace != previous_workspace:
-        compositor_move_launcher_to_workspace(workspace)
+    found = {}
+
+    def load(cancel=None):
+        tree = sway_tree()
+        window = window_for_process_group(tree, session.process.pid)
+        if window is None:
+            raise RuntimeError("The game has no compositor-managed window yet")
+        workspace = workspace_for_window(tree, window)
+        launcher_window = window_for_pid(tree, os.getpid())
+        previous = workspace_for_window(tree, launcher_window)
+        if workspace is None or previous is None:
+            raise RuntimeError("Could not locate the game or launcher workspace")
+        found.update(window=window, workspace=workspace, previous=previous)
+        if cancel is not None:
+            # Done while the game is still hidden, so it cannot flash over the curtain.
+            sway_command(f"[con_id={window}] fullscreen disable, border none")
+        if workspace != previous:
+            compositor_move_launcher_to_workspace(workspace)
+        return window
+
+    shot = curtain = None
+    if compositor_view == "home":
+        item = getattr(session, "item", {})
+        curtain = curtain_to_game(item, "Resuming", load, LOAD_TIMEOUT_SECONDS, RESUME_SETTLE_SECONDS)
+        task = curtain.task
+        if task.error or not task.done or task.result[0] is None:
+            home_curtain = curtain
+            raise task.error or RuntimeError("The game took too long to return")
+        shot = task.result[1]
+    else:
+        if compositor_view == "overlay":
+            compositor_fade_overlay(opening=False)
+        load()
+    window, workspace, previous_workspace = found["window"], found["workspace"], found["previous"]
+    if curtain is not None:
+        reveal_game(curtain, shot)
     # Transparent while hidden so the next "scratchpad show" cannot flash a stale frame.
     compositor_launcher_command("opacity 0")
     compositor_launcher_command("move scratchpad")
@@ -960,49 +1117,83 @@ def compositor_resume(key):
 
 
 def compositor_launch(item):
-    global compositor_active, compositor_view, compositor_notice
+    global compositor_active, compositor_view, compositor_notice, home_curtain
+    global library_notice, library_notice_until
     key = app_key(item)
     if key in compositor_games:
         compositor_resume(key)
         return
-    tree = sway_tree()
-    launcher_window = window_for_pid(tree, os.getpid())
-    previous_workspace = workspace_for_window(tree, launcher_window)
-    if previous_workspace is None:
-        raise RuntimeError("Could not locate the launcher workspace")
-    workspace = f"slabzero-game-{uuid.uuid4().hex}"
-    compositor_move_launcher_to_workspace(workspace)
-    watcher = WindowWatcher()
-    try:
+    timeout = item.get("load_timeout") or LOAD_TIMEOUT_SECONDS
+    started = {}
+
+    def load(cancel):
+        release_memory()
+        tree = sway_tree()
+        previous = workspace_for_window(tree, window_for_pid(tree, os.getpid()))
+        if previous is None:
+            raise RuntimeError("Could not locate the launcher workspace")
+        compositor_move_launcher_to_workspace(f"slabzero-game-{uuid.uuid4().hex}")
+        watcher = WindowWatcher()
         try:
-            session = GameSession(item)
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-            compositor_move_launcher_to_workspace(previous_workspace)
-            raise
-        compositor_games[key] = session
-        compositor_active = key
-        compositor_notice = ""
-        # The floating launcher stays above the game, so the card hides its loading.
-        window = wait_for_game_window(session, watcher)
-    finally:
-        watcher.close()
+            try:
+                session = GameSession(item)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                compositor_move_launcher_to_workspace(previous)
+                raise
+            started.update(session=session, previous=previous)
+            return find_game_window(session, watcher, timeout, cancel)
+        finally:
+            watcher.close()
+
+    pause_bgm()
+    curtain = curtain_to_game(item, "Launching", load, timeout,
+                              item.get("settle_seconds") or WINDOW_SETTLE_SECONDS)
+    task = curtain.task
+    session = started.get("session")
+    if session is None:
+        home_curtain = curtain
+        raise task.error or RuntimeError("The game took too long to start")
+    compositor_games[key] = session
+    compositor_active = key
+    compositor_notice = ""
+    window, shot = task.result if task.done and task.result else (None, None)
+    if task.error:
+        compositor_failure(task.error)
+    exited = session.process.poll() is not None
+    if exited:
+        # compositor_poll_games records it and reports any failure.
+        compositor_move_launcher_to_workspace(started["previous"])
+        home_curtain = curtain
+        request_home_reveal()
+        return
+    if window is None:
+        library_notice = f"{item['name']} is slow to show a window"
+        library_notice_until = pygame.time.get_ticks() + 8000
+        print(library_notice, file=sys.stderr)
+    reveal_game(curtain, shot)
     compositor_launcher_command("opacity 0")
     compositor_launcher_command("move scratchpad")
     compositor_view = "game"
-    if window is not None and session.process.poll() is None:
+    if window is not None:
         try:
-            sway_command(f"[con_id={window}] focus")
+            sway_command(f"[con_id={window}] fullscreen enable, focus")
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             compositor_failure(error)
     compositor_update_audio(force=True)
     pygame.event.clear(pygame.WINDOWFOCUSGAINED)
 
 
-def wait_for_game_window(session, watcher):
-    """Animate the launching card until the game maps a window, exits or times out."""
+def request_home_reveal():
+    """Have the main loop draw the home screen and lift the curtain from it."""
+    global home_warp_pending, home_warp_resume_audio
+    if not home_warp_pending:
+        home_warp_pending, home_warp_resume_audio = True, False
+
+
+def find_game_window(session, watcher, timeout, cancel):
+    """The game's window id once it maps, or None if it exits or takes too long."""
     started = next_tree = time.monotonic()
-    window = None
-    while session.process.poll() is None:
+    while session.process.poll() is None and not cancel.is_set():
         now = time.monotonic()
         window = watcher.new_window(session.process.pid)
         if window is None and now >= next_tree:
@@ -1013,14 +1204,44 @@ def wait_for_game_window(session, watcher):
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                 print(f"Cannot look for the game window: {error}", file=sys.stderr)
         if window is not None:
-            settled = time.monotonic() + WINDOW_SETTLE_SECONDS
-            while time.monotonic() < settled:
-                present_launch_card()
+            return window
+        if now - started >= (timeout if watcher.alive else min(timeout, WINDOW_FALLBACK_SECONDS)):
             break
-        if now - started >= (WINDOW_WAIT_SECONDS if watcher.alive else WINDOW_FALLBACK_SECONDS):
-            break
-        present_launch_card()
-    return window
+        cancel.wait(0.05)
+    return None
+
+
+def compositor_close_game(key):
+    """Curtain up, stop the game behind it, then reveal the home screen."""
+    global home_curtain, compositor_active, compositor_notice
+    global library_notice, library_notice_until
+    session = compositor_games[key]
+    item = getattr(session, "item", {})
+
+    def work(cancel):
+        session.close(force=session.closing)
+        while session.process.poll() is None and not cancel.wait(0.05):
+            pass
+
+    if compositor_view == "overlay":
+        compositor_active = key
+        compositor_fade_overlay(opening=False)
+        curtain = cover_game(session, "Closing", work, CLOSE_TIMEOUT_SECONDS)
+    else:
+        curtain = Curtain(curtain_card(views.snapshot(screen), item, "Closing", CURTAIN_CENTER, fade_icon=True),
+                          prepare_frame, pump_curtain)
+        curtain.cover(screen, work, CLOSE_TIMEOUT_SECONDS)
+    home_curtain = curtain
+    if curtain.task.error:
+        compositor_failure(curtain.task.error)
+    compositor_poll_games()
+    if compositor_view != "home":
+        compositor_show_home(play_resume=True)
+    if key in compositor_games:
+        library_notice = f"{item.get('name', 'The game')} is still closing; Close Game again to force it"
+        library_notice_until = pygame.time.get_ticks() + 8000
+        compositor_notice = "Closing game... Select again to force"
+    request_home_reveal()
 
 
 def compositor_screenshot():
@@ -1681,10 +1902,8 @@ def overlay_handle_event(event):
             if capture_sfx:
                 capture_sfx.play()
         elif compositor_submenu == 0 and compositor_option == 2 and compositor_confirm_close:
-            session = compositor_games[compositor_active]
-            session.close(force=session.closing)
             compositor_confirm_close = False
-            compositor_notice = "Closing game... Select again to force"
+            compositor_close_game(compositor_active)
         elif compositor_submenu == 0 and compositor_option == 2:
             compositor_confirm_close = True
             if close_confirm_sfx:
@@ -1751,13 +1970,13 @@ def draw_app_modal(item, category, view, selection):
 launch_card = None
 launch_card_started = 0
 home_return = None  # system app frame to morph from on the next home transition
+home_curtain = None  # covering curtain to lift on the next home transition
 
 
 def present_launch_card():
-    global joysticks
     clock.tick(30)
     # Presses made while loading must not queue up behind the launch.
-    joysticks = refresh_joysticks(joysticks, pygame.event.get())
+    pump_curtain()
     if launch_card is not None:
         launch_card.draw(screen, pygame.time.get_ticks() - launch_card_started)
         prepare_frame()
@@ -1784,12 +2003,23 @@ def drop_transition_presses():
                         pygame.MOUSEBUTTONDOWN))
 
 
+def live_home_frame():
+    aero.draw(screen, night=night_active(system_config))
+    screen.blit(foreground, (0, 0))
+    draw_home_now_playing()
+    return screen
+
+
 def fade_home():
     """Reveal the drawn home frame from the last system app, or after a game."""
-    global home_return
+    global home_return, home_curtain
     outgoing, home_return = home_return, None
+    curtain, home_curtain = home_curtain, None
     home = views.snapshot(screen)
-    if outgoing is None:
+    if curtain is not None:
+        # Keeps the background moving while it comes into focus.
+        curtain.reveal(screen, live_home_frame if foreground_key is not None else home)
+    elif outgoing is None:
         play_settle(screen, home, theme_color("surface_dark"), prepare_frame,
                     fps=system_config["launcher_fps"])
     else:
@@ -1987,6 +2217,8 @@ while running:
     home_toggle_requested = False  # A request never outlives the frame that made it.
     # A game owns the screen: wake only to check for exit, the overlay button and signals.
     game_in_front = IS_COMPOSITOR and compositor_view == "game"
+    if IS_COMPOSITOR:
+        capture_controllers(bool(compositor_games) and not game_in_front, joysticks)
     if game_in_front:
         if pygame.mixer.get_init() and not pygame.mixer.get_busy():
             release_audio()
@@ -2469,13 +2701,12 @@ while running:
                             modal_view = None
                             action = "LAUNCH"
                     elif selected_option == "Close Game":
-                        session = compositor_games[app_key(item)]
                         if modal_confirm_close:
+                            modal_confirm_close = False
                             try:
-                                session.close(force=session.closing)
+                                compositor_close_game(app_key(item))
                             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                                 compositor_failure(error)
-                            modal_confirm_close = False
                         else:
                             modal_confirm_close = True
                             if close_confirm_sfx:
@@ -2569,17 +2800,21 @@ while running:
                     continue
                 center_x = SCREEN_WIDTH // 3
                 center_y = SCREEN_HEIGHT // 2
-                
+                compositor_game = IS_COMPOSITOR and (not is_system or is_gallery)
+                direct_drm = (IS_COMPOSITOR and moonlight_support.is_moonlight(app_to_run)
+                              and system_config["moonlight"]["direct_drm"])
                 # Run Animated Launch Transition (Feature 4)
                 visual_preview.update(None, current_time)
-                play_launch_transition(app_to_run, center_x, center_y)
+                # Under the compositor games get the loading curtain instead.
+                if not compositor_game or direct_drm:
+                    play_launch_transition(app_to_run, center_x, center_y)
                 # Hand the RAM to the app; previews reload lazily on return.
                 visual_preview.clear()
                 views.font.cache_clear()
-                release_memory()
+                if not compositor_game:
+                    release_memory()
 
-                if (IS_COMPOSITOR and moonlight_support.is_moonlight(app_to_run)
-                        and system_config["moonlight"]["direct_drm"]):
+                if direct_drm:
                     reason = moonlight_support.direct_unavailable_reason()
                     if reason is None and compositor_games:
                         reason = "close running games first"
@@ -2597,7 +2832,7 @@ while running:
                     library_notice_until = pygame.time.get_ticks() + 10000
                     print(library_notice, file=sys.stderr)
 
-                if IS_COMPOSITOR and (not is_system or is_gallery):
+                if compositor_game:
                     try:
                         compositor_launch(app_to_run)
                     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

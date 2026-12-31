@@ -18,7 +18,7 @@ from helpers.compositor import (
     GameSession, WindowWatcher, game_arguments, get_volume, set_volume, should_start_compositor, sway_command,
     sync_game_audio, window_for_pid, window_for_process_group, window_is_visible, workspace_for_window,
 )
-from helpers import controller_seat
+from helpers import controller_grab, controller_seat
 
 
 class CompositorTests(unittest.TestCase):
@@ -473,6 +473,36 @@ if ($null -ne [SlabZeroWindows]::MatchingSecond($monitors)) { throw 'wrong displ
     def test_system_session_marks_launcher_parent(self, popen):
         GameSession({"exec": "gallery", "dir": "/gallery", "category": "System"})
         self.assertEqual(popen.call_args.kwargs["env"]["SLABZERO_LAUNCHER_PARENT"], "1")
+
+
+class ControllerGrabTests(unittest.TestCase):
+    def test_grab_waits_for_release_covers_hotplug_and_is_undone_once(self):
+        joy = Mock()
+        joy.get_numbuttons.return_value = 2
+        joy.get_numhats.return_value = 1
+        joy.get_hat.return_value = (0, 0)
+        links = {"/proc/self/fd/3": "/dev/input/event2", "/proc/self/fd/4": "/dev/null"}
+        with patch.object(controller_grab, "_grabbed", False), \
+             patch.object(controller_grab.os, "listdir", side_effect=lambda _: [p[-1] for p in links]), \
+             patch.object(controller_grab.os, "readlink", side_effect=links.__getitem__), \
+             patch.object(controller_grab.fcntl, "ioctl") as ioctl:
+            joy.get_button.side_effect = lambda index: index == 1
+            controller_grab.capture_controllers(True, [joy])
+            ioctl.assert_not_called()
+            joy.get_button.side_effect = lambda index: False
+            controller_grab.capture_controllers(True, [joy])
+            ioctl.assert_called_once_with(3, controller_grab.EVIOCGRAB, 1)
+            ioctl.reset_mock()
+            links["/proc/self/fd/5"] = "/dev/input/event7"
+            joy.get_button.side_effect = lambda index: True
+            ioctl.side_effect = [OSError("busy"), None]
+            controller_grab.capture_controllers(True, [joy])
+            self.assertEqual([c.args for c in ioctl.call_args_list],
+                             [(3, controller_grab.EVIOCGRAB, 1), (5, controller_grab.EVIOCGRAB, 1)])
+            ioctl.reset_mock(side_effect=True)
+            controller_grab.capture_controllers(False, [joy])
+            controller_grab.capture_controllers(False, [joy])
+            self.assertEqual([c.args[2] for c in ioctl.call_args_list], [0, 0])
 
 
 if __name__ == "__main__":

@@ -3,5 +3,7 @@
   "icon": "icon.png",
   "exec": "bash ../../../scripts/run-pokemmo.sh",
   "author": "PokeMMO",
-  "category": "Games"
+  "category": "Games",
+  "load_timeout": 30,
+  "settle_seconds": 2
 }
