@@ -1,7 +1,8 @@
 """Loading curtain: cover the screen, load behind it, then reveal what is ready.
 
-OUT_ANIM -> HOLD_LOAD -> CROSSFADE_IN -> IN_DEBLUR -> DONE
+OUT_ANIM -> HOLD_LOAD -> WARM_UP -> CROSSFADE_IN -> IN_DEBLUR -> DONE
 Only drawing happens on the animation loop; slow work runs in a Task.
+Durations and easing are set at the top of warp_transition.py.
 """
 import io
 import subprocess
@@ -10,14 +11,14 @@ import threading
 import pygame
 
 from helpers.launch_card import ZOOM_MS
-from helpers.warp_transition import ENTER_MS, EXIT_MS, MORPH_MS, BlurRipple, ease, np
+from helpers.memory import release_memory
+from helpers.warp_transition import (CROSSFADE_MS, MAX_STEP_MS, RIPPLE_IN_EASE, RIPPLE_IN_MS,
+                                     RIPPLE_OUT_EASE, RIPPLE_OUT_MS, WARM_UP_FRAMES,
+                                     BlurRipple, ease, np)
 
 
-OUT_ANIM, HOLD_LOAD, CROSSFADE_IN, IN_DEBLUR, DONE = (
-    "OUT_ANIM", "HOLD_LOAD", "CROSSFADE_IN", "IN_DEBLUR", "DONE")
-CROSSFADE_MS = 180
-DEBLUR_MS = 320
-MAX_STEP_MS = 50  # a slow frame slows the animation down instead of skipping it
+OUT_ANIM, HOLD_LOAD, WARM_UP, CROSSFADE_IN, IN_DEBLUR, DONE = (
+    "OUT_ANIM", "HOLD_LOAD", "WARM_UP", "CROSSFADE_IN", "IN_DEBLUR", "DONE")
 # Sway stops drawing frames for windows under an opaque one, so never quite opaque.
 HOLD_OPACITY = 0.99
 # Little enough of the game shows through to go unnoticed, enough to recover it.
@@ -101,6 +102,14 @@ class Freeze:
             self.wanted.clear()
 
 
+def _deblur(screen, target, live, progress):
+    """One IN_DEBLUR frame; a live view is only drawn while its sharp layer shows."""
+    eased = RIPPLE_IN_EASE(progress)
+    if live and eased > 0.5:
+        target.refresh(live())
+    target.draw(screen, 1 - eased, progress, eased)
+
+
 class Transition:
     """Warp out of one screen, load while it stays blurred, then warp into the next.
 
@@ -124,7 +133,8 @@ class Transition:
     def reveal(self, incoming):
         """incoming is a surface, or a function drawing a live view's next frame."""
         self.incoming = incoming
-        self.state, self.elapsed = CROSSFADE_IN, 0
+        self.state, self.elapsed = WARM_UP, 0
+        self.warm_ups = 0
 
     def step(self, screen, ms):
         """Advance and draw one frame; False if there is nothing new to show."""
@@ -135,19 +145,18 @@ class Transition:
             return False
         if self.state == DONE:
             return False
+        if self.state == WARM_UP:
+            self._warm_up(screen)
+            return True
         self.elapsed += min(ms, MAX_STEP_MS)
         if self.state == OUT_ANIM:
-            progress = min(1.0, self.elapsed / EXIT_MS)
-            self.source.draw(screen, ease(progress), progress)
+            progress = min(1.0, self.elapsed / RIPPLE_OUT_MS)
+            eased = RIPPLE_OUT_EASE(progress)
+            self.source.draw(screen, eased, progress, eased)
             if progress >= 1:
                 self.state, self.elapsed = HOLD_LOAD, 0
-            return True
-        if callable(self.incoming):
-            self.target = BlurRipple(self.incoming())
-        elif self.target is None:
-            self.target = BlurRipple(self.incoming)
-        if self.state == CROSSFADE_IN:
-            progress = min(1.0, self.elapsed / MORPH_MS)
+        elif self.state == CROSSFADE_IN:
+            progress = min(1.0, self.elapsed / CROSSFADE_MS)
             screen.blit(self.source.blurred, (0, 0))
             self.target.blurred.set_alpha(round(255 * ease(progress)))
             screen.blit(self.target.blurred, (0, 0))
@@ -155,11 +164,24 @@ class Transition:
             if progress >= 1:
                 self.state, self.elapsed = IN_DEBLUR, 0
         else:
-            progress = min(1.0, self.elapsed / ENTER_MS)
-            self.target.draw(screen, 1 - ease(progress), progress)
+            progress = min(1.0, self.elapsed / RIPPLE_IN_MS)
+            _deblur(screen, self.target, self.incoming if callable(self.incoming) else None,
+                    progress)
             if progress >= 1:
                 self.state = DONE
         return True
+
+    def _warm_up(self, screen):
+        """Do the incoming screen's one-off work while the old blur holds still."""
+        if self.target is None:
+            release_memory()
+        incoming = self.incoming() if callable(self.incoming) else self.incoming
+        if self.target is None:
+            self.target = BlurRipple(incoming)
+        screen.blit(self.source.blurred, (0, 0))
+        self.warm_ups += 1
+        if self.warm_ups >= WARM_UP_FRAMES:
+            self.state = CROSSFADE_IN
 
 
 class Curtain:
@@ -227,31 +249,40 @@ class Curtain:
         return self.task
 
     def reveal(self, screen, incoming, on_deblur=None):
-        """CROSSFADE_IN to the blurred view, then IN_DEBLUR.
+        """WARM_UP, CROSSFADE_IN to the blurred view, then IN_DEBLUR.
 
         incoming is a surface, or a function drawing a live view's next frame.
         """
         live = incoming if callable(incoming) else None
         held = self.held
+        release_memory()
         target = BlurRipple(live() if live else incoming)
-        self._enter(CROSSFADE_IN)
+        self._enter(WARM_UP)
+        warm_ups = 0
         for _ in self._frames():
+            if self.state == WARM_UP:
+                if live:
+                    live()
+                screen.blit(held, (0, 0))
+                self._show()
+                warm_ups += 1
+                if warm_ups >= WARM_UP_FRAMES:
+                    self._enter(CROSSFADE_IN)
+                continue
             if self.state == CROSSFADE_IN:
                 progress = min(1.0, self.elapsed / CROSSFADE_MS)
                 screen.blit(held, (0, 0))
-                target.blurred.set_alpha(round(255 * progress))
+                target.blurred.set_alpha(round(255 * ease(progress)))
                 screen.blit(target.blurred, (0, 0))
                 target.blurred.set_alpha(None)
                 self._show()
                 if progress >= 1:
                     self._enter(IN_DEBLUR)
                     if on_deblur:
-                        on_deblur(DEBLUR_MS / 1000)
+                        on_deblur(RIPPLE_IN_MS / 1000)
                 continue
-            progress = min(1.0, self.elapsed / DEBLUR_MS)
-            if live:
-                target = BlurRipple(live())
-            target.draw(screen, 1 - progress * progress * (3 - 2 * progress), progress)
+            progress = min(1.0, self.elapsed / RIPPLE_IN_MS)
+            _deblur(screen, target, live, progress)
             self._show()
             if progress >= 1:
                 break

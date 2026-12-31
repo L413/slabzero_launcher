@@ -4,10 +4,37 @@ import os
 
 import pygame
 
+from helpers.memory import release_memory
+
 try:
     import numpy as np
 except ImportError:
     np = None
+
+
+def ease(progress):
+    return progress * progress * (3.0 - 2.0 * progress)
+
+
+def ease_out_cubic(progress):
+    return 1 - (1 - progress) ** 3
+
+
+def ease_in_out_cubic(progress):
+    return 4 * progress ** 3 if progress < 0.5 else 1 - (2 - 2 * progress) ** 3 / 2
+
+
+# Blur + ripple transition tuning.
+RIPPLE_OUT_MS = 400  # ripple and blur building up as a screen is left
+CROSSFADE_MS = 180   # between the two fully blurred screens
+RIPPLE_IN_MS = 420   # ripple and deblur into the next screen
+RIPPLE_OUT_EASE = ease_out_cubic
+RIPPLE_IN_EASE = ease_in_out_cubic
+RIPPLE_WAVES = 1.5   # wave cycles that travel outwards during one ripple
+RIPPLE_PIXELS = 2.5  # peak displacement in the quarter-size working image
+RIPPLE_LIGHT = 16    # crest highlight, so the wave still reads on a blurred image
+MAX_STEP_MS = 34     # about 1/30 s: a slow frame slows the ripple instead of skipping it
+WARM_UP_FRAMES = 2   # ordinary frames held on the blur before it starts to lift
 
 
 @lru_cache(maxsize=8)
@@ -107,13 +134,11 @@ def play_warp(screen, entering, center=None, duration_ms=260, presenter=None, fp
         clock.tick(fps)
 
 
-EXIT_MS, MORPH_MS, ENTER_MS = 220, 130, 280
-RIPPLE_PIXELS = 2.5  # peak displacement in the quarter-size working image
-RIPPLE_LIGHT = 16    # crest highlight, so the wave still reads on a blurred image
-
-
-def ease(progress):
-    return progress * progress * (3.0 - 2.0 * progress)
+def _scaled(surface, *sizes):
+    """smoothscale through each size in turn; small steps never leave visible blocks."""
+    for size in sizes:
+        surface = pygame.transform.smoothscale(surface, size)
+    return surface
 
 
 class BlurRipple:
@@ -122,17 +147,27 @@ class BlurRipple:
     def __init__(self, frame):
         width, height = frame.get_size()
         self.size = (max(2, width // 4), max(2, height // 4))
+        self.half = (self.size[0] * 2, self.size[1] * 2)
+        low = (self.size[0] // 2, self.size[1] // 2)
         self.frame = pygame.Surface((width, height), 0, 32)
         self.frame.blit(frame, (0, 0))
-        self.small = pygame.transform.smoothscale(self.frame, self.size)
-        tiny = pygame.transform.smoothscale(self.small, (self.size[0] // 2, self.size[1] // 2))
-        self.soft = pygame.transform.smoothscale(tiny, self.size)
-        self.blurred = pygame.transform.smoothscale(tiny, (width, height))
+        self.small = _scaled(self.frame, self.half, self.size)
+        # Two passes down and up again give a smoother, wider blur than one deep one.
+        self.soft = _scaled(self.small, low, self.size, low, self.size)
+        self.blurred = _scaled(self.soft, self.half, (width, height))
 
-    def draw(self, screen, blur, progress):
-        """blur is 0..1; progress 0..1 moves the wave outward, fading it in and out."""
+    def refresh(self, frame):
+        """Follow a live view in the sharp layer without blurring it again."""
+        self.frame.blit(frame, (0, 0))
+
+    def draw(self, screen, blur, progress, travel=None):
+        """blur is 0..1; progress 0..1 fades the wave in and out.
+
+        travel 0..1 is how far the wave has moved outwards, progress unless eased.
+        """
         blur = max(0.0, min(1.0, blur))
         wave = math.sin(math.pi * max(0.0, min(1.0, progress)))
+        travel = progress if travel is None else travel
         if wave < 1e-6 and blur in (0.0, 1.0):
             screen.blit(self.blurred if blur else self.frame, (0, 0))
             return
@@ -142,7 +177,7 @@ class BlurRipple:
         width, height = self.size
         if np is not None:
             grid = _radial_grid(width, height)
-            field = np.sin(grid[2] * 0.09 - progress * math.tau * 1.5) * wave
+            field = np.sin(grid[2] * 0.09 - travel * math.tau * RIPPLE_WAVES) * wave
             pixels = _remap(pygame.surfarray.array3d(mix), self.size, grid,
                             field * (RIPPLE_PIXELS * min(width / 200, height / 120)), 1 + 0.04 * wave)
             pixels += field[..., None] * RIPPLE_LIGHT
@@ -152,7 +187,7 @@ class BlurRipple:
             crop = pygame.Rect(0, 0, round(width / zoom), round(height / zoom))
             crop.center = (width // 2, height // 2)
             image = mix.subsurface(crop)
-        screen.blit(pygame.transform.smoothscale(image, self.frame.get_size()), (0, 0))
+        screen.blit(_scaled(image, self.half, self.frame.get_size()), (0, 0))
         if blur < 0.5:
             # Hides the drop to the working resolution while the image is still sharp.
             self.frame.set_alpha(round(255 * (1 - 2 * blur)))
@@ -160,34 +195,32 @@ class BlurRipple:
             self.frame.set_alpha(None)
 
 
-def _animate(screen, draw, total_ms, present, fps):
-    clock = pygame.time.Clock()
-    start = pygame.time.get_ticks()
-    while True:
-        elapsed = min(total_ms, pygame.time.get_ticks() - start)
-        draw(elapsed)
-        present()
-        pygame.display.flip()
-        pygame.event.pump()
-        if elapsed >= total_ms:
-            break
-        clock.tick(fps)
-
-
 def play_settle(screen, incoming, background, present, fps=30):
     """Ripple and unblur into a frame, lifting out of the background colour."""
+    release_memory()
     target = BlurRipple(incoming)
     shade = pygame.Surface(screen.get_size())
     shade.fill(background)
-
-    def draw(elapsed):
-        progress = elapsed / ENTER_MS
-        target.draw(screen, 1 - ease(progress), progress)
+    clock = pygame.time.Clock()
+    clock.tick()
+    elapsed, warm_ups = 0, WARM_UP_FRAMES
+    while True:
+        progress = elapsed / RIPPLE_IN_MS
+        eased = RIPPLE_IN_EASE(progress)
+        target.draw(screen, 1 - eased, progress, eased)
         if progress < 0.4:
             shade.set_alpha(round(255 * (1 - progress / 0.4)))
             screen.blit(shade, (0, 0))
-
-    _animate(screen, draw, ENTER_MS, present, fps)
+        present()
+        pygame.display.flip()
+        pygame.event.pump()
+        if progress >= 1:
+            break
+        step = min(clock.tick(fps), MAX_STEP_MS)
+        if warm_ups:
+            warm_ups -= 1
+        else:
+            elapsed = min(RIPPLE_IN_MS, elapsed + step)
 
 
 class WarpPresenter:

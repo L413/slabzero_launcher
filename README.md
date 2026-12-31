@@ -49,9 +49,16 @@ a zoom with the same blur.
 Settings, File Manager, Gallery, Web Manager and Music open inside the launcher
 window, sharing its screen, fonts, mixer and controller. Opening or closing one
 ripples and blurs the current screen, holds that full blur still while the work
-happens, then crossfades to the blurred destination and ripples it into focus,
-still animating (about 0.6 s plus loading). Nothing is loaded or closed until the
-full blur is on screen. Closing plays the minor back sound on the press.
+happens, waits two ordinary frames, then crossfades to the blurred destination
+and ripples it into focus, still animating (about 1 s plus loading). Nothing is
+loaded or closed until the full blur is on screen. Closing plays the minor back
+sound on the press.
+
+The ripple durations (`RIPPLE_OUT_MS`, `RIPPLE_IN_MS`), their easing curves
+(`RIPPLE_OUT_EASE`, `RIPPLE_IN_EASE`) and the wave strength are constants at the
+top of `helpers/warp_transition.py`. A slow frame advances the ripple by at most
+`MAX_STEP_MS`, so it slows down instead of jumping.
+
 This is enabled by `"view": "<python file>"` in an app's `app.json` (honoured
 only under `content/System/`). The file provides `create_view(screen, sounds)`,
 returning a `helpers/views.py` `View`; running it directly still opens it in

@@ -205,17 +205,24 @@ class WarpTransitionTests(unittest.TestCase):
             loaded_after.append(shown[-1])
             transition.reveal(lambda: incoming)
 
-        transition = curtain_module.Transition(outgoing, load)
-        while transition.state != curtain_module.DONE:
-            if transition.step(screen, 50):
-                shown.append(pygame.image.tobytes(screen, "RGB"))
-            else:
-                self.assertEqual(len(shown), 5)  # the whole warp out was shown first
+        # A 500 ms hitch on every frame must not skip any of the ripple.
+        out_frames = -(-warp_transition.RIPPLE_OUT_MS // warp_transition.MAX_STEP_MS)
+        with patch("helpers.curtain.BlurRipple", wraps=warp_transition.BlurRipple) as blur:
+            transition = curtain_module.Transition(outgoing, load)
+            while transition.state != curtain_module.DONE:
+                if transition.step(screen, 500):
+                    shown.append(pygame.image.tobytes(screen, "RGB"))
+                else:
+                    self.assertEqual(len(shown), out_frames)  # all of the warp out came first
+        self.assertEqual(blur.call_count, 2)  # one blur per screen, none per frame
 
+        blurred = pygame.image.tobytes(source.blurred, "RGB")
         self.assertNotEqual(shown[0], pygame.image.tobytes(outgoing, "RGB"))
-        self.assertEqual(loaded_after, [pygame.image.tobytes(source.blurred, "RGB")])
+        self.assertEqual(len(set(shown[:out_frames])), out_frames)
+        self.assertEqual(loaded_after, [blurred])
+        warm_up = shown[out_frames:out_frames + warp_transition.WARM_UP_FRAMES]
+        self.assertEqual(warm_up, [blurred] * warp_transition.WARM_UP_FRAMES)
         self.assertEqual(shown[-1], pygame.image.tobytes(incoming, "RGB"))
-        self.assertEqual(len(set(shown)), len(shown))
 
     def test_system_app_warps_once_when_launched_from_home(self):
         screen = pygame.Surface((80, 48))
@@ -254,7 +261,8 @@ class CurtainTests(unittest.TestCase):
         curtain.reveal(self.screen, incoming)
         self.assertLess(states[0][1][1], 128)
         self.assertEqual(list(dict.fromkeys(state for state, _pixel in states)),
-                         [curtain_module.CROSSFADE_IN, curtain_module.IN_DEBLUR])
+                         [curtain_module.WARM_UP, curtain_module.CROSSFADE_IN,
+                          curtain_module.IN_DEBLUR])
         self.assertEqual(curtain.state, curtain_module.DONE)
         self.assertEqual(self.screen.get_at((40, 24))[:3], (200, 100, 50))
 

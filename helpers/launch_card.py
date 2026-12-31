@@ -3,10 +3,10 @@ import math
 
 import pygame
 
-from helpers.warp_transition import BlurRipple
+from helpers.warp_transition import RIPPLE_OUT_EASE, RIPPLE_OUT_MS, BlurRipple
 
 
-ZOOM_MS = 350
+ZOOM_MS = RIPPLE_OUT_MS
 CENTER = (400, 205)
 ICON_SIZE = 180
 TINT_ALPHA = 105
@@ -41,9 +41,9 @@ class LaunchCard:
 
     def draw(self, screen, elapsed_ms):
         progress = max(0.0, min(1.0, elapsed_ms / ZOOM_MS))
-        eased = progress * progress * (3 - 2 * progress)
+        eased = RIPPLE_OUT_EASE(progress)
         if progress < 1 and self.ripple is not None:
-            self.ripple.draw(screen, eased, progress)
+            self.ripple.draw(screen, eased, progress, eased)
             self.shade.set_alpha(round(255 * eased))
             screen.blit(self.shade, (0, 0))
         else:

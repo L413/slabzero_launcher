@@ -2016,8 +2016,9 @@ def live_home_frame():
 
 def fade_home():
     """Reveal the drawn home frame from the last system app, or after a game."""
-    global home_curtain
+    global home_curtain, input_lockout_until
     curtain, home_curtain = home_curtain, None
+    lockout = input_lockout_until - pygame.time.get_ticks()
     home = views.snapshot(screen)
     # Keeps the background moving while it comes into focus.
     incoming = live_home_frame if foreground_key is not None else home
@@ -2031,6 +2032,9 @@ def fade_home():
         play_settle(screen, home, theme_color("surface_dark"), prepare_frame,
                     fps=system_config["launcher_fps"])
     drop_transition_presses()
+    if lockout > 0:
+        # The reveal blocked; the lockout still has to apply to the home screen.
+        input_lockout_until = pygame.time.get_ticks() + lockout
 
 
 def show_transition_frame(ms):
