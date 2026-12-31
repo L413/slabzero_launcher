@@ -25,9 +25,10 @@ def ease_in_out_cubic(progress):
 
 
 # Blur + ripple transition tuning.
-RIPPLE_OUT_MS = 400  # ripple and blur building up as a screen is left
-CROSSFADE_MS = 180   # between the two fully blurred screens
-RIPPLE_IN_MS = 420   # ripple and deblur into the next screen
+RIPPLE_OUT_MS = 340  # ripple and blur building up as a screen is left
+CROSSFADE_MS = 160   # between the two fully blurred screens
+RIPPLE_IN_MS = 360   # ripple and deblur into the next screen
+BLUR_PASSES = 5      # more passes give a stronger blur
 RIPPLE_OUT_EASE = ease_out_cubic
 RIPPLE_IN_EASE = ease_in_out_cubic
 RIPPLE_WAVES = 1.5   # wave cycles that travel outwards during one ripple
@@ -152,8 +153,8 @@ class BlurRipple:
         self.frame = pygame.Surface((width, height), 0, 32)
         self.frame.blit(frame, (0, 0))
         self.small = _scaled(self.frame, self.half, self.size)
-        # Two passes down and up again give a smoother, wider blur than one deep one.
-        self.soft = _scaled(self.small, low, self.size, low, self.size)
+        # Repeated passes down and up give a smoother, wider blur than one deep one.
+        self.soft = _scaled(self.small, *(low, self.size) * BLUR_PASSES)
         self.blurred = _scaled(self.soft, self.half, (width, height))
 
     def refresh(self, frame):
