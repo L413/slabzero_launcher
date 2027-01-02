@@ -152,7 +152,8 @@ Power detection accepts system charger readings, charging status even without
 capacity, and a connected USB-C sink. Peripheral batteries are ignored.
 A TCPM `online=0` with no confirmed connected sink can leave incoming power
 undetectable even while the board is USB-powered. In that case the battery
-icon shows `?`; it never invents charging status. Unknown battery percentage
+icon shows `?` only if battery capacity is also unavailable; it never invents
+charging status. Unknown battery percentage
 remains `--%`. PD/PPS online values greater than zero are accepted.
 
 A four-second, warmed-up idle profile with dummy SDL video/audio on the

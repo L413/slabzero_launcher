@@ -2443,7 +2443,8 @@ cpu_profiles.is_radxa = lambda: False
 warp_transition.play_warp = lambda *args, **kwargs: None
 wifi_status.read_wifi_status = lambda: (False, None)
 cases = [(69, "Discharging", False), (70, "Charging", False), (79, "Full", True),
-         (80, None, True), (82, "Discharging", False), (None, None, False), (55, None, None)]
+         (80, None, True), (82, "Discharging", False), (None, None, False), (55, None, None),
+         (56, "Unknown", None)]
 state = {"phase": 0, "installed": False, "colors": {}, "bolts": set(), "questions": set()}
 original_font = pygame.font.Font
 class Font:
@@ -2514,7 +2515,7 @@ assert state["bolts"] == {"70", "79", "80"}, state
 assert state["questions"] == {55}, state
 expected = {"69": color("accent"), "70": (255, 165, 0), "79": (255, 165, 0),
             "80": (255, 64, 64), "82": (255, 64, 64), "None": color("text_muted"),
-            "55": color("accent")}
+            "55": color("accent"), "56": color("accent")}
 assert state["colors"] == expected, state
 '''
         with tempfile.TemporaryDirectory() as directory:

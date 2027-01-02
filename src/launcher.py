@@ -3236,7 +3236,7 @@ while running:
                 (hud_x - 17, 33), (hud_x - 9, 27), (hud_x - 13, 27)]
         pygame.draw.polygon(screen, theme_color("specular"), bolt)
         pygame.draw.polygon(screen, theme_color("text_on_accent"), bolt, width=1)
-    elif external_power is None:
+    elif battery is None and external_power is None:
         unknown_power = stats_font.render("?", True, theme_color("text_muted"))
         screen.blit(unknown_power, unknown_power.get_rect(center=(hud_x - 13, 28)))
     hud_x -= 38
